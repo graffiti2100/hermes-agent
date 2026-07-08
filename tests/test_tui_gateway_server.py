@@ -7373,8 +7373,8 @@ def test_config_show_displays_nested_max_turns(monkeypatch):
     assert ["Max Turns", "120"] in agent_rows
 
 
-def test_notification_poller_delivers_completion(monkeypatch):
-    """Poller picks up completion events and triggers agent turns."""
+def test_notification_poller_displays_completion_without_agent_turn(monkeypatch):
+    """Poller surfaces completion events without waking the agent."""
     import queue as _queue_mod
 
     from tools.process_registry import process_registry
@@ -7436,9 +7436,9 @@ def test_notification_poller_delivers_completion(monkeypatch):
         assert len(status_calls) >= 1
         assert status_calls[0][2]["kind"] == "process"
 
-        # Should have triggered an agent turn
-        assert len(turns) == 1
-        assert "[IMPORTANT: Background process proc_poller_test completed normally" in turns[0]
+        # Process notifications are UI status only; they must not become
+        # synthetic user prompts that wake the model.
+        assert turns == []
     finally:
         server._sessions.pop("sid_poll", None)
         while not process_registry.completion_queue.empty():
@@ -7501,7 +7501,7 @@ def test_notification_poller_skips_consumed(monkeypatch):
 
 
 def test_notification_poller_requeues_when_busy(monkeypatch):
-    """When the agent is busy, the poller requeues the event."""
+    """When the agent is busy, the poller still displays the event once."""
     import queue as _queue_mod
 
     from tools.process_registry import process_registry
@@ -7540,10 +7540,8 @@ def test_notification_poller_requeues_when_busy(monkeypatch):
         status_calls = [a for a in emitted if a[0] == "status.update"]
         assert len(status_calls) == 1
 
-        # Event was requeued (agent was busy, no turn triggered)
-        assert not isolated_queue.empty()
-        requeued = isolated_queue.get_nowait()
-        assert requeued["session_id"] == "proc_busy_test"
+        # No agent turn is scheduled, so the event is consumed after display.
+        assert isolated_queue.empty()
     finally:
         server._sessions.pop("sid_busy", None)
         while not process_registry.completion_queue.empty():
@@ -7674,7 +7672,7 @@ def test_notification_poller_emits_distinct_watch_matches_once(monkeypatch):
         status_text = "\n".join(call[2]["text"] for call in status_calls)
         assert "READY on port 8000" in status_text
         assert "READY on port 9000" in status_text
-        assert len(turns) == 3
+        assert turns == []
     finally:
         server._sessions.pop("sid_watch_dedup", None)
         while not process_registry.completion_queue.empty():

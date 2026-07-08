@@ -8296,14 +8296,24 @@ def _notification_event_dedup_key(evt: dict) -> tuple:
     return (evt_sid, evt_type)
 
 
+def _notification_event_should_start_turn(evt: dict) -> bool:
+    """Return True when a process notification should re-enter the agent loop.
+
+    Desktop/TUI sessions already surface process notifications in the status
+    stack. Re-injecting them as user turns lets background output wake the
+    agent without a human prompt, which can cascade across compressed sessions.
+    """
+    return False
+
+
 def _notification_poller_loop(
     stop_event: threading.Event, sid: str, session: dict
 ) -> None:
     """Poll completion_queue and dispatch notifications autonomously.
 
     Runs in a daemon thread started by _init_session(). Emits a
-    status.update (kind=process) for user visibility, then chains an
-    agent turn via _run_prompt_submit if the session is idle.
+    status.update (kind=process) for user visibility. Notifications are not
+    turned into synthetic user prompts on the desktop/TUI surface.
 
     NOTE: The completion_queue is global (one per process). If multiple
     TUI sessions coexist, whichever poller wakes first grabs the event,
@@ -8345,6 +8355,9 @@ def _notification_poller_loop(
         if _dedup_key not in _emitted:
             _emit("status.update", sid, {"kind": "process", "text": text})
             _emitted.add(_dedup_key)
+
+        if not _notification_event_should_start_turn(evt):
+            continue
 
         with session["history_lock"]:
             if session.get("running"):
@@ -8388,6 +8401,9 @@ def _notification_poller_loop(
         if _dedup_key not in _emitted:
             _emit("status.update", sid, {"kind": "process", "text": text})
             _emitted.add(_dedup_key)
+
+        if not _notification_event_should_start_turn(evt):
+            continue
 
         with session["history_lock"]:
             if session.get("running"):
@@ -8930,6 +8946,9 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
             from tools.process_registry import process_registry
 
             for _evt, synth in process_registry.drain_notifications():
+                _emit("status.update", sid, {"kind": "process", "text": synth})
+                if not _notification_event_should_start_turn(_evt):
+                    continue
                 with session["history_lock"]:
                     if session.get("running"):
                         process_registry.completion_queue.put(_evt)

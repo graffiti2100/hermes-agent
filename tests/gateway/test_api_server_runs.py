@@ -46,6 +46,7 @@ def _create_runs_app(adapter: APIServerAdapter) -> web.Application:
     app = web.Application(middlewares=mws)
     app["api_server_adapter"] = adapter
     app.router.add_post("/v1/runs", adapter._handle_runs)
+    app.router.add_get("/v1/runs", adapter._handle_list_runs)
     app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
     app.router.add_get("/v1/runs/{run_id}/events", adapter._handle_run_events)
     app.router.add_post("/v1/runs/{run_id}/approval", adapter._handle_run_approval)
@@ -196,6 +197,34 @@ class TestStartRun:
 # ---------------------------------------------------------------------------
 
 
+class TestListRuns:
+    @pytest.mark.asyncio
+    async def test_list_runs_returns_recent_statuses(self, adapter):
+        import time
+
+        app = _create_runs_app(adapter)
+        now = time.time()
+        adapter._set_run_status("run_old", "completed", created_at=now - 10, updated_at=now - 10)
+        adapter._set_run_status("run_new", "running", created_at=now, updated_at=now)
+
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/v1/runs?limit=1")
+            data = await resp.json()
+
+        assert resp.status == 200
+        assert data["object"] == "list"
+        assert [item["run_id"] for item in data["data"]] == ["run_new"]
+        assert data["has_more"] is True
+
+    @pytest.mark.asyncio
+    async def test_list_runs_requires_auth_when_configured(self, auth_adapter):
+        app = _create_runs_app(auth_adapter)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.get("/v1/runs?limit=100")
+
+        assert resp.status == 401
+
+
 class TestRunStatus:
     @pytest.mark.asyncio
     async def test_status_completed_run_includes_output_and_usage(self, adapter):
@@ -255,6 +284,41 @@ class TestRunStatus:
                 mock_agent.run_conversation.assert_called_once()
                 assert mock_agent.run_conversation.call_args.kwargs["task_id"] == "space-session"
                 assert status["session_id"] == "space-session"
+
+    @pytest.mark.asyncio
+    async def test_status_tracks_compression_rotated_session_id(self, adapter):
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as mock_create:
+                mock_agent = MagicMock()
+                mock_agent.session_id = "session-before-compression"
+
+                def _run_conversation(*_args, **_kwargs):
+                    mock_agent.session_id = "session-after-compression"
+                    return {"final_response": "done"}
+
+                mock_agent.run_conversation.side_effect = _run_conversation
+                mock_agent.session_prompt_tokens = 1
+                mock_agent.session_completion_tokens = 1
+                mock_agent.session_total_tokens = 2
+                mock_create.return_value = mock_agent
+
+                resp = await cli.post(
+                    "/v1/runs",
+                    json={"input": "hello", "session_id": "session-before-compression"},
+                )
+                run_id = (await resp.json())["run_id"]
+
+                for _ in range(20):
+                    status_resp = await cli.get(f"/v1/runs/{run_id}")
+                    status = await status_resp.json()
+                    if status["status"] == "completed":
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert status["status"] == "completed"
+                assert status["session_id"] == "session-after-compression"
+                assert status["previous_session_id"] == "session-before-compression"
 
     @pytest.mark.asyncio
     async def test_status_not_found_returns_404(self, adapter):

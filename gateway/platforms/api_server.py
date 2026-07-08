@@ -4369,9 +4369,19 @@ class APIServerAdapter(BasePlatformAdapter):
                         "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
                         "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
                     }
-                    return r, u
+                    effective_session_id = getattr(agent, "session_id", session_id)
+                    if not isinstance(effective_session_id, str) or not effective_session_id:
+                        effective_session_id = session_id
+                    return r, u, effective_session_id
 
-                result, usage = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
+                result, usage, effective_session_id = await asyncio.get_running_loop().run_in_executor(None, _run_sync)
+                if effective_session_id and effective_session_id != session_id:
+                    self._set_run_status(
+                        run_id,
+                        self._run_statuses.get(run_id, {}).get("status", "running"),
+                        session_id=effective_session_id,
+                        previous_session_id=session_id,
+                    )
                 # Check for structured failure (non-retryable client errors like
                 # 401/400 return failed=True instead of raising, so the except
                 # block below never fires — issue #15561).
@@ -4381,12 +4391,14 @@ class APIServerAdapter(BasePlatformAdapter):
                         "event": "run.failed",
                         "run_id": run_id,
                         "timestamp": time.time(),
+                        "session_id": effective_session_id,
                         "error": error_msg,
                     })
                     self._set_run_status(
                         run_id,
                         "failed",
                         error=error_msg,
+                        session_id=effective_session_id,
                         last_event="run.failed",
                     )
                 else:
@@ -4395,6 +4407,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         "event": "run.completed",
                         "run_id": run_id,
                         "timestamp": time.time(),
+                        "session_id": effective_session_id,
                         "output": final_response,
                         "usage": usage,
                     })
@@ -4403,6 +4416,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         "completed",
                         output=final_response,
                         usage=usage,
+                        session_id=effective_session_id,
                         last_event="run.completed",
                     )
             except asyncio.CancelledError:
@@ -4490,6 +4504,42 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=404,
             )
         return web.json_response(status)
+
+    async def _handle_list_runs(self, request: "web.Request") -> "web.Response":
+        """GET /v1/runs — return recent pollable run statuses for dashboards."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        try:
+            limit = int(request.query.get("limit", "100"))
+        except (TypeError, ValueError):
+            limit = 100
+        limit = max(1, min(limit, 500))
+
+        self._sweep_old_run_statuses()
+        runs = sorted(
+            self._run_statuses.values(),
+            key=lambda item: float(item.get("updated_at") or item.get("created_at") or 0),
+            reverse=True,
+        )[:limit]
+        return web.json_response({
+            "object": "list",
+            "data": runs,
+            "has_more": len(self._run_statuses) > limit,
+        })
+
+    def _sweep_old_run_statuses(self) -> None:
+        """Drop expired terminal run statuses from the pollable status cache."""
+        now = time.time()
+        stale_statuses = [
+            run_id
+            for run_id, status in list(self._run_statuses.items())
+            if status.get("status") in {"completed", "failed", "cancelled"}
+            and now - float(status.get("updated_at", 0) or 0) > self._RUN_STATUS_TTL
+        ]
+        for run_id in stale_statuses:
+            self._run_statuses.pop(run_id, None)
 
     async def _handle_run_events(self, request: "web.Request") -> "web.StreamResponse":
         """GET /v1/runs/{run_id}/events — SSE stream of structured agent lifecycle events."""
@@ -4803,6 +4853,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 self._app.router.add_post("/api/cron/fire", self._handle_cron_fire)
             # Structured event streaming
             self._app.router.add_post("/v1/runs", self._handle_runs)
+            self._app.router.add_get("/v1/runs", self._handle_list_runs)
             self._app.router.add_get("/v1/runs/{run_id}", self._handle_get_run)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
