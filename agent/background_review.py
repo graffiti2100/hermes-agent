@@ -760,35 +760,30 @@ def _run_review_in_thread(
             # agent.compression_enabled, so this short-circuits both paths.
             review_agent.compression_enabled = False
 
-            from model_tools import get_tool_definitions
             from hermes_cli.plugins import (
                 set_thread_tool_whitelist,
+                set_thread_tool_action_policy,
                 clear_thread_tool_whitelist,
             )
 
-            # Gate the built-in memory tool on the profile's memory_enabled flag.
-            # Hardcoding ["memory", "skills"] granted the review LLM the MEMORY.md
-            # read/write tool even when a profile set memory_enabled: false,
-            # contaminating a memory-disabled profile (#54937 layer 2).
-            review_toolsets = ["skills", "project_state", "situation_state"]
-            if review_agent._memory_enabled or review_agent._user_profile_enabled:
-                review_toolsets.insert(0, "memory")
-            review_whitelist = {
-                t["function"]["name"]
-                for t in get_tool_definitions(
-                    enabled_toolsets=review_toolsets,
-                    quiet_mode=True,
-                )
-            }
-            # Profile plugin toolsets are not part of the core static resolver.
-            # Adding exact names here only permits dispatch when those plugins
-            # are already registered; it does not load or grant other plugins.
-            review_whitelist.update({"project_state", "situation_state"})
+            # Background review is mechanically read/propose-only.  It may inspect
+            # skills and state, but cannot mutate memory, skills, or canonical state.
+            review_whitelist = {"skill_view", "skills_list", "project_state", "situation_state"}
             set_thread_tool_whitelist(
                 review_whitelist,
                 deny_msg_fmt=(
                     "Background review denied non-whitelisted tool: "
                     "{tool_name}. Only memory/project-state/situation-state/skill tools are allowed."
+                ),
+            )
+            set_thread_tool_action_policy(
+                {
+                    "project_state": {"get", "resolve", "propose"},
+                    "situation_state": {"get", "propose"},
+                },
+                deny_msg_fmt=(
+                    "Background review denied {tool_name} action '{action}': "
+                    "state access is read/propose-only; foreground or a trusted reducer must commit."
                 ),
             )
             try:
@@ -809,9 +804,11 @@ def _run_review_in_thread(
                 review_agent.run_conversation(
                     user_message=(
                         prompt
-                        + "\n\nYou can only call memory, project_state, situation_state, and skill "
-                        "management tools. Other tools will be denied "
-                        "at runtime — do not attempt them."
+                        + "\n\nYou are mechanically read/propose-only. You may inspect skills and "
+                        "state and call project_state/situation_state only with get, resolve, "
+                        "or propose as allowed. Do not call memory, skill_manage, update, set, "
+                        "remove, refresh, or invalidate actions. Return exact proposed changes "
+                        "and evidence in your final response; foreground or a trusted reducer commits them."
                     ),
                     conversation_history=_review_history,
                 )

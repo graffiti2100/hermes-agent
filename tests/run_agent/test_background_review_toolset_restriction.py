@@ -122,11 +122,11 @@ def test_background_review_installs_thread_local_whitelist():
 
     assert "whitelist" in captured, "set_thread_tool_whitelist was not called"
     whitelist = captured["whitelist"]
-    # Narrow review-state tools must be allowed.
-    assert "memory" in whitelist
+    # Read/propose-only state and skill inspection are allowed.
+    assert "memory" not in whitelist
     assert "project_state" in whitelist
     assert "situation_state" in whitelist
-    assert "skill_manage" in whitelist
+    assert "skill_manage" not in whitelist
     assert "skill_view" in whitelist
     assert "skills_list" in whitelist
     # dangerous tools must NOT be in the whitelist
@@ -194,12 +194,11 @@ def test_background_review_excludes_memory_when_disabled():
         )
 
     whitelist = captured["whitelist"]
-    # Skill tools still allowed...
-    assert "skill_manage" in whitelist
+    # Read-only skill/state tools remain available, while all commit tools stay denied.
+    assert "skill_manage" not in whitelist
     assert "skill_view" in whitelist
     assert "project_state" in whitelist
     assert "situation_state" in whitelist
-    # ...but the built-in memory tool must be gated out.
     assert "memory" not in whitelist
 
 
@@ -230,4 +229,42 @@ def test_background_review_includes_memory_when_user_profile_enabled():
             review_skills=False,
         )
 
-    assert "memory" in captured["whitelist"]
+    assert "memory" not in captured["whitelist"]
+
+
+def test_background_review_state_tools_are_read_propose_only():
+    """Background review may inspect state, but cannot commit mutations."""
+    import run_agent
+    from hermes_cli import plugins as _plugins
+
+    captured = {}
+
+    def _capture_policy(policy, deny_msg_fmt=None):
+        captured["policy"] = policy
+        raise RuntimeError("stop after capturing action policy")
+
+    agent = _make_agent_stub(run_agent.AIAgent)
+
+    with patch.object(run_agent.AIAgent, "__init__", lambda self, *a, **kw: None), \
+         patch.object(_plugins, "set_thread_tool_action_policy", _capture_policy), \
+         patch("threading.Thread", _SyncThread):
+        agent._spawn_background_review([], review_memory=True, review_skills=False)
+
+    assert captured["policy"]["project_state"] == {"get", "resolve", "propose"}
+    assert captured["policy"]["situation_state"] == {"get", "propose"}
+
+
+def test_thread_tool_action_policy_blocks_state_writes():
+    from hermes_cli.plugins import (
+        clear_thread_tool_whitelist,
+        get_pre_tool_call_block_message,
+        set_thread_tool_action_policy,
+    )
+
+    set_thread_tool_action_policy({"situation_state": {"get", "propose"}})
+    try:
+        assert get_pre_tool_call_block_message("situation_state", {"action": "get"}) is None
+        blocked = get_pre_tool_call_block_message("situation_state", {"action": "set"})
+        assert "read/propose-only" in blocked
+    finally:
+        clear_thread_tool_whitelist()

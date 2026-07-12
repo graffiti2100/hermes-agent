@@ -2034,6 +2034,15 @@ def has_hook(hook_name: str) -> bool:
 _thread_tool_whitelist = threading.local()
 
 
+def set_thread_tool_action_policy(
+    policy: Optional[Dict[str, Set[str]]],
+    deny_msg_fmt: str = "Tool '{tool_name}' action '{action}' denied: this thread is read/propose-only",
+) -> None:
+    """Restrict actions for selected tools on the current execution thread."""
+    _thread_tool_whitelist.action_policy = policy
+    _thread_tool_whitelist.action_fmt = deny_msg_fmt
+
+
 def set_thread_tool_whitelist(
     allowed: Optional[Set[str]],
     deny_msg_fmt: str = "Tool '{tool_name}' denied: not in this thread's tool whitelist",
@@ -2044,6 +2053,7 @@ def set_thread_tool_whitelist(
 
 def clear_thread_tool_whitelist() -> None:
     _thread_tool_whitelist.allowed = None
+    _thread_tool_whitelist.action_policy = None
 
 
 def get_pre_tool_call_block_message(
@@ -2071,6 +2081,17 @@ def get_pre_tool_call_block_message(
     if allowed is not None and tool_name not in allowed:
         fmt = getattr(_thread_tool_whitelist, "fmt", "Tool '{tool_name}' denied")
         return fmt.format(tool_name=tool_name)
+
+    action_policy = getattr(_thread_tool_whitelist, "action_policy", None)
+    if action_policy and tool_name in action_policy:
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action not in action_policy[tool_name]:
+            fmt = getattr(
+                _thread_tool_whitelist,
+                "action_fmt",
+                "Tool '{tool_name}' action '{action}' denied: this thread is read/propose-only",
+            )
+            return fmt.format(tool_name=tool_name, action=action or "<missing>")
 
     hook_results = invoke_hook(
         "pre_tool_call",
