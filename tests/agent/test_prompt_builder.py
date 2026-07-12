@@ -44,9 +44,11 @@ from hermes_cli.nous_subscription import NousFeatureState, NousSubscriptionFeatu
 
 class TestGuidanceConstants:
     def test_memory_guidance_discourages_task_logs(self):
-        assert "durable facts" in MEMORY_GUIDANCE
-        assert "Do NOT save task progress" in MEMORY_GUIDANCE
-        assert "session_search" in MEMORY_GUIDANCE
+        assert "LONG_TERM_MEMORY" in MEMORY_GUIDANCE
+        assert "task progress" in MEMORY_GUIDANCE
+        assert "PROJECT_STATE" in MEMORY_GUIDANCE
+        assert "procedures belong in skills" in MEMORY_GUIDANCE
+        assert "session history/session_search" in MEMORY_GUIDANCE
         assert "like a diary" not in MEMORY_GUIDANCE
         assert ">80%" not in MEMORY_GUIDANCE
 

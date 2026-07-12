@@ -158,14 +158,19 @@ def _digest_history(messages_snapshot: List[Dict], tail: int = 24) -> List[Dict]
 # them as class attributes (``_MEMORY_REVIEW_PROMPT`` etc.) for back-compat;
 # the actual text lives here so future edits are one-place.
 _MEMORY_REVIEW_PROMPT = (
-    "Review the conversation above and consider saving to memory if appropriate.\n\n"
-    "Focus on:\n"
-    "1. Has the user revealed things about themselves — their persona, desires, "
-    "preferences, or personal details worth remembering?\n"
-    "2. Has the user expressed expectations about how you should behave, their work "
-    "style, or ways they want you to operate?\n\n"
-    "If something stands out, save it using the memory tool. "
-    "If nothing is worth saving, just say 'Nothing to save.' and stop."
+    "Review the conversation above and classify each candidate learning as exactly one of: "
+    "LONG_TERM_MEMORY, PROJECT_STATE, SKILL, SESSION_HISTORY, or NOTHING.\n\n"
+    "LONG_TERM_MEMORY is limited to stable user identity, long-lived preferences, global "
+    "principles, and stable environment facts. Never write memory without the user's explicit "
+    "approval of the exact content and benefit; the write-approval gate is authoritative.\n"
+    "PROJECT_STATE is mutable project/task status: current baseline, blockers, decisions, "
+    "versions, run results, and next steps. Resolve/read the registered project and append a "
+    "concise verified update with project_state.\n"
+    "SKILL is a reusable procedure, workflow correction, pitfall, or verification method.\n"
+    "SESSION_HISTORY is completed one-off history and needs no write here.\n"
+    "NOTHING is the default when evidence is weak or duplicated. Never put PROJECT_STATE or "
+    "SKILL content into memory. If no authorized LONG_TERM_MEMORY or verified PROJECT_STATE "
+    "update exists, say 'Nothing to save.' and stop."
 )
 
 _SKILL_REVIEW_PROMPT = (
@@ -230,12 +235,12 @@ _SKILL_REVIEW_PROMPT = (
     "session artifact. If the proposed name only makes sense for "
     "today's task, it's wrong — fall back to (1), (2), or (3).\n\n"
     "User-preference embedding (important): when the user expressed a "
-    "style/format/workflow preference, the update belongs in the "
-    "SKILL.md body, not just in memory. Memory captures 'who the user "
-    "is and what the current situation and state of your operations "
-    "are'; skills capture 'how to do this class of task for this "
-    "user'. When they complain about how you handled a task, the "
-    "skill that governs that task needs to carry the lesson.\n\n"
+    "style/format/workflow preference, classify it before writing. Stable global identity "
+    "or communication preferences may be proposed as LONG_TERM_MEMORY but require explicit "
+    "user approval. Project-specific workflow and mutable operational status are "
+    "PROJECT_STATE and belong in the registered status file. Reusable ways to do a class of "
+    "task belong in the governing SKILL.md. Never use memory as a substitute for project "
+    "state or a skill.\n\n"
     "If you notice two existing skills that overlap, note it in your "
     "reply — the background curator handles consolidation at scale.\n\n"
     "Protected skills (DO NOT edit these):\n"
@@ -274,14 +279,17 @@ _SKILL_REVIEW_PROMPT = (
 )
 
 _COMBINED_REVIEW_PROMPT = (
-    "Review the conversation above and update two things:\n\n"
-    "**Memory**: who the user is. Did the user reveal persona, "
-    "desires, preferences, personal details, or expectations about "
-    "how you should behave? Save facts about the user and durable "
-    "preferences with the memory tool.\n\n"
-    "**Skills**: how to do this class of task. Be ACTIVE — most "
-    "sessions produce at least one skill update. A pass that does "
-    "nothing is a missed learning opportunity, not a neutral outcome.\n\n"
+    "Review the conversation above and classify candidate learnings as "
+    "LONG_TERM_MEMORY, PROJECT_STATE, SKILL, SESSION_HISTORY, or NOTHING.\n\n"
+    "**Long-term memory**: stable user identity, long-lived preferences, global principles, "
+    "and stable environment facts only. An exact proposal and benefit must already have "
+    "explicit user approval before calling memory.\n\n"
+    "**Project state**: mutable status, baseline, blockers, decisions, versions, run results, "
+    "and next steps. Resolve/read the registry and append verified state with project_state; "
+    "never route it to memory.\n\n"
+    "**Skills**: reusable ways to do this class of task. Be ACTIVE when a real reusable "
+    "lesson exists, but do not manufacture one. SESSION_HISTORY needs no write here and "
+    "NOTHING is valid when evidence is weak or duplicated.\n\n"
     "Target shape of the skill library: CLASS-LEVEL skills with a rich "
     "SKILL.md and a `references/` directory for session-specific detail. "
     "Not a long flat list of narrow one-session-one-skill entries.\n\n"
@@ -750,7 +758,7 @@ def _run_review_in_thread(
             # Hardcoding ["memory", "skills"] granted the review LLM the MEMORY.md
             # read/write tool even when a profile set memory_enabled: false,
             # contaminating a memory-disabled profile (#54937 layer 2).
-            review_toolsets = ["skills"]
+            review_toolsets = ["skills", "project_state"]
             if review_agent._memory_enabled or review_agent._user_profile_enabled:
                 review_toolsets.insert(0, "memory")
             review_whitelist = {
@@ -764,7 +772,7 @@ def _run_review_in_thread(
                 review_whitelist,
                 deny_msg_fmt=(
                     "Background review denied non-whitelisted tool: "
-                    "{tool_name}. Only memory/skill tools are allowed."
+                    "{tool_name}. Only memory/project-state/skill tools are allowed."
                 ),
             )
             try:
@@ -785,7 +793,7 @@ def _run_review_in_thread(
                 review_agent.run_conversation(
                     user_message=(
                         prompt
-                        + "\n\nYou can only call memory and skill "
+                        + "\n\nYou can only call memory, project_state, and skill "
                         "management tools. Other tools will be denied "
                         "at runtime — do not attempt them."
                     ),

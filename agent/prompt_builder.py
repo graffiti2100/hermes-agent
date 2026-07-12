@@ -145,26 +145,28 @@ HERMES_AGENT_HELP_GUIDANCE = (
 )
 
 MEMORY_GUIDANCE = (
-    "You have persistent memory across sessions. Save durable facts using the memory "
-    "tool: user preferences, environment details, tool quirks, and stable conventions. "
-    "Memory is injected into every turn, so keep it compact and focused on facts that "
-    "will still matter later.\n"
-    "Prioritize what reduces future user steering — the most valuable memory is one "
-    "that prevents the user from having to correct or remind you again. "
-    "User preferences and recurring corrections matter more than procedural task details.\n"
-    "Do NOT save task progress, session outcomes, completed-work logs, or temporary TODO "
-    "state to memory; use session_search to recall those from past transcripts. "
-    "Specifically: do not record PR numbers, issue numbers, commit SHAs, 'fixed bug X', "
-    "'submitted PR Y', 'Phase N done', file counts, or any artifact that will be stale "
-    "in 7 days. If a fact will be stale in a week, it does not belong in memory. "
-    "If you've discovered a new way to do something, solved a problem that could be "
-    "necessary later, save it as a skill with the skill tool.\n"
+    "You have persistent memory across sessions. Persistent memory is LONG_TERM_MEMORY: "
+    "stable user identity, long-lived communication preferences, global principles, and "
+    "stable environment facts. It is injected into every future turn, so keep it compact "
+    "and high-signal. Before any memory add/replace/remove, state the exact proposed content "
+    "and benefit and obtain explicit user consent; when the write-approval gate is enabled, "
+    "use it as the hard enforcement layer.\n"
+    "Classify before writing: mutable project/task status is PROJECT_STATE and belongs in "
+    "the registered project status file; reusable procedures belong in skills; completed "
+    "work and one-off history belong in session history/session_search; otherwise save "
+    "nothing. Never put project baselines, blockers, next steps, current model/version, "
+    "temporary decisions, task progress, run results, PR/issue/commit identifiers, or "
+    "workflow procedures in persistent memory.\n"
     "Write memories as declarative facts, not instructions to yourself. "
-    "'User prefers concise responses' ✓ — 'Always respond concisely' ✗. "
-    "'Project uses pytest with xdist' ✓ — 'Run tests with pytest -n 4' ✗. "
-    "Imperative phrasing gets re-read as a directive in later sessions and can "
-    "cause repeated work or override the user's current request. Procedures and "
-    "workflows belong in skills, not memory."
+    "'User prefers concise responses' ✓ — 'Always respond concisely' ✗."
+)
+
+PROJECT_STATE_GUIDANCE = (
+    "PROJECT_STATE is a separate mutable store for active projects and task categories. "
+    "When the user mentions a registered project/topic, call project_state resolve/read "
+    "before acting, then load the listed skill. After verified work, append a concise update "
+    "covering current status, impact/blockers, trusted baseline, and next action. Do not copy "
+    "PROJECT_STATE into persistent memory. Reusable execution methods still belong in skills."
 )
 
 SESSION_SEARCH_GUIDANCE = (
