@@ -54,6 +54,24 @@ class _SyncThread:
             self._target()
 
 
+def test_background_review_containment_switch_prevents_spawn():
+    import run_agent
+
+    agent = _make_agent_stub(run_agent.AIAgent)
+    agent._background_review_enabled = False
+    started = {"value": False}
+
+    class TrackingThread(_SyncThread):
+        def start(self):
+            started["value"] = True
+            super().start()
+
+    with patch("threading.Thread", TrackingThread):
+        agent._spawn_background_review([], review_memory=True, review_skills=True)
+
+    assert started["value"] is False
+
+
 def test_background_review_matches_parent_toolset_config():
     """Fork must receive parent's toolset config so ``tools[]`` cache key matches."""
     import run_agent
