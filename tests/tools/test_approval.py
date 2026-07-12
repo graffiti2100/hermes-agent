@@ -1355,6 +1355,12 @@ class TestHeredocScriptExecution:
         dangerous, _, _ = detect_dangerous_command(cmd)
         assert dangerous is False
 
+    def test_heredoc_redirect_to_path_named_python_is_not_execution(self):
+        """A heredoc output filename is not an interpreter command position."""
+        cmd = "cat > .venv/bin/python <<'SH'\n#!/usr/bin/env bash\nexec ../Scripts/python.exe \"$@\"\nSH"
+        dangerous, _, _ = detect_dangerous_command(cmd)
+        assert dangerous is False
+
     def test_bash_heredoc_detected(self):
         # `bash <<'EOF' ... EOF` runs arbitrary shell — including exfil
         # pipelines whose inner commands don't individually match a pattern.

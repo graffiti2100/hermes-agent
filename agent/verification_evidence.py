@@ -128,7 +128,17 @@ def _split_segment_tokens(command: str) -> list[list[str]]:
         if not segment:
             continue
         try:
-            tokens = shlex.split(segment)
+            # POSIX shlex treats backslashes in native Windows paths as escape
+            # characters (``C:\\Temp`` -> ``C:Temp``), breaking path-scoped
+            # verification evidence. Use non-POSIX tokenization only when a
+            # native drive path is present, and remove its retained quote pair.
+            windows_path = re.search(r"(?:^|\s)[A-Za-z]:\\", segment) is not None
+            tokens = shlex.split(segment, posix=not windows_path)
+            if windows_path:
+                tokens = [
+                    token[1:-1] if len(token) >= 2 and token[0] == token[-1] and token[0] in {'\"', "'"} else token
+                    for token in tokens
+                ]
         except ValueError:
             continue
         if tokens:
@@ -172,6 +182,23 @@ def _strip_command_prefix(tokens: list[str]) -> list[str]:
     return remaining
 
 
+def _normalize_uv_run_tokens(tokens: list[str]) -> list[str]:
+    """Drop dependency-only uv wrappers before canonical command matching."""
+    if tokens[:2] != ["uv", "run"]:
+        return tokens
+    idx = 2
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token == "--with" and idx + 1 < len(tokens):
+            idx += 2
+            continue
+        if token.startswith("--with="):
+            idx += 1
+            continue
+        break
+    return tokens[:2] + tokens[idx:]
+
+
 def _equivalent_needles(needle: list[str]) -> list[list[str]]:
     """Return command spellings equivalent to the detected canonical command."""
     candidates = [needle]
@@ -204,7 +231,7 @@ def _find_canonical_match(command: str, canonical_commands: list[str]) -> Option
         if not needle:
             continue
         for tokens in segments:
-            candidate_tokens = _strip_command_prefix(tokens)
+            candidate_tokens = _normalize_uv_run_tokens(_strip_command_prefix(tokens))
             for candidate in _equivalent_needles(needle):
                 if candidate_tokens[:len(candidate)] == candidate:
                     return canonical, candidate_tokens[len(candidate):]
