@@ -24,11 +24,17 @@ def test_memory_tool_schema_no_longer_says_save_proactively():
     assert "project_state" in text
 
 
-def test_project_state_guidance_has_start_and_end_contract():
+def test_project_state_guidance_is_low_overhead_snapshot_contract():
     text = PROJECT_STATE_GUIDANCE.lower()
-    assert "resolve/read before acting" in text
-    assert "after verified work" in text
-    assert "do not copy" in text
+    assert "get directly" in text
+    assert "resolve only when" in text
+    assert "once per session" in text
+    assert "real state delta" in text
+    assert "unchanged content is a no-op" in text
+    assert "without asking for approval" in text
+    assert "history log" in text
+    assert "read-only/explanatory work" in text
+    assert "copy it into persistent memory" in text
 
 
 def test_background_prompts_use_five_way_classification():

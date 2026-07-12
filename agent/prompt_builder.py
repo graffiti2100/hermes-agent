@@ -162,11 +162,15 @@ MEMORY_GUIDANCE = (
 )
 
 PROJECT_STATE_GUIDANCE = (
-    "PROJECT_STATE is a separate mutable store for active projects and task categories. "
-    "When the user mentions a registered project/topic, call project_state resolve/read "
-    "before acting, then load the listed skill. After verified work, append a concise update "
-    "covering current status, impact/blockers, trusted baseline, and next action. Do not copy "
-    "PROJECT_STATE into persistent memory. Reusable execution methods still belong in skills."
+    "PROJECT_STATE is a small automatically maintained cross-session memo for mutable project "
+    "status. When the active workspace/project already identifies a registered project, use "
+    "project_state get directly; resolve only when the project is genuinely unclear. Load it "
+    "once per session or when its revision changes, not before every turn. Update it without "
+    "asking for approval only when verified work creates a real state delta: completed, pending, "
+    "blocked, discarded, decision, trusted baseline, or next action. Send the complete concise "
+    "current snapshot; unchanged content is a no-op. Do not use it as a history log, update it "
+    "after read-only/explanatory work, or copy it into persistent memory. Reusable execution "
+    "methods still belong in skills."
 )
 
 SESSION_SEARCH_GUIDANCE = (
