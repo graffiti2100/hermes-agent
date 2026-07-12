@@ -122,8 +122,10 @@ def test_background_review_installs_thread_local_whitelist():
 
     assert "whitelist" in captured, "set_thread_tool_whitelist was not called"
     whitelist = captured["whitelist"]
-    # memory + skills tools must be allowed
+    # Narrow review-state tools must be allowed.
     assert "memory" in whitelist
+    assert "project_state" in whitelist
+    assert "situation_state" in whitelist
     assert "skill_manage" in whitelist
     assert "skill_view" in whitelist
     assert "skills_list" in whitelist
@@ -136,11 +138,11 @@ def test_background_review_installs_thread_local_whitelist():
 
 
 def test_background_review_agent_tools_are_limited():
-    """Verify the resolved memory+skills toolsets only contain memory and skill tools.
+    """Core-resolved review toolsets contain no dangerous side-effect tools.
 
-    Sanity check on the source of truth for what the runtime whitelist is
-    derived from — if a future PR adds e.g. `terminal` to the `memory`
-    toolset, the review-fork safety contract silently breaks.
+    Profile plugin names are added explicitly to the runtime whitelist because
+    they are intentionally outside the core static resolver; the preceding
+    dispatch test covers those exact names.
     """
     from toolsets import resolve_multiple_toolsets
 
@@ -195,6 +197,8 @@ def test_background_review_excludes_memory_when_disabled():
     # Skill tools still allowed...
     assert "skill_manage" in whitelist
     assert "skill_view" in whitelist
+    assert "project_state" in whitelist
+    assert "situation_state" in whitelist
     # ...but the built-in memory tool must be gated out.
     assert "memory" not in whitelist
 

@@ -159,19 +159,24 @@ def _digest_history(messages_snapshot: List[Dict], tail: int = 24) -> List[Dict]
 # the actual text lives here so future edits are one-place.
 _MEMORY_REVIEW_PROMPT = (
     "Review the conversation above and classify each candidate learning as exactly one of: "
-    "LONG_TERM_MEMORY, PROJECT_STATE, SKILL, SESSION_HISTORY, or NOTHING.\n\n"
+    "LONG_TERM_MEMORY, PROJECT_STATE, SITUATION_STATE, SKILL, SESSION_HISTORY, or NOTHING.\n\n"
     "LONG_TERM_MEMORY is limited to stable user identity, long-lived preferences, global "
     "principles, and stable environment facts. Never write memory without the user's explicit "
-    "approval of the exact content and benefit; the write-approval gate is authoritative.\n"
+    "approval of the exact content and benefit.\n"
     "PROJECT_STATE is a concise mutable snapshot: completed, pending, blocked, discarded, "
     "decisions, trusted baseline, and next action. Use get directly when the project is known; "
     "resolve only when unclear. Update without user approval only for a verified state delta. "
     "Do not update after read-only/explanatory work or duplicate unchanged state.\n"
+    "SITUATION_STATE is sourced, expiring awareness of time, user location/activity, schedule, "
+    "client, host/devices, external conditions, and operational constraints. Save direct "
+    "statements or verified observations automatically; inference requires an explicit source, "
+    "inferred confidence, and short expiry and cannot authorize sensitive/high-impact action.\n"
     "SKILL is a reusable procedure, workflow correction, pitfall, or verification method.\n"
     "SESSION_HISTORY is completed one-off history and needs no write here.\n"
-    "NOTHING is the default when evidence is weak or duplicated. Never put PROJECT_STATE or "
-    "SKILL content into memory. If no authorized LONG_TERM_MEMORY or verified PROJECT_STATE "
-    "update exists, say 'Nothing to save.' and stop."
+    "NOTHING is the default when evidence is weak or duplicated. Never put PROJECT_STATE, "
+    "SITUATION_STATE, or SKILL content into memory. If no authorized LONG_TERM_MEMORY, verified "
+    "PROJECT_STATE delta, or useful SITUATION_STATE observation exists, say 'Nothing to save.' "
+    "and stop."
 )
 
 _SKILL_REVIEW_PROMPT = (
@@ -239,9 +244,10 @@ _SKILL_REVIEW_PROMPT = (
     "style/format/workflow preference, classify it before writing. Stable global identity "
     "or communication preferences may be proposed as LONG_TERM_MEMORY but require explicit "
     "user approval. Project-specific workflow and mutable operational status are "
-    "PROJECT_STATE and belong in the registered status file. Reusable ways to do a class of "
+    "PROJECT_STATE and belong in the registered status file. Dynamic time/location/activity/"
+    "schedule/client/host/weather context is SITUATION_STATE. Reusable ways to do a class of "
     "task belong in the governing SKILL.md. Never use memory as a substitute for project "
-    "state or a skill.\n\n"
+    "state, situation state, or a skill.\n\n"
     "If you notice two existing skills that overlap, note it in your "
     "reply — the background curator handles consolidation at scale.\n\n"
     "Protected skills (DO NOT edit these):\n"
@@ -281,7 +287,7 @@ _SKILL_REVIEW_PROMPT = (
 
 _COMBINED_REVIEW_PROMPT = (
     "Review the conversation above and classify candidate learnings as "
-    "LONG_TERM_MEMORY, PROJECT_STATE, SKILL, SESSION_HISTORY, or NOTHING.\n\n"
+    "LONG_TERM_MEMORY, PROJECT_STATE, SITUATION_STATE, SKILL, SESSION_HISTORY, or NOTHING.\n\n"
     "**Long-term memory**: stable user identity, long-lived preferences, global principles, "
     "and stable environment facts only. An exact proposal and benefit must already have "
     "explicit user approval before calling memory.\n\n"
@@ -289,6 +295,10 @@ _COMBINED_REVIEW_PROMPT = (
     "decisions, trusted baseline, and next action. Get directly when the project is known and "
     "resolve only when unclear. Update only for a verified state delta; unchanged/read-only "
     "work requires no write. Never route it to memory.\n\n"
+    "**Situation state**: sourced, expiring awareness of time, user location/activity, "
+    "schedule, current client, host/devices, weather/external conditions, and operational "
+    "constraints. Update direct statements or verified observations automatically; inference "
+    "must be labeled and short-lived and cannot authorize sensitive/high-impact action.\n\n"
     "**Skills**: reusable ways to do this class of task. Be ACTIVE when a real reusable "
     "lesson exists, but do not manufacture one. SESSION_HISTORY needs no write here and "
     "NOTHING is valid when evidence is weak or duplicated.\n\n"
@@ -760,7 +770,7 @@ def _run_review_in_thread(
             # Hardcoding ["memory", "skills"] granted the review LLM the MEMORY.md
             # read/write tool even when a profile set memory_enabled: false,
             # contaminating a memory-disabled profile (#54937 layer 2).
-            review_toolsets = ["skills", "project_state"]
+            review_toolsets = ["skills", "project_state", "situation_state"]
             if review_agent._memory_enabled or review_agent._user_profile_enabled:
                 review_toolsets.insert(0, "memory")
             review_whitelist = {
@@ -770,11 +780,15 @@ def _run_review_in_thread(
                     quiet_mode=True,
                 )
             }
+            # Profile plugin toolsets are not part of the core static resolver.
+            # Adding exact names here only permits dispatch when those plugins
+            # are already registered; it does not load or grant other plugins.
+            review_whitelist.update({"project_state", "situation_state"})
             set_thread_tool_whitelist(
                 review_whitelist,
                 deny_msg_fmt=(
                     "Background review denied non-whitelisted tool: "
-                    "{tool_name}. Only memory/project-state/skill tools are allowed."
+                    "{tool_name}. Only memory/project-state/situation-state/skill tools are allowed."
                 ),
             )
             try:
@@ -795,7 +809,7 @@ def _run_review_in_thread(
                 review_agent.run_conversation(
                     user_message=(
                         prompt
-                        + "\n\nYou can only call memory, project_state, and skill "
+                        + "\n\nYou can only call memory, project_state, situation_state, and skill "
                         "management tools. Other tools will be denied "
                         "at runtime — do not attempt them."
                     ),

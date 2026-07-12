@@ -151,12 +151,12 @@ MEMORY_GUIDANCE = (
     "and high-signal. Before any memory add/replace/remove, state the exact proposed content "
     "and benefit and obtain explicit user consent; when the write-approval gate is enabled, "
     "use it as the hard enforcement layer.\n"
-    "Classify before writing: mutable project/task status is PROJECT_STATE and belongs in "
-    "the registered project status file; reusable procedures belong in skills; completed "
-    "work and one-off history belong in session history/session_search; otherwise save "
-    "nothing. Never put project baselines, blockers, next steps, current model/version, "
-    "temporary decisions, task progress, run results, PR/issue/commit identifiers, or "
-    "workflow procedures in persistent memory.\n"
+    "Classify before writing: mutable project/task status is PROJECT_STATE; dynamic time, "
+    "location, activity, schedule, client, host/device, weather, and operational context is "
+    "SITUATION_STATE; reusable procedures belong in skills; completed work and one-off history "
+    "belong in session history/session_search; otherwise save nothing. Never put project "
+    "baselines, blockers, next steps, transient environment state, task progress, run results, "
+    "PR/issue/commit identifiers, or workflow procedures in persistent memory.\n"
     "Write memories as declarative facts, not instructions to yourself. "
     "'User prefers concise responses' ✓ — 'Always respond concisely' ✗."
 )
@@ -171,6 +171,19 @@ PROJECT_STATE_GUIDANCE = (
     "current snapshot; unchanged content is a no-op. Do not use it as a history log, update it "
     "after read-only/explanatory work, or copy it into persistent memory. Reusable execution "
     "methods still belong in skills."
+)
+
+SITUATION_STATE_GUIDANCE = (
+    "SITUATION_STATE is dynamic situational awareness, not Memory or project progress: live "
+    "time, user location/activity, schedule, active client, Hermes host/devices, weather/external "
+    "conditions, and operational constraints. Read it only when situation can change timing, "
+    "delivery, device choice, privacy handling, or execution. Update direct statements and "
+    "verified observations automatically with source, confidence, sensitivity, and a reasonable "
+    "expiry; do not ask for approval. Keep user location, active client, and agent-host location "
+    "separate. Direct recent user statements outrank live observations, calendar/schedule, then "
+    "inference. Inference may adjust low-risk assistance but never authorizes sensitive, PHI, "
+    "external-sharing, destructive, or other high-impact actions. Time is computed live; weather "
+    "and schedule are refreshed only when relevant. Do not persist weak guesses."
 )
 
 SESSION_SEARCH_GUIDANCE = (

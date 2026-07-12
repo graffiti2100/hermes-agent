@@ -37,6 +37,7 @@ from agent.prompt_builder import (
     PLATFORM_HINTS,
     PROJECT_STATE_GUIDANCE,
     SESSION_SEARCH_GUIDANCE,
+    SITUATION_STATE_GUIDANCE,
     SKILLS_GUIDANCE,
     STEER_CHANNEL_NOTE,
     TASK_COMPLETION_GUIDANCE,
@@ -191,6 +192,8 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         tool_guidance.append(MEMORY_GUIDANCE)
     if "project_state" in agent.valid_tool_names:
         tool_guidance.append(PROJECT_STATE_GUIDANCE)
+    if "situation_state" in agent.valid_tool_names:
+        tool_guidance.append(SITUATION_STATE_GUIDANCE)
     if "session_search" in agent.valid_tool_names:
         tool_guidance.append(SESSION_SEARCH_GUIDANCE)
     if "skill_manage" in agent.valid_tool_names:
