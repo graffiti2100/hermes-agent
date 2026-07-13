@@ -511,8 +511,39 @@ def _sync_failover_system_message(agent, api_messages, active_system_prompt):
         effective = sp
         if agent.ephemeral_system_prompt:
             effective = (effective + "\n\n" + agent.ephemeral_system_prompt).strip()
+        effective = _with_pre_final_verification_reminder(agent, effective)
         api_messages[0]["content"] = effective
     return sp
+
+
+def _with_pre_final_verification_reminder(agent, effective_system: str) -> str:
+    """Append ephemeral verification control before the model's only final answer.
+
+    The reminder is derived from the verification ledger after a successful file
+    mutation.  It is added to the API-call system prompt only; it never enters the
+    durable transcript and never impersonates a new user turn.
+    """
+    try:
+        from agent.verification_stop import (
+            build_pre_final_verification_reminder,
+            verify_on_stop_enabled,
+        )
+
+        if not verify_on_stop_enabled():
+            return effective_system
+        reminder = build_pre_final_verification_reminder(
+            session_id=getattr(agent, "session_id", None),
+            changed_paths=getattr(agent, "_turn_file_mutation_paths", set()),
+        )
+    except Exception:
+        logger.debug("pre-final verification reminder check failed", exc_info=True)
+        return effective_system
+
+    if not reminder:
+        return effective_system
+    if effective_system:
+        return (effective_system + "\n\n" + reminder).strip()
+    return reminder
 
 
 def run_conversation(
@@ -842,6 +873,9 @@ def run_conversation(
         effective_system = active_system_prompt or ""
         if agent.ephemeral_system_prompt:
             effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()
+        effective_system = _with_pre_final_verification_reminder(
+            agent, effective_system
+        )
         if effective_system:
             api_messages = [{"role": "system", "content": effective_system}] + api_messages
 
@@ -5095,10 +5129,10 @@ def run_conversation(
                 final_msg = agent._build_assistant_message(assistant_message, finish_reason)
 
                 # Pop thinking-only prefill and empty-response retry
-                # scaffolding before appending either a final response or a
-                # verification-stop follow-up. These internal turns are only
-                # for the next API retry and should not become durable
-                # transcript context.
+                # scaffolding before appending the final response or invoking an
+                # explicitly configured custom pre_verify hook. These internal
+                # turns are only for the next API retry and should not become
+                # durable transcript context.
                 while (
                     messages
                     and isinstance(messages[-1], dict)
@@ -5110,58 +5144,10 @@ def run_conversation(
                 ):
                     messages.pop()
 
-                try:
-                    from agent.verification_stop import (
-                        build_verify_on_stop_nudge,
-                        verify_on_stop_enabled,
-                    )
-
-                    if verify_on_stop_enabled():
-                        _verify_nudge = build_verify_on_stop_nudge(
-                            session_id=getattr(agent, "session_id", None),
-                            changed_paths=getattr(agent, "_turn_file_mutation_paths", set()),
-                            attempts=getattr(agent, "_verification_stop_nudges", 0),
-                        )
-                    else:
-                        _verify_nudge = None
-                except Exception:
-                    logger.debug("verification stop-loop check failed", exc_info=True)
-                    _verify_nudge = None
-
-                if _verify_nudge:
-                    agent._verification_stop_nudges = (
-                        getattr(agent, "_verification_stop_nudges", 0) + 1
-                    )
-                    final_msg["finish_reason"] = "verification_required"
-                    final_msg["_verification_stop_synthetic"] = True
-                    messages.append(final_msg)
-                    # Keep the attempted final answer in model history so the
-                    # synthetic user nudge preserves role alternation, but do
-                    # not surface it to the user as an interim answer. The
-                    # whole point of this guard is to prevent premature
-                    # "done" claims before checks run. Both the attempted
-                    # answer and the nudge are flagged synthetic so neither
-                    # persists — otherwise the resumed transcript keeps a
-                    # premature "done" with the nudge stripped, producing an
-                    # assistant→assistant adjacency. (#55733)
-                    messages.append({
-                        "role": "user",
-                        "content": _verify_nudge,
-                        "_verification_stop_synthetic": True,
-                    })
-                    agent._session_messages = messages
-                    # Run the verification-stop loop silently — the nudge is an
-                    # internal turn that should not add noise to the user's
-                    # terminal. Keep a debug breadcrumb in agent.log for tracing.
-                    logger.debug("verification stop-loop nudge issued (attempt %d)",
-                                 agent._verification_stop_nudges)
-                    continue
-
-                # User verification-loop gate: when the agent edited code this
-                # turn, let a registered `pre_verify` hook (plugin/shell) keep it
-                # going one more turn. The shipped guidance is folded into the
-                # evidence-based verify-on-stop nudge above, so this path has no
-                # default continuation cost.
+                # User verification-loop gate: an explicitly registered custom
+                # `pre_verify` hook may still request one bounded continuation.
+                # Built-in verification guidance is injected before the model call
+                # above and never reaches this post-final path.
                 _verify_nudge2 = None
                 _edited = sorted(getattr(agent, "_turn_file_mutation_paths", set()) or [])
                 _attempt = getattr(agent, "_pre_verify_nudges", 0)

@@ -1,8 +1,9 @@
-"""Turn-end verification guard for coding edits.
+"""Pre-final verification guidance for coding edits.
 
 This module is intentionally policy-only. It never runs checks itself; it turns
-the passive verification ledger into a bounded follow-up when the model tries to
-finish immediately after editing code without fresh evidence.
+the passive verification ledger into ephemeral system guidance before the model
+writes its one user-visible final response. The guidance never impersonates a
+user message and never replaces the primary task report.
 """
 
 from __future__ import annotations
@@ -242,19 +243,22 @@ def _status_detail(status: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def build_verify_on_stop_nudge(
+def build_pre_final_verification_reminder(
     *,
     session_id: str | None,
     changed_paths: Iterable[str],
-    attempts: int = 0,
-    max_attempts: int = 2,
 ) -> str | None:
-    """Return a synthetic follow-up when edited code lacks fresh verification."""
+    """Return pre-final system guidance when edited code lacks fresh evidence.
+
+    This reminder is injected before the model's next response.  It is control
+    context, not a synthetic user turn, and therefore cannot replace the real
+    user intent or require a second user-visible final answer.
+    """
     # Drop documentation/prose paths (markdown, skills, README, LICENSE, ...) —
     # they carry no verifiable behavior, so a turn that touched only those has
-    # nothing to verify and must not nudge.
+    # nothing to verify and must not add a reminder.
     paths = sorted({str(p) for p in _filter_verifiable_paths(changed_paths)})
-    if not paths or attempts >= max_attempts:
+    if not paths:
         return None
 
     snapshot = _verification_snapshot(session_id=session_id, changed_paths=paths)
@@ -300,14 +304,42 @@ def build_verify_on_stop_nudge(
         )
 
     return (
-        "[System: You edited code in this turn, but the workspace does not have "
-        "fresh passing verification evidence yet.\n\n"
+        "[PRE-FINAL VERIFICATION CONTROL — This is not a new user request. "
+        "Continue the original task and preserve all standing reporting preferences "
+        "from the system prompt, Memory, and User Profile. You edited code in this "
+        "turn, but the workspace does not have fresh passing verification evidence yet.\n\n"
         f"Verification status: {_status_detail(status)}\n\n"
         f"Changed paths:\n{_format_changed_paths(paths)}\n\n"
-        f"{command_instruction} If verification is not possible, explain the "
-        "concrete blocker instead of claiming the work is fully verified."
+        f"{command_instruction} Do not produce the user-visible final response until "
+        "verification passes or a concrete blocker prevents it. Then produce one "
+        "integrated final response that answers the original request first, reports "
+        "the primary task status and impact/blockers, includes verification only as "
+        "supporting evidence, and gives the next step. Never replace the work report "
+        "with a test, temporary-script, syntax-check, or workspace-cleanup receipt. "
+        "If verification is not possible, report that blocker honestly in the same "
+        "integrated final response instead of claiming the work is fully verified."
         f"{addendum}]"
     )
 
 
-__all__ = ["build_verify_on_stop_nudge", "verify_on_stop_enabled"]
+def build_verify_on_stop_nudge(
+    *,
+    session_id: str | None,
+    changed_paths: Iterable[str],
+    attempts: int = 0,
+    max_attempts: int = 2,
+) -> str | None:
+    """Backward-compatible wrapper for callers/tests using the old function name."""
+    if attempts >= max_attempts:
+        return None
+    return build_pre_final_verification_reminder(
+        session_id=session_id,
+        changed_paths=changed_paths,
+    )
+
+
+__all__ = [
+    "build_pre_final_verification_reminder",
+    "build_verify_on_stop_nudge",
+    "verify_on_stop_enabled",
+]
