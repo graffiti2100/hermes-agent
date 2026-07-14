@@ -1,17 +1,12 @@
-"""Regression tests for the Codex time-to-first-byte (TTFB) watchdog.
+"""Regression tests for the Codex first-valid-SSE watchdog.
 
 The chatgpt.com/backend-api/codex endpoint has an intermittent failure mode
-where it accepts the connection but never emits a single stream event. The
-watchdog in ``interruptible_api_call`` kills such a connection at a short TTFB
-cutoff (instead of waiting out the much longer wall-clock stale timeout) so the
-retry loop can reconnect promptly. Once any stream event arrives, the TTFB
-watchdog is satisfied and a separate idle watchdog handles streams that stop
-emitting SSE events.
-
-The "bytes flowing" signal is ``agent._codex_stream_last_event_ts``, set on
-*any* event by ``codex_runtime.run_codex_stream`` — so reasoning-only or
-tool-call-only turns (which emit no output-text deltas) are not mistaken for a
-stall.
+where it accepts the connection but never emits a parsed SSE event. The
+watchdog in ``interruptible_api_call`` closes such a connection at a bounded
+first-event cutoff instead of waiting out the longer generic stale timeout.
+HTTP headers, first raw body bytes, and first valid SSE are observed separately;
+once a valid SSE arrives, the independent event-idle watchdog handles streams
+that stop producing parsed events.
 """
 
 from __future__ import annotations
@@ -75,7 +70,7 @@ def test_first_event_policy_is_45_seconds_for_two_attempts_and_then_exhausts(
 def test_ttfb_kills_when_no_stream_event(tmp_path, monkeypatch):
     """Backend accepts the connection but emits no event -> killed at the TTFB
     cutoff, well before the 60s wall-clock stale timeout, with a retryable
-    TimeoutError and a ``codex_ttfb_kill`` close reason."""
+    TimeoutError and a ``codex_first_event_kill`` close reason."""
     from agent import chat_completion_helpers as h
 
     agent = _make_codex_agent(tmp_path, monkeypatch)
@@ -109,8 +104,8 @@ def test_ttfb_kills_when_no_stream_event(tmp_path, monkeypatch):
         with pytest.raises(TimeoutError) as excinfo:
             h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": "hi"})
         elapsed = time.time() - t0
-        assert "TTFB" in str(excinfo.value)
-        assert "codex_ttfb_kill" in closes
+        assert "first-event" in str(excinfo.value)
+        assert "codex_first_event_kill" in closes
         # ~1s cutoff + 2s join grace; must be far under the 60s stale timeout.
         assert elapsed < 15, f"TTFB watchdog took {elapsed:.1f}s"
     finally:
@@ -154,7 +149,7 @@ def test_ttfb_default_tolerates_slow_first_event(tmp_path, monkeypatch):
 
     resp = h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": "hi"})
     assert resp is sentinel
-    assert "codex_ttfb_kill" not in closes
+    assert "codex_first_event_kill" not in closes
 
 
 def test_ttfb_includes_silent_hang_hint_for_gpt_5_5(tmp_path, monkeypatch):
@@ -197,7 +192,7 @@ def test_ttfb_includes_silent_hang_hint_for_gpt_5_5(tmp_path, monkeypatch):
         assert "gpt-5.4" in message
         assert "gpt-5.3-codex" in message
         assert "gpt-5.4-codex" in message
-        assert "codex_ttfb_kill" in closes
+        assert "codex_first_event_kill" in closes
         assert statuses, "expected a user-facing watchdog status"
         assert any("gpt-5.4" in s and "gpt-5.3-codex" in s for s in statuses)
     finally:
@@ -240,8 +235,8 @@ def test_ttfb_high_env_is_capped_for_openai_codex(tmp_path, monkeypatch):
         with pytest.raises(TimeoutError) as excinfo:
             h.interruptible_api_call(agent, {"model": "gpt-5.4", "input": "hi"})
         elapsed = time.time() - t0
-        assert "TTFB threshold: 1s" in str(excinfo.value)
-        assert "codex_ttfb_kill" in closes
+        assert "first-event threshold: 1s" in str(excinfo.value)
+        assert "codex_first_event_kill" in closes
         assert elapsed < 15, f"TTFB watchdog ignored cap and took {elapsed:.1f}s"
     finally:
         stop["flag"] = True
@@ -282,7 +277,7 @@ def test_ttfb_does_not_kill_when_events_flow(tmp_path, monkeypatch):
 
     resp = h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": "hi"})
     assert resp is sentinel
-    assert "codex_ttfb_kill" not in closes
+    assert "codex_first_event_kill" not in closes
 
 
 def test_event_idle_kills_after_first_event_then_silence(tmp_path, monkeypatch):
@@ -323,9 +318,9 @@ def test_event_idle_kills_after_first_event_then_silence(tmp_path, monkeypatch):
     try:
         with pytest.raises(TimeoutError) as excinfo:
             h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": "hi"})
-        assert "after first byte" in str(excinfo.value)
+        assert "after valid SSE activity" in str(excinfo.value)
         assert "codex_stream_idle_kill" in closes
-        assert "codex_ttfb_kill" not in closes
+        assert "codex_first_event_kill" not in closes
     finally:
         stop["flag"] = True
 
@@ -378,7 +373,7 @@ def test_large_codex_request_still_has_first_event_protection(tmp_path, monkeypa
                 {"model": "gpt-5.5", "input": large_input},
                 retry_attempt=1,
             )
-        assert "codex_ttfb_kill" in closes
+        assert "codex_first_event_kill" in closes
     finally:
         stop["flag"] = True
 
@@ -414,8 +409,8 @@ def test_large_codex_request_env_override_still_reconnects(tmp_path, monkeypatch
     try:
         with pytest.raises(TimeoutError) as excinfo:
             h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": large_input})
-        assert "TTFB threshold: 1s" in str(excinfo.value)
-        assert "codex_ttfb_kill" in closes
+        assert "first-event threshold: 1s" in str(excinfo.value)
+        assert "codex_first_event_kill" in closes
     finally:
         stop["flag"] = True
 

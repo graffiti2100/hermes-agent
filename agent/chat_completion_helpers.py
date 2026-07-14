@@ -221,6 +221,34 @@ def interruptible_api_call(
     except (TypeError, ValueError):
         retry_attempt = 1
 
+    _codex_trace = None
+    if agent.api_mode == "codex_responses":
+        try:
+            from agent.codex_stream_observability import (
+                CodexStreamTrace,
+                endpoint_type_for,
+                reasoning_effort_from,
+            )
+
+            retry_reason = (
+                "initial"
+                if retry_attempt <= 1
+                else getattr(agent, "_codex_stream_retry_reason", None) or "retry"
+            )
+            _codex_trace = CodexStreamTrace(
+                provider=getattr(agent, "provider", ""),
+                endpoint_type=endpoint_type_for(
+                    getattr(agent, "provider", ""),
+                    getattr(agent, "base_url", ""),
+                ),
+                model=api_kwargs.get("model", "unknown"),
+                reasoning_effort=reasoning_effort_from(api_kwargs),
+                attempt_number=retry_attempt,
+                retry_reason=retry_reason,
+            )
+        except Exception:
+            logger.debug("Codex stream trace initialization failed", exc_info=True)
+
     result = {"response": None, "error": None}
     request_client_holder = {"client": None, "owner_tid": None}
     request_client_lock = threading.Lock()
@@ -233,6 +261,38 @@ def interruptible_api_call(
     # a network bug and surfaced to the caller. (PR #6600 — cascading interrupt
     # hang.)
     _request_cancelled = {"value": False}
+
+    def _finish_codex_trace(
+        *,
+        outcome: str | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        if _codex_trace is None:
+            return
+        try:
+            response = result.get("response")
+            if outcome is None:
+                if _request_cancelled["value"]:
+                    outcome = "cancelled"
+                elif response is not None:
+                    status = str(
+                        getattr(response, "status", "completed") or "completed"
+                    ).lower()
+                    outcome = "completed" if status == "completed" else "unknown_error"
+                else:
+                    error = error or result.get("error")
+                    outcome = _codex_trace.classify_error(error)
+            summary = _codex_trace.finalize(
+                outcome=outcome,
+                response=response,
+                error=error or result.get("error"),
+            )
+            if summary.get("outcome") == "completed":
+                agent._codex_stream_retry_reason = None
+            else:
+                agent._codex_stream_retry_reason = summary.get("outcome")
+        except Exception:
+            logger.debug("Codex stream trace finalization failed", exc_info=True)
 
     def _set_request_client(client):
         with request_client_lock:
@@ -284,6 +344,23 @@ def interruptible_api_call(
                         api_kwargs=api_kwargs,
                     )
                 )
+                if _codex_trace is not None:
+                    try:
+                        from agent.codex_stream_observability import (
+                            attach_codex_response_observer,
+                        )
+
+                        setattr(
+                            request_client,
+                            "_hermes_codex_stream_trace",
+                            _codex_trace,
+                        )
+                        attach_codex_response_observer(request_client, _codex_trace)
+                    except Exception:
+                        logger.debug(
+                            "Codex request transport observation setup failed",
+                            exc_info=True,
+                        )
                 result["response"] = agent._run_codex_stream(
                     api_kwargs,
                     client=request_client,
@@ -341,7 +418,10 @@ def interruptible_api_call(
                 return
             result["error"] = e
         finally:
-            _close_request_client_once("request_complete")
+            try:
+                _close_request_client_once("request_complete")
+            finally:
+                _finish_codex_trace()
 
     # ── Stale-call timeout (mirrors streaming stale detector) ────────
     # Non-streaming calls return nothing until the full response is
@@ -374,10 +454,10 @@ def interruptible_api_call(
     # First-event cutoff.  Large context never disables this protection: a
     # silent Codex connection receives two bounded 45-second attempts, then the
     # conversation loop falls back or reports the terminal provider error.
-    _ttfb_enabled = _codex_watchdog_enabled
-    _ttfb_timeout, _ttfb_attempts_exhausted = codex_first_event_policy(retry_attempt)
-    if _ttfb_timeout <= 0:
-        _ttfb_enabled = False
+    _first_event_enabled = _codex_watchdog_enabled
+    _first_event_timeout, _first_event_attempts_exhausted = codex_first_event_policy(retry_attempt)
+    if _first_event_timeout <= 0:
+        _first_event_enabled = False
 
     _codex_idle_enabled = _codex_watchdog_enabled
     _codex_idle_timeout = _env_float(
@@ -406,7 +486,7 @@ def interruptible_api_call(
             api_kwargs.get("model", "unknown"),
             _est_tokens_for_codex_watchdog,
             retry_attempt,
-            _ttfb_timeout,
+            _first_event_timeout,
         )
 
     t = threading.Thread(target=_call, daemon=True)
@@ -439,14 +519,13 @@ def interruptible_api_call(
                 _elapsed,
             )
 
-        # TTFB detector: the Codex stream has produced no event at all and
-        # we're past the first-byte cutoff → the backend opened the
-        # connection but isn't responding. Kill it so the retry loop can
-        # reconnect (a fresh connection typically succeeds in seconds),
-        # instead of waiting out the much longer wall-clock stale timeout.
+        # First-event detector: the Codex stream has produced no parsed SSE
+        # event and has exceeded the bounded first-event cutoff. Close the
+        # connection so the retry loop can reconnect, instead of waiting out
+        # the much longer generic wall-clock stale timeout.
         if (
-            _ttfb_enabled
-            and _elapsed > _ttfb_timeout
+            _first_event_enabled
+            and _elapsed > _first_event_timeout
             and getattr(agent, "_codex_stream_last_event_ts", None) is None
         ):
             _silent_hint: Optional[str] = None
@@ -458,9 +537,17 @@ def interruptible_api_call(
                     _silent_hint = None
             _termination_reason = (
                 "no_first_event_exhausted"
-                if _ttfb_attempts_exhausted
+                if _first_event_attempts_exhausted
                 else "no_first_event"
             )
+            _observed_timeout_outcome = "first_sse_timeout"
+            if _codex_trace is not None:
+                _observed_timeout_outcome = _codex_trace.timeout_outcome()
+                _codex_trace.set_watchdog(
+                    name="first_event_watchdog",
+                    limit_seconds=_first_event_timeout,
+                    outcome=_observed_timeout_outcome,
+                )
             logger.warning(
                 "Codex watchdog termination session=%s provider=%s model=%s "
                 "context_tokens=%s retry_attempt=%s first_event_timeout_seconds=%.1f "
@@ -470,13 +557,13 @@ def interruptible_api_call(
                 api_kwargs.get("model", "unknown"),
                 _est_tokens_for_codex_watchdog,
                 retry_attempt,
-                _ttfb_timeout,
+                _first_event_timeout,
                 _elapsed,
                 _termination_reason,
             )
             _next_action = (
                 "Two attempts exhausted; reporting provider failure."
-                if _ttfb_attempts_exhausted
+                if _first_event_attempts_exhausted
                 else "Closing connection and retrying once."
             )
             if _silent_hint:
@@ -492,7 +579,7 @@ def interruptible_api_call(
                     f"{api_kwargs.get('model', 'unknown')}). {_next_action}"
                 )
             try:
-                _close_request_client_once("codex_ttfb_kill")
+                _close_request_client_once("codex_first_event_kill")
             except Exception:
                 pass
             agent._touch_activity(
@@ -504,18 +591,22 @@ def interruptible_api_call(
                 _suffix = f" {_silent_hint}" if _silent_hint else ""
                 _timeout_error = TimeoutError(
                     f"Codex stream produced no first event within {int(_elapsed)}s "
-                    f"(TTFB threshold: {int(_ttfb_timeout)}s, "
+                    f"(first-event threshold: {int(_first_event_timeout)}s, "
                     f"attempt: {retry_attempt}/2).{_suffix}"
                 )
                 _timeout_error.codex_no_first_event = True
                 _timeout_error.retry_attempt = retry_attempt
-                _timeout_error.attempts_exhausted = _ttfb_attempts_exhausted
+                _timeout_error.attempts_exhausted = _first_event_attempts_exhausted
                 _timeout_error.termination_reason = _termination_reason
                 result["error"] = _timeout_error
-            if _ttfb_attempts_exhausted:
+            if _first_event_attempts_exhausted:
                 agent._codex_first_event_retry_started_monotonic = None
             else:
                 agent._codex_first_event_retry_started_monotonic = _call_start
+            _finish_codex_trace(
+                outcome=_observed_timeout_outcome,
+                error=result.get("error"),
+            )
             break
 
         # Stream-idle detector: the Codex backend emitted at least one SSE
@@ -528,6 +619,12 @@ def interruptible_api_call(
             and (time.monotonic() - _last_codex_event_ts) > _codex_idle_timeout
         ):
             _event_stale_elapsed = time.monotonic() - _last_codex_event_ts
+            if _codex_trace is not None:
+                _codex_trace.set_watchdog(
+                    name="event_stale_watchdog",
+                    limit_seconds=_codex_idle_timeout,
+                    outcome="event_stale_timeout",
+                )
             logger.warning(
                 "Codex watchdog termination session=%s provider=%s model=%s "
                 "context_tokens=%s retry_attempt=%s last_sse_age_seconds=%.3f "
@@ -544,7 +641,7 @@ def interruptible_api_call(
             )
             agent._buffer_status(
                 f"⚠️ Codex stream sent no events for {int(_event_stale_elapsed)}s "
-                f"after first byte (model: {api_kwargs.get('model', 'unknown')}). "
+                f"after valid SSE activity (model: {api_kwargs.get('model', 'unknown')}). "
                 f"Reconnecting."
             )
             try:
@@ -558,8 +655,12 @@ def interruptible_api_call(
             if result["error"] is None and result["response"] is None:
                 result["error"] = TimeoutError(
                     f"Codex stream produced no SSE events for {int(_event_stale_elapsed)}s "
-                    f"after first byte (threshold: {int(_codex_idle_timeout)}s)"
+                    f"after valid SSE activity (threshold: {int(_codex_idle_timeout)}s)"
                 )
+            _finish_codex_trace(
+                outcome="event_stale_timeout",
+                error=result.get("error"),
+            )
             break
 
         # Generic wall-clock protection remains for non-Codex/non-streaming
@@ -581,6 +682,12 @@ def interruptible_api_call(
                     _silent_hint = _hint_fn(model=api_kwargs.get("model"))
                 except Exception:
                     _silent_hint = None
+            if _codex_trace is not None:
+                _codex_trace.set_watchdog(
+                    name="generic_stale_watchdog",
+                    limit_seconds=_stale_timeout,
+                    outcome=_codex_trace.timeout_outcome(),
+                )
             logger.warning(
                 "Non-streaming API call stale for %.0fs (threshold %.0fs). "
                 "model=%s context=~%s tokens. Killing connection.",
@@ -624,6 +731,11 @@ def interruptible_api_call(
                         f"Non-streaming API call timed out after {int(_elapsed)}s "
                         f"with no response (threshold: {int(_stale_timeout)}s)"
                     )
+            if _codex_trace is not None:
+                _finish_codex_trace(
+                    outcome=_codex_trace.timeout_outcome(),
+                    error=result.get("error"),
+                )
             break
 
         if agent._interrupt_requested:
@@ -632,6 +744,8 @@ def interruptible_api_call(
             # cancel and exits cleanly instead of surfacing a network error or
             # (in the streaming path) burning full retry cycles. (#6600)
             _request_cancelled["value"] = True
+            if _codex_trace is not None:
+                _codex_trace.mark_cancelled()
             if _codex_watchdog_enabled:
                 logger.info(
                     "Codex watchdog termination session=%s provider=%s model=%s "
@@ -659,8 +773,10 @@ def interruptible_api_call(
                     _close_request_client_once("interrupt_abort")
             except Exception:
                 pass
+            _finish_codex_trace(outcome="cancelled")
             raise InterruptedError("Agent interrupted during API call")
     if result["error"] is not None:
+        _finish_codex_trace(error=result["error"])
         raise result["error"]
     _retry_started = getattr(
         agent, "_codex_first_event_retry_started_monotonic", None
@@ -676,6 +792,7 @@ def interruptible_api_call(
             time.monotonic() - _retry_started,
         )
         agent._codex_first_event_retry_started_monotonic = None
+    _finish_codex_trace(outcome="completed")
     return result["response"]
 
 

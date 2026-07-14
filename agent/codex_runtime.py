@@ -530,6 +530,7 @@ def _consume_codex_event_stream(
     on_text_delta=None,
     on_reasoning_delta=None,
     on_first_delta=None,
+    on_output_token=None,
     on_event=None,
     interrupt_check=None,
 ) -> SimpleNamespace:
@@ -561,7 +562,9 @@ def _consume_codex_event_stream(
       once a function_call event is seen (so tool-call turns don't bleed text
       into the chat).
     * ``on_reasoning_delta(str)`` — fires per ``response.reasoning.*.delta``.
-    * ``on_first_delta()`` — one-shot, fires on the first text delta only.
+    * ``on_first_delta()`` — one-shot, fires on the first visible text delta only.
+    * ``on_output_token()`` — observer invoked for each non-empty
+      ``response.output_text.delta``; the trace records only the first.
     * ``on_event(event)`` — fires for every event before any other processing.
       Used for watchdog activity, debug logging, anything wire-shape-agnostic.
     * ``interrupt_check()`` — returns True to break the loop early.
@@ -623,6 +626,11 @@ def _consume_codex_event_stream(
 
         if "output_text.delta" in event_type or event_type == "response.output_text.delta":
             delta_text = _event_field(event, "delta", "")
+            if delta_text and on_output_token is not None:
+                try:
+                    on_output_token()
+                except Exception:
+                    logger.debug("Codex stream on_output_token raised", exc_info=True)
             is_commentary_delta = active_message_phase in {"commentary", "analysis"}
             if delta_text and is_commentary_delta:
                 # Commentary streams through the reasoning channel, not the
@@ -755,6 +763,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     import httpx as _httpx
 
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
+    codex_trace = getattr(active_client, "_hermes_codex_stream_trace", None)
     max_stream_retries = 1
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []
@@ -771,7 +780,13 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         # event.  Use a monotonic clock so wall-clock adjustments cannot create
         # false timeout or negative-age decisions.
         agent._codex_stream_last_event_ts = time.monotonic()
+        if codex_trace is not None:
+            codex_trace.record_valid_sse()
         agent._touch_activity("receiving stream response")
+
+    def _on_output_token() -> None:
+        if codex_trace is not None:
+            codex_trace.record_first_output_token()
 
     def _interrupt_check() -> bool:
         return bool(agent._interrupt_requested)
@@ -808,6 +823,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     on_text_delta=_on_text_delta,
                     on_reasoning_delta=_on_reasoning_delta,
                     on_first_delta=on_first_delta,
+                    on_output_token=_on_output_token,
                     on_event=_on_event,
                     interrupt_check=_interrupt_check,
                 )
