@@ -4579,10 +4579,19 @@ class AIAgent:
                 drop_context_1m_beta=_drop_1m,
             )
 
-    def _interruptible_api_call(self, api_kwargs: dict):
+    def _interruptible_api_call(
+        self,
+        api_kwargs: dict,
+        *,
+        retry_attempt: int | None = None,
+    ):
         """Forwarder — see ``agent.chat_completion_helpers.interruptible_api_call``."""
         from agent.chat_completion_helpers import interruptible_api_call
-        return interruptible_api_call(self, api_kwargs)
+        return interruptible_api_call(
+            self,
+            api_kwargs,
+            retry_attempt=retry_attempt,
+        )
 
     # ── Unified streaming API call ─────────────────────────────────────────
 

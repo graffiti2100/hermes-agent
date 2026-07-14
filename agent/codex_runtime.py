@@ -767,8 +767,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         agent._fire_reasoning_delta(text)
 
     def _on_event(event: Any) -> None:
-        # TTFB watchdog and activity touch — runs once per SSE event.
-        agent._codex_stream_last_event_ts = time.time()
+        # First-event and idle watchdog activity — runs once per parsed SSE
+        # event.  Use a monotonic clock so wall-clock adjustments cannot create
+        # false timeout or negative-age decisions.
+        agent._codex_stream_last_event_ts = time.monotonic()
         agent._touch_activity("receiving stream response")
 
     def _interrupt_check() -> bool:

@@ -821,6 +821,36 @@ def test_run_conversation_codex_plain_text(monkeypatch):
     assert result["messages"][-1]["content"] == "OK"
 
 
+def test_run_conversation_codex_no_first_event_stops_after_two_attempts(monkeypatch):
+    """Two closed first-event attempts are terminal when no fallback exists."""
+    agent = _build_agent(monkeypatch)
+    attempts: list[int] = []
+
+    def _no_first_event(api_kwargs):
+        attempt = getattr(agent, "_codex_provider_retry_attempt", 1)
+        attempts.append(attempt)
+        error = TimeoutError(
+            f"Codex produced no first event (attempt {attempt}/2)"
+        )
+        error.codex_no_first_event = True
+        error.retry_attempt = attempt
+        error.attempts_exhausted = attempt >= 2
+        error.termination_reason = (
+            "no_first_event_exhausted" if attempt >= 2 else "no_first_event"
+        )
+        raise error
+
+    monkeypatch.setattr(agent, "_interruptible_api_call", _no_first_event)
+
+    result = agent.run_conversation("Say OK")
+
+    assert attempts == [1, 2]
+    assert result["completed"] is False
+    assert result["failed"] is True
+    assert result["termination_reason"] == "no_first_event_exhausted"
+    assert "two 45-second attempts" in result["final_response"]
+
+
 def test_run_conversation_codex_empty_output_with_output_text(monkeypatch):
     """Regression: empty response.output + valid output_text should succeed,
     not trigger retry/fallback. The validation stage must defer to

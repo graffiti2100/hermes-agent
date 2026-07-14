@@ -1338,11 +1338,25 @@ def run_conversation(
                         _use_streaming = False
 
                 def _perform_api_call(next_api_kwargs):
-                    if _use_streaming:
-                        return agent._interruptible_streaming_api_call(
-                            next_api_kwargs, on_first_delta=_stop_spinner
-                        )
-                    return agent._interruptible_api_call(next_api_kwargs)
+                    _missing = object()
+                    _previous_attempt = getattr(
+                        agent, "_codex_provider_retry_attempt", _missing
+                    )
+                    agent._codex_provider_retry_attempt = retry_count + 1
+                    try:
+                        if _use_streaming:
+                            return agent._interruptible_streaming_api_call(
+                                next_api_kwargs, on_first_delta=_stop_spinner
+                            )
+                        return agent._interruptible_api_call(next_api_kwargs)
+                    finally:
+                        if _previous_attempt is _missing:
+                            try:
+                                delattr(agent, "_codex_provider_retry_attempt")
+                            except AttributeError:
+                                pass
+                        else:
+                            agent._codex_provider_retry_attempt = _previous_attempt
 
                 from hermes_cli.middleware import run_llm_execution_middleware
 
@@ -3042,6 +3056,54 @@ def run_conversation(
                         "interrupted": True,
                     }
                 
+                # A Codex connection that produced no first event gets exactly
+                # two bounded provider attempts.  After the second connection
+                # is closed, switch to a configured fallback or report the
+                # terminal error immediately; never enter a third blind wait.
+                if (
+                    getattr(api_error, "codex_no_first_event", False)
+                    and getattr(api_error, "attempts_exhausted", False)
+                ):
+                    agent._buffer_status(
+                        "⚠️ Codex produced no first event in two 45-second "
+                        "attempts — primary provider attempts exhausted."
+                    )
+                    if agent._try_activate_fallback(reason=FailoverReason.timeout):
+                        active_system_prompt = _sync_failover_system_message(
+                            agent, api_messages, active_system_prompt
+                        )
+                        retry_count = 0
+                        compression_attempts = 0
+                        _retry.primary_recovery_attempted = False
+                        continue
+
+                    agent._flush_status_buffer()
+                    _final_response = (
+                        "Codex provider produced no first event after two "
+                        "45-second attempts. Both request connections were "
+                        "closed; no fallback provider was available."
+                    )
+                    agent._emit_status(f"❌ {_final_response}")
+                    logger.error(
+                        "Codex first-event attempts exhausted session=%s "
+                        "provider=%s model=%s attempts=2 "
+                        "termination_reason=no_first_event_exhausted "
+                        "fallback_activated=false",
+                        getattr(agent, "session_id", None) or "",
+                        getattr(agent, "provider", ""),
+                        getattr(agent, "model", ""),
+                    )
+                    agent._persist_session(messages, conversation_history)
+                    return {
+                        "final_response": _final_response,
+                        "messages": messages,
+                        "completed": False,
+                        "api_calls": api_call_count,
+                        "error": _final_response,
+                        "failed": True,
+                        "termination_reason": "no_first_event_exhausted",
+                    }
+
                 # Check for 413 payload-too-large BEFORE generic 4xx handler.
                 # A 413 is a payload-size error — the correct response is to
                 # compress history and retry, not abort immediately.

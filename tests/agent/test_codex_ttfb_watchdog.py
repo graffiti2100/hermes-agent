@@ -57,6 +57,21 @@ def _make_codex_agent(tmp_path, monkeypatch):
     return agent
 
 
+def test_first_event_policy_is_45_seconds_for_two_attempts_and_then_exhausts(
+    monkeypatch,
+):
+    """Codex gets exactly two 45s first-event attempts; there is no third
+    progressively longer blind wait."""
+    from agent import chat_completion_helpers as h
+
+    monkeypatch.delenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", raising=False)
+    assert h.codex_first_event_policy(1) == (45.0, False)
+    assert h.codex_first_event_policy(2) == (45.0, True)
+    # Defensive callers that accidentally pass a larger number must remain
+    # terminal instead of opening another provider request.
+    assert h.codex_first_event_policy(3) == (45.0, True)
+
+
 def test_ttfb_kills_when_no_stream_event(tmp_path, monkeypatch):
     """Backend accepts the connection but emits no event -> killed at the TTFB
     cutoff, well before the 60s wall-clock stale timeout, with a retryable
@@ -103,10 +118,9 @@ def test_ttfb_kills_when_no_stream_event(tmp_path, monkeypatch):
 
 
 def test_ttfb_default_tolerates_slow_first_event(tmp_path, monkeypatch):
-    """With no env var set, the no-byte TTFB default is generous (120s), so a
-    request whose first stream event is merely slow (~2s of backend admission /
-    prefill) is NOT killed. This is the subscription-backed Codex case the tight
-    12s default used to abort mid-prefill."""
+    """With no env var set, the first-event default is 45s, so a request
+    whose first stream event is merely slow (~2s of backend admission/prefill)
+    is not killed."""
     from agent import chat_completion_helpers as h
 
     agent = _make_codex_agent(tmp_path, monkeypatch)
@@ -130,10 +144,10 @@ def test_ttfb_default_tolerates_slow_first_event(tmp_path, monkeypatch):
 
     def fake_slow_first_event(api_kwargs, client=None, on_first_delta=None):
         # Backend is alive but slow to admit: first event lands after ~2s,
-        # well under the 120s default cutoff. Mark the first byte so the
-        # no-byte detector sees activity, then return the response.
+        # well under the 45s default cutoff. Mark the first event so the
+        # first-event detector sees activity, then return the response.
         time.sleep(2.0)
-        agent._codex_stream_last_event_ts = time.time()
+        agent._codex_stream_last_event_ts = time.monotonic()
         return sentinel
 
     monkeypatch.setattr(agent, "_run_codex_stream", fake_slow_first_event)
@@ -258,7 +272,7 @@ def test_ttfb_does_not_kill_when_events_flow(tmp_path, monkeypatch):
     def fake_stream(api_kwargs, client=None, on_first_delta=None):
         # Bytes flowing: mark stream activity right away, then keep generating
         # past the 1s TTFB cutoff before returning a real response.
-        agent._codex_stream_last_event_ts = time.time()
+        agent._codex_stream_last_event_ts = time.monotonic()
         if on_first_delta:
             on_first_delta()
         time.sleep(2.0)
@@ -298,7 +312,7 @@ def test_event_idle_kills_after_first_event_then_silence(tmp_path, monkeypatch):
     stop = {"flag": False}
 
     def fake_stream(api_kwargs, client=None, on_first_delta=None):
-        agent._codex_stream_last_event_ts = time.time()
+        agent._codex_stream_last_event_ts = time.monotonic()
         deadline = time.time() + 30
         while time.time() < deadline and not stop["flag"] and not agent._interrupt_requested:
             time.sleep(0.02)
@@ -316,45 +330,21 @@ def test_event_idle_kills_after_first_event_then_silence(tmp_path, monkeypatch):
         stop["flag"] = True
 
 
-def test_ttfb_disabled_via_env_zero(tmp_path, monkeypatch):
-    """Setting HERMES_CODEX_TTFB_TIMEOUT_SECONDS=0 disables the TTFB watchdog;
-    a no-event stall then falls through to the (here, 60s) stale timeout, so a
-    short hang is NOT killed by TTFB."""
+def test_ttfb_zero_env_cannot_disable_first_event_protection(monkeypatch):
+    """A stale zero override must not restore an unbounded Codex wait."""
     from agent import chat_completion_helpers as h
 
-    agent = _make_codex_agent(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "0")
+    assert h.codex_first_event_policy(1) == (45.0, False)
+    assert h.codex_first_event_policy(2) == (45.0, True)
 
-    closes: list = []
-    dummy_client = SimpleNamespace()
-    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **k: dummy_client)
-    monkeypatch.setattr(
-        agent, "_abort_request_openai_client",
-        lambda c, reason=None: closes.append(reason),
-    )
-    monkeypatch.setattr(
-        agent, "_close_request_openai_client",
-        lambda c, reason=None: closes.append(reason),
-    )
-
-    sentinel = SimpleNamespace(ok=True)
-
-    def fake_stream(api_kwargs, client=None, on_first_delta=None):
-        # No event marker, but only briefly — well under the 60s stale timeout.
-        time.sleep(2.0)
-        return sentinel
-
-    monkeypatch.setattr(agent, "_run_codex_stream", fake_stream)
-
-    resp = h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": "hi"})
-    assert resp is sentinel
-    assert "codex_ttfb_kill" not in closes
+    monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "nan")
+    assert h.codex_first_event_policy(1) == (45.0, False)
 
 
-def test_large_codex_request_waits_instead_of_ttfb_reconnect(tmp_path, monkeypatch):
-    """Large Codex inputs can legitimately take longer than the small-request
-    first-byte cutoff before the first SSE frame. Preserve the full input and
-    wait instead of killing/retrying at TTFB."""
+def test_large_codex_request_still_has_first_event_protection(tmp_path, monkeypatch):
+    """Large context must never turn first-event protection into an infinite
+    wait. Context size does not disable the 45s/45s policy."""
     from agent import chat_completion_helpers as h
 
     agent = _make_codex_agent(tmp_path, monkeypatch)
@@ -370,30 +360,35 @@ def test_large_codex_request_waits_instead_of_ttfb_reconnect(tmp_path, monkeypat
         agent, "_close_request_openai_client", lambda c, reason=None: closes.append(reason)
     )
 
-    sentinel = SimpleNamespace(ok=True)
+    stop = {"flag": False}
 
     def fake_stream(api_kwargs, client=None, on_first_delta=None):
-        # No event marker for 2s: this would trip the 1s TTFB watchdog on a
-        # small request, but should be allowed for a large request.
-        time.sleep(2.0)
-        return sentinel
+        deadline = time.time() + 30
+        while time.time() < deadline and not stop["flag"] and not agent._interrupt_requested:
+            time.sleep(0.02)
+        raise RuntimeError("connection closed")
 
     monkeypatch.setattr(agent, "_run_codex_stream", fake_stream)
 
-    large_input = "x" * 44_000  # ~11k estimated tokens, above the 10k gate.
-    resp = h.interruptible_api_call(agent, {"model": "gpt-5.5", "input": large_input})
-    assert resp is sentinel
-    assert "codex_ttfb_kill" not in closes
+    large_input = "x" * 44_000  # ~11k estimated tokens, above the old 10k gate.
+    try:
+        with pytest.raises(TimeoutError):
+            h.interruptible_api_call(
+                agent,
+                {"model": "gpt-5.5", "input": large_input},
+                retry_attempt=1,
+            )
+        assert "codex_ttfb_kill" in closes
+    finally:
+        stop["flag"] = True
 
 
-def test_large_codex_request_strict_ttfb_env_still_reconnects(tmp_path, monkeypatch):
-    """Operators can force the old early-reconnect behavior for large inputs
-    with HERMES_CODEX_TTFB_STRICT=1."""
+def test_large_codex_request_env_override_still_reconnects(tmp_path, monkeypatch):
+    """The operator timeout override applies equally to large inputs."""
     from agent import chat_completion_helpers as h
 
     agent = _make_codex_agent(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "1")
-    monkeypatch.setenv("HERMES_CODEX_TTFB_STRICT", "1")
 
     closes: list = []
     dummy_client = SimpleNamespace()
@@ -423,3 +418,118 @@ def test_large_codex_request_strict_ttfb_env_still_reconnects(tmp_path, monkeypa
         assert "codex_ttfb_kill" in closes
     finally:
         stop["flag"] = True
+
+
+def test_second_no_first_event_timeout_is_terminal_for_primary(tmp_path, monkeypatch):
+    """The second closed connection is marked exhausted so the conversation
+    loop can fall back or report the error without creating attempt three."""
+    from agent import chat_completion_helpers as h
+
+    agent = _make_codex_agent(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "0.2")
+    dummy_client = SimpleNamespace()
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **k: dummy_client)
+    monkeypatch.setattr(agent, "_abort_request_openai_client", lambda *a, **k: None)
+    monkeypatch.setattr(agent, "_close_request_openai_client", lambda *a, **k: None)
+
+    stop = {"flag": False}
+
+    def fake_hang(api_kwargs, client=None, on_first_delta=None):
+        while not stop["flag"] and not agent._interrupt_requested:
+            time.sleep(0.01)
+        raise RuntimeError("connection closed")
+
+    monkeypatch.setattr(agent, "_run_codex_stream", fake_hang)
+    agent._codex_provider_retry_attempt = 2
+    try:
+        with pytest.raises(TimeoutError) as excinfo:
+            h.interruptible_api_call(
+                agent,
+                {"model": "gpt-5.5", "input": "hi"},
+            )
+        assert getattr(excinfo.value, "codex_no_first_event", False) is True
+        assert getattr(excinfo.value, "retry_attempt", None) == 2
+        assert getattr(excinfo.value, "attempts_exhausted", False) is True
+    finally:
+        stop["flag"] = True
+
+
+def test_active_codex_stream_ignores_generic_wall_clock_stale_limit(
+    tmp_path, monkeypatch
+):
+    """Valid SSE activity, not total task duration, decides Codex health."""
+    from agent import chat_completion_helpers as h
+
+    agent = _make_codex_agent(tmp_path, monkeypatch)
+    monkeypatch.setattr(agent, "_compute_non_stream_stale_timeout", lambda *a, **k: 0.3)
+    monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "0.2")
+    monkeypatch.setenv("HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS", "0.3")
+    dummy_client = SimpleNamespace()
+    closes: list = []
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **k: dummy_client)
+    monkeypatch.setattr(
+        agent, "_abort_request_openai_client", lambda c, reason=None: closes.append(reason)
+    )
+    monkeypatch.setattr(
+        agent, "_close_request_openai_client", lambda c, reason=None: closes.append(reason)
+    )
+    sentinel = SimpleNamespace(ok=True)
+
+    def fake_active_stream(api_kwargs, client=None, on_first_delta=None):
+        deadline = time.monotonic() + 0.9
+        while time.monotonic() < deadline:
+            agent._codex_stream_last_event_ts = time.monotonic()
+            time.sleep(0.05)
+        return sentinel
+
+    monkeypatch.setattr(agent, "_run_codex_stream", fake_active_stream)
+    resp = h.interruptible_api_call(
+        agent,
+        {"model": "gpt-5.5", "input": "hi"},
+        retry_attempt=1,
+    )
+    assert resp is sentinel
+    assert "stale_call_kill" not in closes
+
+
+def test_watchdog_diagnostics_do_not_log_prompt_or_credentials(
+    tmp_path, monkeypatch, caplog
+):
+    """Timeout diagnostics expose timing metadata, never request contents or auth."""
+    from agent import chat_completion_helpers as h
+
+    agent = _make_codex_agent(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", "0.2")
+    prompt_secret = "PHI_PROMPT_MUST_NOT_APPEAR"
+    credential_secret = "AUTH_TOKEN_MUST_NOT_APPEAR"
+    agent.api_key = credential_secret
+    statuses: list[str] = []
+    stop = {"flag": False}
+    dummy_client = SimpleNamespace()
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **k: dummy_client)
+
+    def abort_client(*args, **kwargs):
+        stop["flag"] = True
+
+    monkeypatch.setattr(agent, "_abort_request_openai_client", abort_client)
+    monkeypatch.setattr(agent, "_close_request_openai_client", abort_client)
+    monkeypatch.setattr(agent, "_buffer_status", lambda message: statuses.append(message))
+
+    def fake_hang(api_kwargs, client=None, on_first_delta=None):
+        while not stop["flag"]:
+            time.sleep(0.01)
+        raise RuntimeError("connection closed")
+
+    monkeypatch.setattr(agent, "_run_codex_stream", fake_hang)
+    with caplog.at_level("INFO"):
+        with pytest.raises(TimeoutError):
+            h.interruptible_api_call(
+                agent,
+                {"model": "gpt-5.5", "input": prompt_secret},
+                retry_attempt=1,
+            )
+
+    diagnostics = caplog.text + "\n".join(statuses)
+    assert prompt_secret not in diagnostics
+    assert credential_secret not in diagnostics
+    assert "termination_reason=no_first_event" in diagnostics

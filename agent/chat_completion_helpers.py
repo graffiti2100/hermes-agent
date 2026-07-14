@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -171,7 +172,35 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def interruptible_api_call(agent, api_kwargs: dict):
+def codex_first_event_policy(retry_attempt: int) -> tuple[float, bool]:
+    """Return ``(timeout_seconds, attempts_exhausted)`` for Codex first SSE.
+
+    A provider gets exactly two request connections.  Each may wait at most
+    45 seconds for the first parsed SSE event.  Operators may lower the limit,
+    but cannot disable or extend a silent request beyond the user-visible
+    45-second ceiling.
+    """
+    try:
+        attempt = max(1, int(retry_attempt))
+    except (TypeError, ValueError):
+        attempt = 1
+    configured = _env_float("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", 45.0)
+    configured_cap = _env_float("HERMES_CODEX_TTFB_MAX_SECONDS", 45.0)
+    if not math.isfinite(configured) or configured <= 0:
+        timeout = 45.0
+    else:
+        timeout = min(configured, 45.0)
+        if math.isfinite(configured_cap) and configured_cap > 0:
+            timeout = min(timeout, configured_cap)
+    return timeout, attempt >= 2
+
+
+def interruptible_api_call(
+    agent,
+    api_kwargs: dict,
+    *,
+    retry_attempt: int | None = None,
+):
     """
     Run the API call in a background thread so the main conversation loop
     can detect interrupts without waiting for the full HTTP round-trip.
@@ -185,6 +214,13 @@ def interruptible_api_call(agent, api_kwargs: dict):
     the main retry loop can try again with backoff / credential rotation /
     provider fallback.
     """
+    if retry_attempt is None:
+        retry_attempt = getattr(agent, "_codex_provider_retry_attempt", 1)
+    try:
+        retry_attempt = max(1, int(retry_attempt))
+    except (TypeError, ValueError):
+        retry_attempt = 1
+
     result = {"response": None, "error": None}
     request_client_holder = {"client": None, "owner_tid": None}
     request_client_lock = threading.Lock()
@@ -320,17 +356,13 @@ def interruptible_api_call(agent, api_kwargs: dict):
     # mode where it accepts the connection but never emits a single stream
     # event (observed directly: 0 events, no HTTP status, the socket just
     # hangs). A fresh reconnect succeeds in ~2s, but the wall-clock stale
-    # timeout (often 180–900s) makes us wait minutes before retrying. While no
-    # stream event has arrived yet we apply a much shorter TTFB cutoff so the
-    # main retry loop can reconnect promptly. Large subscription-backed Codex
-    # requests can legitimately spend tens of seconds in backend admission /
-    # prompt prefill before the first SSE event, so the no-byte TTFB watchdog
-    # is disabled for large chatgpt.com/backend-api/codex requests. A second
-    # failure mode emits an opening SSE frame and then stalls forever in SSL
-    # read; for that we watch the gap since the last Codex stream event. This
-    # matches Codex CLI's stream_idle_timeout model: any valid SSE event is
-    # activity. Operators can tune via HERMES_CODEX_TTFB_TIMEOUT_SECONDS and
-    # HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS (0 disables each).
+    # timeout used to make silent failures wait minutes before retrying. While
+    # no stream event has arrived yet, apply a bounded first-event cutoff so the
+    # main retry loop can reconnect promptly. Context size never disables this
+    # protection. A second failure mode emits an opening SSE frame and then
+    # stalls forever in SSL read; for that we watch the gap since the last
+    # Codex stream event. This matches Codex CLI's stream_idle_timeout model:
+    # any valid parsed SSE event is activity.
     _codex_watchdog_enabled = agent.api_mode == "codex_responses"
     _openai_codex_backend = _is_openai_codex_backend(agent)
     _est_tokens_for_codex_watchdog = estimate_request_context_tokens(api_kwargs)
@@ -339,60 +371,18 @@ def interruptible_api_call(agent, api_kwargs: dict):
         if _codex_floor:
             _stale_timeout = max(_stale_timeout, _codex_floor)
 
-    if _est_tokens_for_codex_watchdog > 100_000:
-        _codex_idle_timeout_default = 180.0
-    elif _est_tokens_for_codex_watchdog > 50_000:
-        _codex_idle_timeout_default = 120.0
-    elif _est_tokens_for_codex_watchdog > 10_000:
-        _codex_idle_timeout_default = 60.0
-    else:
-        _codex_idle_timeout_default = 12.0
-
-    # No-byte TTFB cutoff. The OpenAI SDK's own streaming read timeout is far
-    # longer (openai 2.x DEFAULT_TIMEOUT.read = 600s), so a tight 12s default
-    # killed subscription-backed Codex requests mid-prefill before the backend
-    # had a chance to emit its first SSE event. Default to 120s — long enough to
-    # clear normal backend admission / prompt prefill, short enough to still
-    # reconnect promptly when the socket is genuinely wedged. Set
-    # HERMES_CODEX_TTFB_TIMEOUT_SECONDS=0 to disable this watchdog entirely.
+    # First-event cutoff.  Large context never disables this protection: a
+    # silent Codex connection receives two bounded 45-second attempts, then the
+    # conversation loop falls back or reports the terminal provider error.
     _ttfb_enabled = _codex_watchdog_enabled
-    _ttfb_timeout = _env_float("HERMES_CODEX_TTFB_TIMEOUT_SECONDS", 120.0)
+    _ttfb_timeout, _ttfb_attempts_exhausted = codex_first_event_policy(retry_attempt)
     if _ttfb_timeout <= 0:
         _ttfb_enabled = False
-    elif _openai_codex_backend:
-        _ttfb_disable_above = _env_float("HERMES_CODEX_TTFB_DISABLE_ABOVE_TOKENS", 10_000.0)
-        _ttfb_strict = os.environ.get("HERMES_CODEX_TTFB_STRICT", "").strip().lower() in {
-            "1", "true", "yes", "on"
-        }
-        if (
-            not _ttfb_strict
-            and _ttfb_disable_above > 0
-            and _est_tokens_for_codex_watchdog >= _ttfb_disable_above
-        ):
-            _ttfb_enabled = False
-            logger.info(
-                "Disabling openai-codex no-byte TTFB watchdog for large request "
-                "(context=~%s tokens >= %.0f). Waiting for backend response instead. "
-                "Set HERMES_CODEX_TTFB_STRICT=1 to force early reconnects.",
-                f"{_est_tokens_for_codex_watchdog:,}",
-                _ttfb_disable_above,
-            )
-        else:
-            _ttfb_cap = _env_float("HERMES_CODEX_TTFB_MAX_SECONDS", 120.0)
-            if _ttfb_cap > 0 and _ttfb_timeout > _ttfb_cap:
-                logger.info(
-                    "Capping openai-codex no-byte TTFB timeout from %.0fs to %.0fs "
-                    "(context=~%s tokens). Set HERMES_CODEX_TTFB_MAX_SECONDS to tune.",
-                    _ttfb_timeout,
-                    _ttfb_cap,
-                    f"{_est_tokens_for_codex_watchdog:,}",
-                )
-                _ttfb_timeout = _ttfb_cap
 
     _codex_idle_enabled = _codex_watchdog_enabled
     _codex_idle_timeout = _env_float(
         "HERMES_CODEX_EVENT_STALE_TIMEOUT_SECONDS",
-        _codex_idle_timeout_default,
+        180.0,
     )
     if _codex_idle_timeout <= 0:
         _codex_idle_enabled = False
@@ -403,8 +393,21 @@ def interruptible_api_call(agent, api_kwargs: dict):
         agent._codex_stream_last_event_ts = None
         agent._codex_stream_last_progress_ts = None
 
-    _call_start = time.time()
+    _call_start = time.monotonic()
+    _first_event_logged = False
     agent._touch_activity("waiting for non-streaming API response")
+
+    if _codex_watchdog_enabled:
+        logger.info(
+            "Codex request watchdog start session=%s provider=%s model=%s "
+            "context_tokens=%s retry_attempt=%s first_event_timeout_seconds=%.1f",
+            getattr(agent, "session_id", None) or "",
+            getattr(agent, "provider", ""),
+            api_kwargs.get("model", "unknown"),
+            _est_tokens_for_codex_watchdog,
+            retry_attempt,
+            _ttfb_timeout,
+        )
 
     t = threading.Thread(target=_call, daemon=True)
     t.start()
@@ -416,12 +419,25 @@ def interruptible_api_call(agent, api_kwargs: dict):
         # Touch activity every ~30s so the gateway's inactivity
         # monitor knows we're alive while waiting for the response.
         if _poll_count % 100 == 0:  # 100 × 0.3s = 30s
-            _elapsed = time.time() - _call_start
+            _elapsed = time.monotonic() - _call_start
             agent._touch_activity(
                 f"waiting for non-streaming response ({int(_elapsed)}s elapsed)"
             )
 
-        _elapsed = time.time() - _call_start
+        _elapsed = time.monotonic() - _call_start
+        _last_codex_event_ts = getattr(agent, "_codex_stream_last_event_ts", None)
+        if _codex_watchdog_enabled and _last_codex_event_ts is not None and not _first_event_logged:
+            _first_event_logged = True
+            logger.info(
+                "Codex first SSE session=%s provider=%s model=%s retry_attempt=%s "
+                "first_sse_latency_seconds=%.3f total_elapsed_seconds=%.3f",
+                getattr(agent, "session_id", None) or "",
+                getattr(agent, "provider", ""),
+                api_kwargs.get("model", "unknown"),
+                retry_attempt,
+                max(0.0, _last_codex_event_ts - _call_start),
+                _elapsed,
+            )
 
         # TTFB detector: the Codex stream has produced no event at all and
         # we're past the first-byte cutoff → the backend opened the
@@ -440,45 +456,66 @@ def interruptible_api_call(agent, api_kwargs: dict):
                     _silent_hint = _hint_fn(model=api_kwargs.get("model"))
                 except Exception:
                     _silent_hint = None
+            _termination_reason = (
+                "no_first_event_exhausted"
+                if _ttfb_attempts_exhausted
+                else "no_first_event"
+            )
             logger.warning(
-                "Codex stream produced no bytes within TTFB cutoff "
-                "(%.0fs > %.0fs, model=%s). Backend accepted the connection "
-                "but sent no stream events. Killing connection so the retry "
-                "loop can reconnect.",
-                _elapsed, _ttfb_timeout, api_kwargs.get("model", "unknown"),
+                "Codex watchdog termination session=%s provider=%s model=%s "
+                "context_tokens=%s retry_attempt=%s first_event_timeout_seconds=%.1f "
+                "total_elapsed_seconds=%.3f termination_reason=%s; closing connection.",
+                getattr(agent, "session_id", None) or "",
+                getattr(agent, "provider", ""),
+                api_kwargs.get("model", "unknown"),
+                _est_tokens_for_codex_watchdog,
+                retry_attempt,
+                _ttfb_timeout,
+                _elapsed,
+                _termination_reason,
+            )
+            _next_action = (
+                "Two attempts exhausted; reporting provider failure."
+                if _ttfb_attempts_exhausted
+                else "Closing connection and retrying once."
             )
             if _silent_hint:
                 agent._buffer_status(
-                    f"⚠️ No first byte from provider in {int(_elapsed)}s "
-                    f"(codex stream, model: {api_kwargs.get('model', 'unknown')}). "
-                    f"Reconnecting. {_silent_hint}"
+                    f"⚠️ No first event from provider in {int(_elapsed)}s "
+                    f"(Codex, attempt {retry_attempt}/2, model: "
+                    f"{api_kwargs.get('model', 'unknown')}). {_next_action} {_silent_hint}"
                 )
             else:
                 agent._buffer_status(
-                    f"⚠️ No first byte from provider in {int(_elapsed)}s "
-                    f"(codex stream, model: {api_kwargs.get('model', 'unknown')}). "
-                    f"Reconnecting."
+                    f"⚠️ No first event from provider in {int(_elapsed)}s "
+                    f"(Codex, attempt {retry_attempt}/2, model: "
+                    f"{api_kwargs.get('model', 'unknown')}). {_next_action}"
                 )
             try:
                 _close_request_client_once("codex_ttfb_kill")
             except Exception:
                 pass
             agent._touch_activity(
-                f"codex stream killed after {int(_elapsed)}s with no first byte"
+                f"codex stream killed after {int(_elapsed)}s with no first event"
             )
             # Wait briefly for the worker to notice the closed connection.
             t.join(timeout=2.0)
-            if result["error"] is None and result["response"] is None:
-                if _silent_hint:
-                    result["error"] = TimeoutError(
-                        f"Codex stream produced no bytes within {int(_elapsed)}s "
-                        f"(TTFB threshold: {int(_ttfb_timeout)}s). {_silent_hint}"
-                    )
-                else:
-                    result["error"] = TimeoutError(
-                        f"Codex stream produced no bytes within {int(_elapsed)}s "
-                        f"(TTFB threshold: {int(_ttfb_timeout)}s)"
-                    )
+            if result["response"] is None:
+                _suffix = f" {_silent_hint}" if _silent_hint else ""
+                _timeout_error = TimeoutError(
+                    f"Codex stream produced no first event within {int(_elapsed)}s "
+                    f"(TTFB threshold: {int(_ttfb_timeout)}s, "
+                    f"attempt: {retry_attempt}/2).{_suffix}"
+                )
+                _timeout_error.codex_no_first_event = True
+                _timeout_error.retry_attempt = retry_attempt
+                _timeout_error.attempts_exhausted = _ttfb_attempts_exhausted
+                _timeout_error.termination_reason = _termination_reason
+                result["error"] = _timeout_error
+            if _ttfb_attempts_exhausted:
+                agent._codex_first_event_retry_started_monotonic = None
+            else:
+                agent._codex_first_event_retry_started_monotonic = _call_start
             break
 
         # Stream-idle detector: the Codex backend emitted at least one SSE
@@ -488,17 +525,22 @@ def interruptible_api_call(agent, api_kwargs: dict):
         if (
             _codex_idle_enabled
             and _last_codex_event_ts is not None
-            and (time.time() - _last_codex_event_ts) > _codex_idle_timeout
+            and (time.monotonic() - _last_codex_event_ts) > _codex_idle_timeout
         ):
-            _event_stale_elapsed = time.time() - _last_codex_event_ts
+            _event_stale_elapsed = time.monotonic() - _last_codex_event_ts
             logger.warning(
-                "Codex stream produced no SSE events for %.0fs after first byte "
-                "(threshold %.0fs, model=%s, context=~%s tokens). Killing "
-                "connection so the retry loop can reconnect.",
-                _event_stale_elapsed,
-                _codex_idle_timeout,
+                "Codex watchdog termination session=%s provider=%s model=%s "
+                "context_tokens=%s retry_attempt=%s last_sse_age_seconds=%.3f "
+                "total_elapsed_seconds=%.3f termination_reason=event_idle "
+                "event_idle_timeout_seconds=%.1f; closing connection.",
+                getattr(agent, "session_id", None) or "",
+                getattr(agent, "provider", ""),
                 api_kwargs.get("model", "unknown"),
-                f"{_est_tokens_for_codex_watchdog:,}",
+                _est_tokens_for_codex_watchdog,
+                retry_attempt,
+                _event_stale_elapsed,
+                _elapsed,
+                _codex_idle_timeout,
             )
             agent._buffer_status(
                 f"⚠️ Codex stream sent no events for {int(_event_stale_elapsed)}s "
@@ -520,9 +562,17 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 )
             break
 
-        # Stale-call detector: kill the connection if no response
-        # arrives within the configured timeout.
-        if _elapsed > _stale_timeout:
+        # Generic wall-clock protection remains for non-Codex/non-streaming
+        # providers and for Codex only before any SSE activity exists.  Once a
+        # Codex event has arrived, connection health is governed by the event
+        # idle watchdog above rather than total task duration.
+        if (
+            _elapsed > _stale_timeout
+            and not (
+                _codex_watchdog_enabled
+                and _last_codex_event_ts is not None
+            )
+        ):
             _est_ctx = estimate_request_context_tokens(api_kwargs)
             _silent_hint: Optional[str] = None
             _hint_fn = getattr(agent, "_codex_silent_hang_hint", None)
@@ -582,9 +632,22 @@ def interruptible_api_call(agent, api_kwargs: dict):
             # cancel and exits cleanly instead of surfacing a network error or
             # (in the streaming path) burning full retry cycles. (#6600)
             _request_cancelled["value"] = True
-            logger.debug(
-                "Force-closing httpx client due to interrupt (not a network error)."
-            )
+            if _codex_watchdog_enabled:
+                logger.info(
+                    "Codex watchdog termination session=%s provider=%s model=%s "
+                    "retry_attempt=%s total_elapsed_seconds=%.3f "
+                    "termination_reason=user_cancel",
+                    getattr(agent, "session_id", None) or "",
+                    getattr(agent, "provider", ""),
+                    api_kwargs.get("model", "unknown"),
+                    retry_attempt,
+                    time.monotonic() - _call_start,
+                )
+            else:
+                logger.debug(
+                    "Force-closing httpx client due to interrupt "
+                    "(not a network error)."
+                )
             # Force-close the in-flight worker-local HTTP connection to stop
             # token generation without poisoning the shared client used to
             # seed future retries.
@@ -599,6 +662,20 @@ def interruptible_api_call(agent, api_kwargs: dict):
             raise InterruptedError("Agent interrupted during API call")
     if result["error"] is not None:
         raise result["error"]
+    _retry_started = getattr(
+        agent, "_codex_first_event_retry_started_monotonic", None
+    )
+    if _codex_watchdog_enabled and result["response"] is not None and _retry_started:
+        logger.info(
+            "Codex reconnect succeeded session=%s provider=%s model=%s "
+            "retry_attempt=%s reconnect_latency_seconds=%.3f",
+            getattr(agent, "session_id", None) or "",
+            getattr(agent, "provider", ""),
+            api_kwargs.get("model", "unknown"),
+            retry_attempt,
+            time.monotonic() - _retry_started,
+        )
+        agent._codex_first_event_retry_started_monotonic = None
     return result["response"]
 
 
