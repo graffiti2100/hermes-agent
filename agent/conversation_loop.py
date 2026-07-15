@@ -1120,6 +1120,27 @@ def run_conversation(
         _retry = TurnRetryState()
         max_compression_attempts = 3
 
+        def _terminal_retry_diagnostics(default_attempts: int) -> dict:
+            if getattr(agent, "api_mode", None) != "codex_responses":
+                return {"attempts": default_attempts}
+            try:
+                from agent.codex_stream_observability import aggregate_attempt_summaries
+
+                diagnostics = aggregate_attempt_summaries(
+                    getattr(agent, "_codex_attempt_summaries", None)
+                )
+            except Exception:
+                logger.debug("Codex attempt aggregation failed", exc_info=True)
+                diagnostics = {
+                    "attempts": 0,
+                    "attempt_waits_ms": [],
+                    "attempt_errors": [],
+                    "same_request_fingerprint": None,
+                }
+            if not diagnostics.get("attempts"):
+                diagnostics["attempts"] = default_attempts
+            return diagnostics
+
         finish_reason = "stop"
         response = None  # Guard against UnboundLocalError if all retries fail
         api_kwargs = None  # Guard against UnboundLocalError in except handler
@@ -3093,15 +3114,22 @@ def run_conversation(
                         getattr(agent, "provider", ""),
                         getattr(agent, "model", ""),
                     )
+                    agent._codex_logical_request_id = None
+                    _retry_diagnostics = _terminal_retry_diagnostics(2)
+                    agent._codex_attempt_summaries = []
                     agent._persist_session(messages, conversation_history)
                     return {
                         "final_response": _final_response,
                         "messages": messages,
                         "completed": False,
                         "api_calls": api_call_count,
-                        "error": _final_response,
+                        "error": "response_unavailable_after_retries",
+                        "result_code": "response_unavailable_after_retries",
                         "failed": True,
                         "termination_reason": "no_first_event_exhausted",
+                        "observed_error": "no_first_event",
+                        "failure_scope": "unknown",
+                        **_retry_diagnostics,
                     }
 
                 # Check for 413 payload-too-large BEFORE generic 4xx handler.
@@ -4158,6 +4186,16 @@ def run_conversation(
                             "execute_code with Python's open() for large "
                             "files, or to write in smaller sections."
                         )
+                    _terminal_status = getattr(api_error, "status_code", None)
+                    _observed_error = (
+                        f"upstream_http_{_terminal_status}"
+                        if _terminal_status is not None
+                        else classified.reason.value
+                    )
+                    _retry_diagnostics = _terminal_retry_diagnostics(max_retries)
+                    if getattr(agent, "api_mode", None) == "codex_responses":
+                        agent._codex_logical_request_id = None
+                        agent._codex_attempt_summaries = []
                     return {
                         "final_response": _final_response,
                         "messages": messages,
@@ -4171,6 +4209,10 @@ def run_conversation(
                         # different exit code. ``rate_limit`` / ``billing`` here
                         # mean "quota wall, not a task error".
                         "failure_reason": classified.reason.value,
+                        "result_code": "response_unavailable_after_retries",
+                        "observed_error": _observed_error,
+                        "failure_scope": "unknown",
+                        **_retry_diagnostics,
                     }
 
                 # For rate limits, respect the Retry-After header if present

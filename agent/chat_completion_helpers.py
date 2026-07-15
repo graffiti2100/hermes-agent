@@ -228,8 +228,12 @@ def interruptible_api_call(
                 CodexStreamTrace,
                 endpoint_type_for,
                 reasoning_effort_from,
+                request_structure,
             )
 
+            if retry_attempt <= 1 or not getattr(agent, "_codex_logical_request_id", None):
+                agent._codex_logical_request_id = uuid.uuid4().hex
+                agent._codex_attempt_summaries = []
             retry_reason = (
                 "initial"
                 if retry_attempt <= 1
@@ -245,6 +249,9 @@ def interruptible_api_call(
                 reasoning_effort=reasoning_effort_from(api_kwargs),
                 attempt_number=retry_attempt,
                 retry_reason=retry_reason,
+                logical_request_id=agent._codex_logical_request_id,
+                structure=request_structure(api_kwargs),
+                estimated_context_tokens=estimate_request_context_tokens(api_kwargs),
             )
         except Exception:
             logger.debug("Codex stream trace initialization failed", exc_info=True)
@@ -261,6 +268,8 @@ def interruptible_api_call(
     # a network bug and surfaced to the caller. (PR #6600 — cascading interrupt
     # hang.)
     _request_cancelled = {"value": False}
+    _trace_summary_recorded = {"value": False}
+    _trace_summary_lock = threading.Lock()
 
     def _finish_codex_trace(
         *,
@@ -291,6 +300,14 @@ def interruptible_api_call(
                 agent._codex_stream_retry_reason = None
             else:
                 agent._codex_stream_retry_reason = summary.get("outcome")
+            with _trace_summary_lock:
+                if not _trace_summary_recorded["value"]:
+                    summaries = getattr(agent, "_codex_attempt_summaries", None)
+                    if not isinstance(summaries, list):
+                        summaries = []
+                        agent._codex_attempt_summaries = summaries
+                    summaries.append(summary)
+                    _trace_summary_recorded["value"] = True
         except Exception:
             logger.debug("Codex stream trace finalization failed", exc_info=True)
 
@@ -347,7 +364,7 @@ def interruptible_api_call(
                 if _codex_trace is not None:
                     try:
                         from agent.codex_stream_observability import (
-                            attach_codex_response_observer,
+                            attach_codex_transport_observers,
                         )
 
                         setattr(
@@ -355,7 +372,7 @@ def interruptible_api_call(
                             "_hermes_codex_stream_trace",
                             _codex_trace,
                         )
-                        attach_codex_response_observer(request_client, _codex_trace)
+                        attach_codex_transport_observers(request_client, _codex_trace)
                     except Exception:
                         logger.debug(
                             "Codex request transport observation setup failed",
@@ -474,6 +491,7 @@ def interruptible_api_call(
         agent._codex_stream_last_progress_ts = None
 
     _call_start = time.monotonic()
+    _watchdog_error: BaseException | None = None
     _first_event_logged = False
     agent._touch_activity("waiting for non-streaming API response")
 
@@ -587,18 +605,18 @@ def interruptible_api_call(
             )
             # Wait briefly for the worker to notice the closed connection.
             t.join(timeout=2.0)
-            if result["response"] is None:
-                _suffix = f" {_silent_hint}" if _silent_hint else ""
-                _timeout_error = TimeoutError(
-                    f"Codex stream produced no first event within {int(_elapsed)}s "
-                    f"(first-event threshold: {int(_first_event_timeout)}s, "
-                    f"attempt: {retry_attempt}/2).{_suffix}"
-                )
-                _timeout_error.codex_no_first_event = True
-                _timeout_error.retry_attempt = retry_attempt
-                _timeout_error.attempts_exhausted = _first_event_attempts_exhausted
-                _timeout_error.termination_reason = _termination_reason
-                result["error"] = _timeout_error
+            _suffix = f" {_silent_hint}" if _silent_hint else ""
+            _timeout_error = TimeoutError(
+                f"Codex stream produced no first event within {int(_elapsed)}s "
+                f"(first-event threshold: {int(_first_event_timeout)}s, "
+                f"attempt: {retry_attempt}/2).{_suffix}"
+            )
+            _timeout_error.codex_no_first_event = True
+            _timeout_error.retry_attempt = retry_attempt
+            _timeout_error.attempts_exhausted = _first_event_attempts_exhausted
+            _timeout_error.termination_reason = _termination_reason
+            _watchdog_error = _timeout_error
+            result["error"] = _timeout_error
             if _first_event_attempts_exhausted:
                 agent._codex_first_event_retry_started_monotonic = None
             else:
@@ -652,11 +670,11 @@ def interruptible_api_call(
                 f"codex stream killed after {int(_event_stale_elapsed)}s with no SSE events"
             )
             t.join(timeout=2.0)
-            if result["error"] is None and result["response"] is None:
-                result["error"] = TimeoutError(
-                    f"Codex stream produced no SSE events for {int(_event_stale_elapsed)}s "
-                    f"after valid SSE activity (threshold: {int(_codex_idle_timeout)}s)"
-                )
+            _watchdog_error = TimeoutError(
+                f"Codex stream produced no SSE events for {int(_event_stale_elapsed)}s "
+                f"after valid SSE activity (threshold: {int(_codex_idle_timeout)}s)"
+            )
+            result["error"] = _watchdog_error
             _finish_codex_trace(
                 outcome="event_stale_timeout",
                 error=result.get("error"),
@@ -775,6 +793,8 @@ def interruptible_api_call(
                 pass
             _finish_codex_trace(outcome="cancelled")
             raise InterruptedError("Agent interrupted during API call")
+    if _watchdog_error is not None:
+        raise _watchdog_error
     if result["error"] is not None:
         _finish_codex_trace(error=result["error"])
         raise result["error"]

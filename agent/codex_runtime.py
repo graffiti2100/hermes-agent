@@ -563,8 +563,8 @@ def _consume_codex_event_stream(
       into the chat).
     * ``on_reasoning_delta(str)`` — fires per ``response.reasoning.*.delta``.
     * ``on_first_delta()`` — one-shot, fires on the first visible text delta only.
-    * ``on_output_token()`` — observer invoked for each non-empty
-      ``response.output_text.delta``; the trace records only the first.
+    * ``on_output_token(kind)`` — observer invoked for visible output and
+      function-call events; the trace records only the first kind.
     * ``on_event(event)`` — fires for every event before any other processing.
       Used for watchdog activity, debug logging, anything wire-shape-agnostic.
     * ``interrupt_check()`` — returns True to break the loop early.
@@ -622,15 +622,15 @@ def _consume_codex_event_stream(
                 active_message_phase = None
             if "function_call" in str(item_type):
                 has_tool_calls = True
+                if on_output_token is not None:
+                    try:
+                        on_output_token("tool_event")
+                    except Exception:
+                        logger.debug("Codex stream on_output_token raised", exc_info=True)
             continue
 
         if "output_text.delta" in event_type or event_type == "response.output_text.delta":
             delta_text = _event_field(event, "delta", "")
-            if delta_text and on_output_token is not None:
-                try:
-                    on_output_token()
-                except Exception:
-                    logger.debug("Codex stream on_output_token raised", exc_info=True)
             is_commentary_delta = active_message_phase in {"commentary", "analysis"}
             if delta_text and is_commentary_delta:
                 # Commentary streams through the reasoning channel, not the
@@ -641,6 +641,11 @@ def _consume_codex_event_stream(
                     except Exception:
                         logger.debug("Codex stream on_reasoning_delta raised", exc_info=True)
             elif delta_text:
+                if on_output_token is not None:
+                    try:
+                        on_output_token("visible_text")
+                    except Exception:
+                        logger.debug("Codex stream on_output_token raised", exc_info=True)
                 collected_text_deltas.append(delta_text)
                 if not has_tool_calls:
                     if not first_delta_fired:
@@ -659,6 +664,11 @@ def _consume_codex_event_stream(
 
         if "function_call" in event_type:
             has_tool_calls = True
+            if on_output_token is not None:
+                try:
+                    on_output_token("tool_event")
+                except Exception:
+                    logger.debug("Codex stream on_output_token raised", exc_info=True)
             # fall through — function_call items still get added on output_item.done
 
         if "reasoning" in event_type and "delta" in event_type:
@@ -764,7 +774,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
 
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     codex_trace = getattr(active_client, "_hermes_codex_stream_trace", None)
-    max_stream_retries = 1
+    # The outer provider loop owns reconnects. An inner retry would exceed the
+    # two bounded wire sends promised for silent first-event failures.
+    max_stream_retries = 0
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []
 
@@ -784,9 +796,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             codex_trace.record_valid_sse()
         agent._touch_activity("receiving stream response")
 
-    def _on_output_token() -> None:
+    def _on_output_token(kind: str = "visible_text") -> None:
         if codex_trace is not None:
-            codex_trace.record_first_output_token()
+            codex_trace.record_first_output_token(kind)
 
     def _interrupt_check() -> bool:
         return bool(agent._interrupt_requested)

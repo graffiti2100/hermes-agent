@@ -629,6 +629,24 @@ def test_run_codex_stream_returns_collected_items_when_stream_ends_without_termi
     assert response.output == [output_item]
 
 
+def test_run_codex_stream_defers_transport_retry_to_outer_loop(monkeypatch):
+    """One runtime invocation performs one wire send; the outer loop retries."""
+    import httpx
+
+    agent = _build_agent(monkeypatch)
+    calls = {"create": 0}
+
+    def _fake_create(**kwargs):
+        calls["create"] += 1
+        request = httpx.Request("POST", "https://example.test")
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    agent.client = SimpleNamespace(responses=SimpleNamespace(create=_fake_create))
+    with pytest.raises(httpx.ReadTimeout):
+        agent._run_codex_stream(_codex_request_kwargs())
+    assert calls["create"] == 1
+
+
 def test_consume_codex_stream_routes_commentary_phase_deltas_to_reasoning(monkeypatch):
     from agent.codex_runtime import _consume_codex_event_stream
 
@@ -710,10 +728,10 @@ def test_consume_codex_stream_marks_only_nonempty_output_deltas_as_tokens(monkey
             SimpleNamespace(type="response.completed", response=SimpleNamespace(status="completed")),
         ]),
         model="gpt-5-codex",
-        on_output_token=lambda: token_marks.append("token"),
+        on_output_token=token_marks.append,
     )
 
-    assert token_marks == ["token", "token"]
+    assert token_marks == ["visible_text", "visible_text"]
     assert response.output_text == "first tokensecond token"
 
 
@@ -869,6 +887,36 @@ def test_run_conversation_codex_no_first_event_stops_after_two_attempts(monkeypa
     assert result["failed"] is True
     assert result["termination_reason"] == "no_first_event_exhausted"
     assert "two 45-second attempts" in result["final_response"]
+    assert result["result_code"] == "response_unavailable_after_retries"
+
+
+def test_run_conversation_codex_silent_hang_returns_attempt_diagnostics(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    calls = {"api": 0}
+
+    def _silent_timeout(api_kwargs):
+        calls["api"] += 1
+        if calls["api"] == 1:
+            agent._codex_attempt_summaries = []
+        agent._codex_attempt_summaries.append({
+            "total_ms": 45000.0 + calls["api"],
+            "outcome": "first_sse_timeout",
+            "request_fingerprint": "same-hash",
+        })
+        error = TimeoutError("no first event")
+        error.codex_no_first_event = True
+        error.attempts_exhausted = calls["api"] >= 2
+        raise error
+
+    monkeypatch.setattr(agent, "_interruptible_api_call", _silent_timeout)
+    monkeypatch.setattr(agent, "_try_activate_fallback", lambda **kwargs: False)
+    result = agent.run_conversation("Say OK")
+    assert calls["api"] == 2
+    assert result["result_code"] == "response_unavailable_after_retries"
+    assert result["failure_scope"] == "unknown"
+    assert result["attempts"] == 2
+    assert result["attempt_errors"] == ["first_sse_timeout", "first_sse_timeout"]
+    assert result["same_request_fingerprint"] is True
 
 
 def test_run_conversation_codex_empty_output_with_output_text(monkeypatch):
