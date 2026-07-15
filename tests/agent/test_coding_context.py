@@ -353,6 +353,15 @@ class TestRuntimeMode:
         assert any("coding agent" in b for b in blocks)
         assert any("Workspace" in b for b in blocks)
 
+    def test_git_discipline_separates_local_commit_from_remote_actions(self):
+        brief = cc.CODING_AGENT_GUIDANCE
+        assert "don't commit, push, or rewrite history unless asked" not in brief
+        assert "before editing, re-run `git status`" in brief
+        assert "create a safe task-scoped local commit automatically" in brief
+        assert "report the exact pre-existing files or hunks" in brief
+        assert "require separate explicit approval" in brief
+        assert "Never read, print, or commit secrets" in brief
+
     def test_coding_instructions_append_their_own_block(self, tmp_path):
         _git_init(tmp_path)
         cfg = {
