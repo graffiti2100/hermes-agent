@@ -342,6 +342,10 @@ class ProcessRegistry:
             "session_key": session.session_key,
             "command": session.command,
             "type": "watch_match",
+            "event_id": f"process:{session.id}:watch:{session._watch_hits}",
+            "owner_type": "process_session",
+            "owner_id": session.id,
+            "source": "process_registry",
             "pattern": matched_pattern,
             "output": output,
             "suppressed": suppressed,
@@ -1087,6 +1091,10 @@ class ProcessRegistry:
                 "session_id": session.id,
                 "session_key": session.session_key,
                 "command": session.command,
+                "event_id": f"process:{session.id}:completion",
+                "owner_type": "process_session",
+                "owner_id": session.id,
+                "source": "process_registry",
                 "exit_code": session.exit_code,
                 "completion_reason": session.completion_reason,
                 "termination_source": session.termination_source,
@@ -1098,6 +1106,11 @@ class ProcessRegistry:
     def is_completion_consumed(self, session_id: str) -> bool:
         """Check if a completion notification was already consumed via wait/log."""
         return session_id in self._completion_consumed
+
+    def get_session(self, session_id: str) -> Optional[ProcessSession]:
+        """Return the exact tracked process session, without PID inference."""
+        with self._lock:
+            return self._running.get(session_id) or self._finished.get(session_id)
 
     def is_session_waiting(self, session_id: str) -> bool:
         """Whether a goal loop parked on this session should still be parked.

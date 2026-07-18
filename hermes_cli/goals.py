@@ -33,6 +33,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -390,6 +391,9 @@ class GoalState:
     """Serializable goal state stored per session."""
 
     goal: str
+    goal_id: str = field(default_factory=lambda: f"goal_{uuid.uuid4().hex}")
+    continuation_epoch_id: Optional[str] = None
+    continuation_budget_remaining: int = 0
     status: str = "active"          # active | paused | done | cleared
     turns_used: int = 0
     max_turns: int = DEFAULT_MAX_TURNS
@@ -448,6 +452,9 @@ class GoalState:
             subgoals = [str(s).strip() for s in raw_subgoals if str(s).strip()]
         return cls(
             goal=data.get("goal", ""),
+            goal_id=str(data.get("goal_id") or f"goal_{uuid.uuid4().hex}"),
+            continuation_epoch_id=(str(data["continuation_epoch_id"]) if data.get("continuation_epoch_id") else None),
+            continuation_budget_remaining=int(data.get("continuation_budget_remaining", 0) or 0),
             status=data.get("status", "active"),
             turns_used=int(data.get("turns_used", 0) or 0),
             max_turns=int(data.get("max_turns", DEFAULT_MAX_TURNS) or DEFAULT_MAX_TURNS),
@@ -503,10 +510,12 @@ def _get_session_db() -> Optional[Any]:
     non-standard launchers can still use the GoalManager.
     """
     try:
+        from pathlib import Path
         from hermes_constants import get_hermes_home
         from hermes_state import SessionDB
 
-        home = str(get_hermes_home())
+        resolved_home = Path(get_hermes_home())
+        home = str(resolved_home)
     except Exception as exc:  # pragma: no cover
         logger.debug("GoalManager: SessionDB bootstrap failed (%s)", exc)
         return None
@@ -515,7 +524,7 @@ def _get_session_db() -> Optional[Any]:
     if cached is not None:
         return cached
     try:
-        db = SessionDB()
+        db = SessionDB(db_path=resolved_home / "state.db")
     except Exception as exc:  # pragma: no cover
         logger.debug("GoalManager: SessionDB() raised (%s)", exc)
         return None
@@ -590,8 +599,40 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
         # Don't clobber a goal already set on the child (e.g. a resumed
         # lineage that re-established its own goal).
         if load_goal(new_session_id) is not None:
+            try:
+                from hermes_cli.continuation_leases import ContinuationLeaseManager
+                db = _get_session_db()
+                if db is not None:
+                    ContinuationLeaseManager(db).cancel_session(
+                        old_session_id,
+                        reason="compression ownership conflict",
+                    )
+            except Exception:
+                pass
             return False
         save_goal(new_session_id, state)
+        try:
+            from hermes_cli.continuation_leases import ContinuationLeaseManager
+            db = _get_session_db()
+            if db is not None:
+                migrated = ContinuationLeaseManager(db).migrate_session(
+                    old_session_id,
+                    new_session_id,
+                )
+                if not migrated:
+                    ContinuationLeaseManager(db).cancel_session(
+                        new_session_id,
+                        reason="compression lease migration failed",
+                    )
+                    ContinuationLeaseManager(db).cancel_session(
+                        old_session_id,
+                        reason="compression lease migration failed",
+                    )
+                    clear_goal(new_session_id)
+                    return False
+        except Exception:
+            clear_goal(new_session_id)
+            return False
         # Archive the parent's row so it isn't double-counted as active.
         clear_goal(old_session_id)
         logger.debug(
@@ -1140,15 +1181,34 @@ class GoalManager:
 
     # --- mutation -----------------------------------------------------
 
+    def _leases(self):
+        db = _get_session_db()
+        if db is None:
+            return None
+        try:
+            from hermes_cli.continuation_leases import ContinuationLeaseManager
+            return ContinuationLeaseManager(db)
+        except Exception:
+            return None
+
+    def _cancel_leases(self, reason: str) -> None:
+        if self._state is None:
+            return
+        manager = self._leases()
+        if manager is not None:
+            manager.cancel_goal(self.session_id, self._state.goal_id, reason)
+
     def set(self, goal: str, *, max_turns: Optional[int] = None, contract: Optional[GoalContract] = None) -> GoalState:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal text is empty")
+        self._cancel_leases("goal replaced")
         state = GoalState(
             goal=goal,
             status="active",
             turns_used=0,
             max_turns=int(max_turns) if max_turns else self.default_max_turns,
+            continuation_budget_remaining=int(max_turns) if max_turns else self.default_max_turns,
             created_at=time.time(),
             last_turn_at=0.0,
             contract=contract if contract is not None else GoalContract(),
@@ -1171,6 +1231,7 @@ class GoalManager:
     def pause(self, reason: str = "user-paused") -> Optional[GoalState]:
         if not self._state:
             return None
+        self._cancel_leases(reason)
         self._state.status = "paused"
         self._state.paused_reason = reason
         # A wait barrier is meaningless once paused — drop it.
@@ -1201,6 +1262,7 @@ class GoalManager:
     def clear(self) -> None:
         if self._state is None:
             return
+        self._cancel_leases("goal cleared")
         self._state.status = "cleared"
         save_goal(self.session_id, self._state)
         self._state = None
@@ -1208,6 +1270,7 @@ class GoalManager:
     def mark_done(self, reason: str) -> None:
         if not self._state:
             return
+        self._cancel_leases("goal done")
         self._state.status = "done"
         self._state.last_verdict = "done"
         self._state.last_reason = reason
@@ -1287,14 +1350,7 @@ class GoalManager:
         return self._state
 
     def wait_on_session(self, session_id: str, reason: str = "") -> GoalState:
-        """Park the goal loop on a process_registry session's OWN trigger.
-
-        Unlike ``wait_on`` (which releases only on PID exit), this releases
-        when the session's trigger fires: it exits, OR — if it was started
-        with ``watch_patterns`` — its pattern matches. This is the right
-        barrier for a long-lived watcher/server/poller that signals mid-run
-        and may never exit. Requires an active goal.
-        """
+        """Park on an exact process-session trigger and arm wake authority."""
         if self._state is None or self._state.status != "active":
             raise RuntimeError("no active goal to park")
         session_id = str(session_id or "").strip()
@@ -1305,6 +1361,24 @@ class GoalManager:
         self._state.waiting_until = 0.0
         self._state.waiting_reason = (reason or "").strip() or None
         self._state.waiting_since = time.time()
+        try:
+            from hermes_cli.continuation_leases import EventType
+            from tools.process_registry import process_registry
+            proc = process_registry.get_session(session_id)
+            event_type = EventType.WATCH_MATCH if proc is not None and proc.watch_patterns else EventType.COMPLETION
+            manager = self._leases()
+            lease = manager.arm_process_session(
+                session_id=self.session_id,
+                goal_id=self._state.goal_id,
+                epoch_id=self._state.continuation_epoch_id or "",
+                process_session_id=session_id,
+                event_type=event_type,
+                budget_remaining=self._state.continuation_budget_remaining,
+            ) if manager is not None and self._state.continuation_epoch_id else None
+            if lease is None:
+                self._state.last_reason = "automatic wake not armed; wait remains status-only"
+        except Exception:
+            self._state.last_reason = "automatic wake not armed; wait remains status-only"
         save_goal(self.session_id, self._state)
         return self._state
 
@@ -1326,6 +1400,20 @@ class GoalManager:
         self._state.waiting_until = time.time() + seconds
         self._state.waiting_reason = (reason or "").strip() or None
         self._state.waiting_since = time.time()
+        try:
+            manager = self._leases()
+            lease = manager.arm_timer(
+                session_id=self.session_id,
+                goal_id=self._state.goal_id,
+                epoch_id=self._state.continuation_epoch_id or "",
+                timer_id=f"timer:{self.session_id}:{int(self._state.waiting_until)}",
+                budget_remaining=self._state.continuation_budget_remaining,
+                ttl_seconds=seconds + 60,
+            ) if manager is not None and self._state.continuation_epoch_id else None
+            if lease is None:
+                self._state.last_reason = "automatic wake not armed; timer wait remains status-only"
+        except Exception:
+            self._state.last_reason = "automatic wake not armed; timer wait remains status-only"
         save_goal(self.session_id, self._state)
         return self._state
 
@@ -1340,6 +1428,7 @@ class GoalManager:
             and not self._state.waiting_until
         ):
             return False
+        self._cancel_leases("wait cancelled")
         self._state.waiting_on_pid = None
         self._state.waiting_on_session = None
         self._state.waiting_until = 0.0
@@ -1416,6 +1505,10 @@ class GoalManager:
                 "message": "",
             }
 
+        if user_initiated:
+            state.continuation_epoch_id = f"epoch_{uuid.uuid4().hex}"
+            state.continuation_budget_remaining = max(0, state.max_turns - state.turns_used)
+
         # Wait barrier: if the loop is parked (on a live process OR a time
         # deadline that hasn't passed), quiesce — do NOT burn a turn or call
         # the judge. Resumes automatically once the barrier clears.
@@ -1485,6 +1578,7 @@ class GoalManager:
             }
 
         if verdict == "done":
+            self._cancel_leases("goal done")
             state.status = "done"
             save_goal(self.session_id, state)
             return {
@@ -1527,6 +1621,8 @@ class GoalManager:
             }
 
         if state.turns_used >= state.max_turns:
+            self._cancel_leases("continuation budget exhausted")
+            state.continuation_budget_remaining = 0
             state.status = "paused"
             state.paused_reason = f"turn budget exhausted ({state.turns_used}/{state.max_turns})"
             save_goal(self.session_id, state)
@@ -1553,6 +1649,21 @@ class GoalManager:
                 f"↻ Continuing toward goal ({state.turns_used}/{state.max_turns}): {reason}"
             ),
         }
+
+    def consume_continuation_budget(self) -> bool:
+        """Consume authority immediately before a synthetic Agent turn."""
+        state = self._state
+        if state is None or state.status != "active" or not state.continuation_epoch_id:
+            return False
+        if state.continuation_budget_remaining <= 0:
+            self._cancel_leases("continuation budget exhausted")
+            state.status = "paused"
+            state.paused_reason = "continuation budget exhausted"
+            save_goal(self.session_id, state)
+            return False
+        state.continuation_budget_remaining -= 1
+        save_goal(self.session_id, state)
+        return True
 
     def next_continuation_prompt(self) -> Optional[str]:
         if not self._state or self._state.status != "active":

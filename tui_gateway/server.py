@@ -611,6 +611,7 @@ def _teardown_session(session: dict | None, *, end_reason: str = "tui_close") ->
     """
     if not session:
         return
+    _cancel_session_continuations(session, f"session teardown: {end_reason}")
     _finalize_session(session, end_reason=end_reason)
     try:
         from tools.approval import unregister_gateway_notify
@@ -7852,6 +7853,7 @@ def _(rid, params: dict) -> dict:
     with session["history_lock"]:
         session["_turn_cancel_requested"] = True
         session["queued_prompt"] = None
+    _cancel_session_continuations(session, "session interrupted")
     if not run_thread_alive:
         with session["history_lock"]:
             if session.get("running"):
@@ -8186,6 +8188,7 @@ def _(rid, params: dict) -> dict:
                     db.replace_messages(session["session_key"], truncated)
                 except Exception as exc:
                     print(f"[tui_gateway] prompt.submit: replace_messages failed: {exc}", file=sys.stderr)
+        _cancel_session_continuations(session, "user input preempted queued continuation")
         session["running"] = True
         session["_turn_cancel_requested"] = False
         session["last_active"] = time.time()
@@ -8306,6 +8309,249 @@ def _notification_event_should_start_turn(evt: dict) -> bool:
     return False
 
 
+def _get_continuation_lease_manager():
+    try:
+        from hermes_cli.continuation_leases import ContinuationLeaseManager
+        db = _get_db()
+        if db is None:
+            return None
+        return ContinuationLeaseManager(db)
+    except Exception:
+        return None
+
+
+def _cancel_session_continuations(session: dict, reason: str) -> int:
+    manager = _get_continuation_lease_manager()
+    session_key = str(session.get("session_key") or "")
+    if manager is None or not session_key:
+        return 0
+    try:
+        session.pop("_active_continuation", None)
+        return int(manager.cancel_session(session_key, reason=reason))
+    except Exception:
+        return 0
+
+
+def _timer_notification_text(_evt: dict) -> str:
+    return "Goal wait timer reached its deadline."
+
+
+def _recover_due_timer_events(session: dict, *, now: float | None = None) -> list[tuple[dict, str]]:
+    manager = _get_continuation_lease_manager()
+    session_key = str(session.get("session_key") or "")
+    if manager is None or not session_key:
+        return []
+    current = float(time.time() if now is None else now)
+    events: list[tuple[dict, str]] = []
+    try:
+        manager.expire()
+        manager.release_stale_claims(session_id=session_key, now=current)
+        due = manager.list_goal_leases(
+            session_id=session_key,
+            states=("armed", "triggered"),
+        )
+        for lease in due:
+            if lease.owner_type != "timer" or lease.event_type != "timer":
+                continue
+            event_id = manager.timer_event_id(lease)
+            if not event_id:
+                continue
+            owner_parts = str(lease.owner_id or "").rsplit(":", 1)
+            if len(owner_parts) != 2:
+                continue
+            try:
+                deadline = float(owner_parts[-1])
+            except (TypeError, ValueError):
+                continue
+            if deadline > current:
+                continue
+            evt = {
+                "type": "timer",
+                "session_key": session_key,
+                "event_id": event_id,
+                "owner_type": "timer",
+                "owner_id": lease.owner_id,
+                "source": "goal_timer",
+                "event_type": "timer",
+                "goal_id": lease.goal_id,
+                "epoch_id": lease.epoch_id,
+                "lease_id": lease.lease_id,
+            }
+            if lease.state == "armed":
+                manager.trigger(
+                    session_id=session_key,
+                    owner_type="timer",
+                    owner_id=lease.owner_id,
+                    source="goal_timer",
+                    event_type="timer",
+                    event_id=event_id,
+                )
+            events.append((evt, _timer_notification_text(evt)))
+    except Exception:
+        return []
+    return events
+
+
+def _background_event_prompt(session: dict, *, consume_budget: bool) -> tuple[object, object]:
+    session_key = str(session.get("session_key") or "")
+    if not session_key:
+        return None, "missing session key"
+    try:
+        from hermes_cli.goals import GoalManager
+        goals_cfg = _load_cfg().get("goals") or {}
+        goal_mgr = GoalManager(
+            session_id=session_key,
+            default_max_turns=int(goals_cfg.get("max_turns", 20) or 20),
+        )
+        state = goal_mgr.state
+        if state is None or state.status != "active":
+            return None, "no active goal"
+        if not state.continuation_epoch_id:
+            return None, "goal has no continuation epoch"
+        if consume_budget and not goal_mgr.consume_continuation_budget():
+            return None, "continuation budget exhausted"
+        prompt = goal_mgr.next_continuation_prompt()
+        if not prompt:
+            return None, "goal did not produce a continuation prompt"
+        return (
+            {
+                "prompt": prompt,
+                "goal_id": state.goal_id,
+                "epoch_id": state.continuation_epoch_id,
+            },
+            None,
+        )
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _authorize_background_event(session: dict, evt: dict) -> tuple[object, object]:
+    manager = _get_continuation_lease_manager()
+    session_key = str(session.get("session_key") or "")
+    if manager is None or not session_key:
+        return None, "lease manager unavailable"
+    evt_key = str(evt.get("session_key") or "")
+    if evt_key != session_key:
+        return None, "event session mismatch"
+    owner_type = str(evt.get("owner_type") or "")
+    owner_id = str(evt.get("owner_id") or evt.get("session_id") or "")
+    source = str(evt.get("source") or "process_registry")
+    event_type = str(evt.get("event_type") or evt.get("type") or "")
+    event_id = str(evt.get("event_id") or "")
+    if not all((owner_type, owner_id, source, event_type, event_id)):
+        return None, "event metadata incomplete"
+    payload, prompt_error = _background_event_prompt(session, consume_budget=False)
+    if payload is None:
+        return None, prompt_error
+    triggered = manager.trigger(
+        session_id=session_key,
+        owner_type=owner_type,
+        owner_id=owner_id,
+        source=source,
+        event_type=event_type,
+        event_id=event_id,
+    )
+    if not triggered:
+        return None, "no exact armed lease matched event"
+    result = manager.authorize_and_claim(
+        session_id=session_key,
+        goal_id=payload["goal_id"],
+        epoch_id=payload["epoch_id"],
+        owner_type=owner_type,
+        owner_id=owner_id,
+        source=source,
+        event_type=event_type,
+        event_id=event_id,
+    )
+    if not result.authorized or result.lease is None:
+        return None, result.reason
+    payload["lease"] = result.lease
+    payload["event_id"] = event_id
+    payload["owner_type"] = owner_type
+    payload["owner_id"] = owner_id
+    payload["source"] = source
+    payload["event_type"] = event_type
+    return payload, None
+
+
+def _dispatch_background_event(
+    rid: str,
+    sid: str,
+    session: dict,
+    evt: dict,
+    text: str,
+    *,
+    requeue_on_busy: bool = False,
+) -> bool:
+    with session["history_lock"]:
+        if session.get("running"):
+            if requeue_on_busy and not session.get("_queued_continuation_event"):
+                session["_queued_continuation_event"] = {
+                    "evt": dict(evt),
+                    "text": text,
+                }
+            return False
+    payload, error = _authorize_background_event(session, evt)
+    if payload is None:
+        return False
+    manager = _get_continuation_lease_manager()
+    lease = payload["lease"]
+    with session["history_lock"]:
+        if session.get("_finalized") or session.get("running") or session.get("_turn_cancel_requested"):
+            if manager is not None:
+                manager.cancel(lease.lease_id, reason="continuation preempted before dispatch")
+            return False
+        prompt_payload, prompt_error = _background_event_prompt(session, consume_budget=True)
+        if prompt_payload is None:
+            if manager is not None:
+                manager.cancel(lease.lease_id, reason=str(prompt_error or "continuation denied"))
+            return False
+        if manager is None or not manager.mark_running(lease.lease_id):
+            if manager is not None:
+                manager.cancel(lease.lease_id, reason="failed to mark lease running")
+            return False
+        session["running"] = True
+        session["_active_continuation"] = {
+            "lease_id": lease.lease_id,
+            "goal_id": payload["goal_id"],
+            "epoch_id": payload["epoch_id"],
+            "event_id": payload["event_id"],
+            "owner_type": payload["owner_type"],
+            "owner_id": payload["owner_id"],
+            "source": payload["source"],
+            "event_type": payload["event_type"],
+        }
+    try:
+        _emit("message.start", sid)
+        _run_prompt_submit(rid, sid, session, prompt_payload["prompt"])
+        return True
+    except Exception:
+        if manager is not None:
+            manager.cancel(lease.lease_id, reason="dispatch failed before turn start")
+        with session["history_lock"]:
+            session["running"] = False
+            session.pop("_active_continuation", None)
+        raise
+
+
+def _drain_queued_continuation(rid: str, sid: str, session: dict) -> bool:
+    """Dispatch the single continuation deferred while the session was busy."""
+    with session["history_lock"]:
+        if session.get("running"):
+            return False
+        queued = session.pop("_queued_continuation_event", None)
+    if not queued:
+        return False
+    return _dispatch_background_event(
+        rid,
+        sid,
+        session,
+        queued["evt"],
+        queued["text"],
+        requeue_on_busy=False,
+    )
+
+
 def _notification_poller_loop(
     stop_event: threading.Event, sid: str, session: dict
 ) -> None:
@@ -8324,6 +8570,19 @@ def _notification_poller_loop(
 
     _emitted = set()  # dedup re-queued events so same completion isn't emitted 50 times while session is busy
     while not stop_event.is_set() and not session.get("_finalized"):
+        for timer_evt, timer_text in _recover_due_timer_events(session):
+            _dedup_key = _notification_event_dedup_key(timer_evt)
+            if _dedup_key not in _emitted:
+                _emit("status.update", sid, {"kind": "process", "text": timer_text})
+                _emitted.add(_dedup_key)
+            _dispatch_background_event(
+                f"__timer__{int(time.time() * 1000)}",
+                sid,
+                session,
+                timer_evt,
+                timer_text,
+                requeue_on_busy=False,
+            )
         try:
             evt = process_registry.completion_queue.get(timeout=0.5)
         except Exception:
@@ -8357,26 +8616,17 @@ def _notification_poller_loop(
             _emitted.add(_dedup_key)
 
         if not _notification_event_should_start_turn(evt):
+            if evt.get("session_key"):
+                rid = f"__notif__{int(time.time() * 1000)}"
+                try:
+                    _dispatch_background_event(rid, sid, session, evt, text, requeue_on_busy=True)
+                except Exception as exc:
+                    print(
+                        f"[tui_gateway] notification poller dispatch failed: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
             continue
-
-        with session["history_lock"]:
-            if session.get("running"):
-                process_registry.completion_queue.put(evt)
-                continue
-            session["running"] = True
-
-        rid = f"__notif__{int(time.time() * 1000)}"
-        try:
-            _emit("message.start", sid)
-            _run_prompt_submit(rid, sid, session, text)
-        except Exception as exc:
-            print(
-                f"[tui_gateway] notification poller dispatch failed: "
-                f"{type(exc).__name__}: {exc}",
-                file=sys.stderr,
-            )
-            with session["history_lock"]:
-                session["running"] = False
 
     # Drain any remaining events after stop signal (process all pending
     # before exiting so nothing is lost on shutdown). Events owned by other
@@ -8403,26 +8653,17 @@ def _notification_poller_loop(
             _emitted.add(_dedup_key)
 
         if not _notification_event_should_start_turn(evt):
+            if evt.get("session_key"):
+                rid = f"__notif__{int(time.time() * 1000)}"
+                try:
+                    _dispatch_background_event(rid, sid, session, evt, text, requeue_on_busy=True)
+                except Exception as exc:
+                    print(
+                        f"[tui_gateway] notification poller dispatch failed: "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                    )
             continue
-
-        with session["history_lock"]:
-            if session.get("running"):
-                process_registry.completion_queue.put(evt)
-                break
-            session["running"] = True
-
-        rid = f"__notif__{int(time.time() * 1000)}"
-        try:
-            _emit("message.start", sid)
-            _run_prompt_submit(rid, sid, session, text)
-        except Exception as exc:
-            print(
-                f"[tui_gateway] notification poller dispatch failed: "
-                f"{type(exc).__name__}: {exc}",
-                file=sys.stderr,
-            )
-            with session["history_lock"]:
-                session["running"] = False
 
     # Hand any other sessions' events back to the shared queue.
     for evt in deferred:
@@ -8508,6 +8749,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
         session_tokens = []
         home_token = None  # per-turn HERMES_HOME override for a resumed remote profile
         goal_followup = None  # set by the post-turn goal hook below
+        continuation_ctx = dict(session.get("_active_continuation") or {})
         try:
             from tools.approval import (
                 reset_current_session_key,
@@ -8754,6 +8996,21 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 _clear_inflight_turn(session)
             _emit("message.complete", sid, payload)
 
+            if continuation_ctx:
+                manager = _get_continuation_lease_manager()
+                if manager is not None:
+                    if status == "complete":
+                        manager.complete(continuation_ctx["lease_id"])
+                    else:
+                        manager.cancel(
+                            continuation_ctx["lease_id"],
+                            reason=f"continuation turn ended with status={status}",
+                        )
+                with session["history_lock"]:
+                    active = session.get("_active_continuation") or {}
+                    if active.get("lease_id") == continuation_ctx.get("lease_id"):
+                        session.pop("_active_continuation", None)
+
             # ── /goal continuation (Ralph-style loop) ─────────────────
             # After every TUI turn, if a /goal is active, ask the judge
             # whether the goal is done and — if not and we're still under
@@ -8914,13 +9171,23 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
         if _drain_queued_prompt(rid, sid, session):
             return
 
-        # Chain a goal-continuation turn if the judge said so. We do
-        # this AFTER the finally releases session["running"], so the
+        # Persist at most one background continuation while busy, and only
+        # consider it after any real user input has been drained.
+        if _drain_queued_continuation(rid, sid, session):
+            return
+
+        # Chain a goal-continuation turn if the judge said so. This runs
+        # AFTER the finally block releases session["running"], so the
         # nested _run_prompt_submit doesn't deadlock on the busy
         # guard. A real user prompt that races us wins because
         # prompt.submit sets running=True under the history_lock and
         # we check that guard before re-firing.
         if goal_followup:
+            prompt_payload, prompt_error = _background_event_prompt(session, consume_budget=True)
+            if prompt_payload is None:
+                if prompt_error:
+                    _emit("status.update", sid, {"kind": "goal", "text": str(prompt_error)})
+                return
             with session["history_lock"]:
                 if session.get("running"):
                     # User already sent something — their turn wins,
@@ -8929,7 +9196,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 session["running"] = True
             try:
                 _emit("message.start", sid)
-                _run_prompt_submit(rid, sid, session, goal_followup)
+                _run_prompt_submit(rid, sid, session, prompt_payload["prompt"])
             except Exception as _cont_exc:
                 print(
                     f"[tui_gateway] goal continuation dispatch failed: "
@@ -8945,26 +9212,29 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
         try:
             from tools.process_registry import process_registry
 
+            for _timer_evt, timer_text in _recover_due_timer_events(session):
+                _emit("status.update", sid, {"kind": "process", "text": timer_text})
+                _dispatch_background_event(
+                    rid,
+                    sid,
+                    session,
+                    _timer_evt,
+                    timer_text,
+                    requeue_on_busy=False,
+                )
             for _evt, synth in process_registry.drain_notifications():
                 _emit("status.update", sid, {"kind": "process", "text": synth})
                 if not _notification_event_should_start_turn(_evt):
+                    if _evt.get("session_key"):
+                        _dispatch_background_event(
+                            rid,
+                            sid,
+                            session,
+                            _evt,
+                            synth,
+                            requeue_on_busy=True,
+                        )
                     continue
-                with session["history_lock"]:
-                    if session.get("running"):
-                        process_registry.completion_queue.put(_evt)
-                        break
-                    session["running"] = True
-                try:
-                    _emit("message.start", sid)
-                    _run_prompt_submit(rid, sid, session, synth)
-                except Exception as _n_exc:
-                    print(
-                        f"[tui_gateway] completion notification dispatch failed: "
-                        f"{type(_n_exc).__name__}: {_n_exc}",
-                        file=sys.stderr,
-                    )
-                    with session["history_lock"]:
-                        session["running"] = False
         except Exception as _drain_exc:
             print(
                 f"[tui_gateway] completion queue drain failed: "

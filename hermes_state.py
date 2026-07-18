@@ -770,6 +770,32 @@ CREATE TABLE IF NOT EXISTS state_meta (
     value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS continuation_leases (
+    lease_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    epoch_id TEXT NOT NULL,
+    owner_type TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    event_id TEXT,
+    budget_remaining INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (
+        state IN ('armed', 'triggered', 'claimed', 'running',
+                  'completed', 'cancelled', 'expired')
+    ),
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    triggered_at REAL,
+    claimed_at REAL,
+    running_at REAL,
+    completed_at REAL,
+    cancelled_at REAL,
+    terminal_reason TEXT
+);
+
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
@@ -783,6 +809,13 @@ CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_compression_locks_expires ON compression_locks(expires_at);
+CREATE INDEX IF NOT EXISTS idx_continuation_leases_lookup
+    ON continuation_leases(session_id, owner_type, owner_id, source, event_type, state);
+CREATE INDEX IF NOT EXISTS idx_continuation_leases_expires
+    ON continuation_leases(expires_at, state);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_continuation_leases_one_live_owner
+    ON continuation_leases(session_id, goal_id, epoch_id, owner_type, owner_id, source, event_type)
+    WHERE state IN ('armed', 'triggered', 'claimed', 'running');
 """
 
 # Indexes that reference columns added in later schema versions must be
@@ -5084,6 +5117,318 @@ class SessionDB:
         for sid in removed_ids:
             self._remove_session_files(sessions_dir, sid)
         return count
+
+    # ── Goal-owned controlled background continuation leases ──
+
+    _CONTINUATION_TERMINAL_STATES = ("completed", "cancelled", "expired")
+
+    def arm_continuation_lease(
+        self, *, lease_id: str, session_id: str, goal_id: str, epoch_id: str,
+        owner_type: str, owner_id: str, source: str, event_type: str,
+        budget_remaining: int, expires_at: float,
+    ) -> bool:
+        """Atomically arm one exact, Goal-owned continuation authority.
+
+        Invalid, expired, budgetless, duplicate, or ambiguous leases are denied.
+        The caller supplies ``lease_id`` so retries are idempotent.
+        """
+        fields = (lease_id, session_id, goal_id, epoch_id, owner_type, owner_id, source, event_type)
+        now = time.time()
+        if any(not isinstance(v, str) or not v.strip() for v in fields):
+            return False
+        if owner_type not in {"process_session", "timer"}:
+            return False
+        if event_type not in {"completion", "watch_match", "timer"}:
+            return False
+        try:
+            budget = int(budget_remaining)
+            expiry = float(expires_at)
+        except (TypeError, ValueError):
+            return False
+        if budget <= 0 or expiry <= now:
+            return False
+
+        def _do(conn):
+            try:
+                cur = conn.execute(
+                    """INSERT INTO continuation_leases (
+                           lease_id, session_id, goal_id, epoch_id, owner_type,
+                           owner_id, source, event_type, budget_remaining, state,
+                           created_at, updated_at, expires_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'armed', ?, ?, ?)""",
+                    (lease_id, session_id, goal_id, epoch_id, owner_type,
+                     owner_id, source, event_type, budget, now, now, expiry),
+                )
+                return cur.rowcount == 1
+            except sqlite3.IntegrityError:
+                return False
+
+        return bool(self._execute_write(_do))
+
+    def get_continuation_lease(self, lease_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM continuation_leases WHERE lease_id = ?", (lease_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def trigger_continuation_lease(
+        self, *, session_id: str, owner_type: str, owner_id: str,
+        source: str, event_type: str, event_id: str,
+    ) -> bool:
+        """Bind one armed lease to one stable event identity.
+
+        A query yielding zero or more than one candidate fails closed. Replaying
+        the same event is idempotent but does not create additional authority.
+        """
+        values = (session_id, owner_type, owner_id, source, event_type, event_id)
+        if any(not isinstance(v, str) or not v.strip() for v in values):
+            return False
+        now = time.time()
+
+        def _do(conn):
+            conn.execute(
+                """UPDATE continuation_leases
+                   SET state='expired', updated_at=?, terminal_reason='lease expired'
+                   WHERE state IN ('armed','triggered') AND expires_at <= ?""",
+                (now, now),
+            )
+            rows = conn.execute(
+                """SELECT lease_id, state, event_id FROM continuation_leases
+                   WHERE session_id=? AND owner_type=? AND owner_id=? AND source=?
+                     AND event_type=? AND state IN ('armed','triggered')
+                     AND expires_at > ? AND budget_remaining > 0""",
+                (session_id, owner_type, owner_id, source, event_type, now),
+            ).fetchall()
+            if len(rows) != 1:
+                return False
+            row = rows[0]
+            if row["state"] == "triggered":
+                return row["event_id"] == event_id
+            cur = conn.execute(
+                """UPDATE continuation_leases
+                   SET state='triggered', event_id=?, triggered_at=?, updated_at=?
+                   WHERE lease_id=? AND state='armed'""",
+                (event_id, now, now, row["lease_id"]),
+            )
+            return cur.rowcount == 1
+
+        return bool(self._execute_write(_do))
+
+    def claim_continuation_lease(
+        self, *, session_id: str, goal_id: str, epoch_id: str,
+        owner_type: str, owner_id: str, source: str, event_type: str,
+        event_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically claim an exact triggered event; at most one caller wins."""
+        values = (session_id, goal_id, epoch_id, owner_type, owner_id, source, event_type, event_id)
+        if any(not isinstance(v, str) or not v.strip() for v in values):
+            return None
+        now = time.time()
+
+        def _do(conn):
+            rows = conn.execute(
+                """SELECT lease_id FROM continuation_leases
+                   WHERE session_id=? AND goal_id=? AND epoch_id=?
+                     AND owner_type=? AND owner_id=? AND source=? AND event_type=?
+                     AND event_id=? AND state='triggered' AND expires_at > ?
+                     AND budget_remaining > 0""",
+                (*values, now),
+            ).fetchall()
+            if len(rows) != 1:
+                return None
+            lease_id = rows[0]["lease_id"]
+            cur = conn.execute(
+                """UPDATE continuation_leases
+                   SET state='claimed', claimed_at=?, updated_at=?
+                   WHERE lease_id=? AND state='triggered'""",
+                (now, now, lease_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            row = conn.execute(
+                "SELECT * FROM continuation_leases WHERE lease_id=?", (lease_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+        return self._execute_write(_do)
+
+    def _transition_continuation_lease(
+        self, lease_id: str, *, from_state: str, to_state: str,
+        timestamp_column: str, reason: Optional[str] = None,
+    ) -> bool:
+        now = time.time()
+
+        def _do(conn):
+            sql = (
+                f"UPDATE continuation_leases SET state=?, {timestamp_column}=?, "
+                "updated_at=?, terminal_reason=COALESCE(?, terminal_reason) "
+                "WHERE lease_id=? AND state=?"
+            )
+            return conn.execute(
+                sql, (to_state, now, now, reason, lease_id, from_state)
+            ).rowcount == 1
+
+        return bool(self._execute_write(_do))
+
+    def mark_continuation_lease_running(self, lease_id: str) -> bool:
+        return self._transition_continuation_lease(
+            lease_id, from_state="claimed", to_state="running", timestamp_column="running_at"
+        )
+
+    def complete_continuation_lease(self, lease_id: str) -> bool:
+        return self._transition_continuation_lease(
+            lease_id, from_state="running", to_state="completed", timestamp_column="completed_at"
+        )
+
+    def cancel_continuation_lease(self, lease_id: str, *, reason: str = "cancelled") -> bool:
+        now = time.time()
+
+        def _do(conn):
+            return conn.execute(
+                """UPDATE continuation_leases
+                   SET state='cancelled', cancelled_at=?, updated_at=?, terminal_reason=?
+                   WHERE lease_id=? AND state IN ('armed','triggered','claimed')""",
+                (now, now, reason, lease_id),
+            ).rowcount == 1
+
+        return bool(self._execute_write(_do))
+
+    def cancel_continuation_leases(
+        self, *, session_id: str, goal_id: Optional[str] = None,
+        reason: str = "cancelled",
+    ) -> int:
+        now = time.time()
+
+        def _do(conn):
+            sql = (
+                "UPDATE continuation_leases SET state='cancelled', cancelled_at=?, "
+                "updated_at=?, terminal_reason=? WHERE session_id=? "
+                "AND state IN ('armed','triggered','claimed')"
+            )
+            params: list = [now, now, reason, session_id]
+            if goal_id is not None:
+                sql += " AND goal_id=?"
+                params.append(goal_id)
+            return conn.execute(sql, params).rowcount
+
+        return int(self._execute_write(_do))
+
+    def expire_continuation_leases(self, *, now: Optional[float] = None) -> int:
+        when = float(now if now is not None else time.time())
+
+        def _do(conn):
+            return conn.execute(
+                """UPDATE continuation_leases
+                   SET state='expired', updated_at=?, terminal_reason='lease expired'
+                   WHERE expires_at <= ? AND state IN ('armed','triggered','claimed')""",
+                (when, when),
+            ).rowcount
+
+        return int(self._execute_write(_do))
+
+    def list_continuation_leases(
+        self, *, session_id: Optional[str] = None, goal_id: Optional[str] = None,
+        owner_type: Optional[str] = None, states: Optional[tuple[str, ...]] = None,
+    ) -> list[Dict[str, Any]]:
+        sql = "SELECT * FROM continuation_leases WHERE 1=1"
+        params: list[Any] = []
+        if session_id is not None:
+            sql += " AND session_id = ?"
+            params.append(session_id)
+        if goal_id is not None:
+            sql += " AND goal_id = ?"
+            params.append(goal_id)
+        if owner_type is not None:
+            sql += " AND owner_type = ?"
+            params.append(owner_type)
+        if states:
+            placeholders = ",".join("?" for _ in states)
+            sql += f" AND state IN ({placeholders})"
+            params.extend(states)
+        sql += " ORDER BY created_at ASC, lease_id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def migrate_continuation_leases(
+        self, *, old_session_id: str, new_session_id: str, now: Optional[float] = None,
+    ) -> int:
+        when = float(now if now is not None else time.time())
+        if not old_session_id or not new_session_id or old_session_id == new_session_id:
+            return 0
+
+        def _do(conn):
+            active_states = ("armed", "triggered", "claimed", "running")
+            old_active = conn.execute(
+                """SELECT 1 FROM continuation_leases
+                   WHERE session_id = ? AND state IN (?, ?, ?, ?)
+                   LIMIT 1""",
+                (old_session_id, *active_states),
+            ).fetchone()
+            if old_active is None:
+                return 0
+            child_conflict = conn.execute(
+                """SELECT 1 FROM continuation_leases
+                   WHERE session_id = ? AND state IN (?, ?, ?, ?)
+                   LIMIT 1""",
+                (new_session_id, *active_states),
+            ).fetchone()
+            if child_conflict is not None:
+                conn.execute(
+                    """UPDATE continuation_leases
+                       SET state='cancelled', cancelled_at=?, updated_at=?, terminal_reason=?
+                       WHERE session_id IN (?, ?)
+                         AND state IN ('armed','triggered','claimed','running')""",
+                    (when, when, "compression ownership conflict", old_session_id, new_session_id),
+                )
+                return -1
+            return conn.execute(
+                """UPDATE continuation_leases
+                   SET session_id=?, updated_at=?
+                   WHERE session_id=?
+                     AND state IN ('armed','triggered','claimed','running')""",
+                (new_session_id, when, old_session_id),
+            ).rowcount
+
+        return int(self._execute_write(_do))
+
+    def list_due_timer_continuation_leases(self, *, session_id: str, now: Optional[float] = None) -> list[Dict[str, Any]]:
+        when = float(now if now is not None else time.time())
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM continuation_leases
+                   WHERE session_id = ?
+                     AND owner_type = 'timer'
+                     AND event_type = 'timer'
+                     AND state = 'armed'
+                     AND expires_at >= ?
+                     AND budget_remaining > 0
+                   ORDER BY created_at ASC, lease_id ASC""",
+                (session_id, when),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def release_stale_claimed_continuation_leases(
+        self, *, session_id: str, now: Optional[float] = None, stale_after_seconds: float = 30.0,
+    ) -> int:
+        when = float(now if now is not None else time.time())
+        stale_cutoff = when - float(stale_after_seconds)
+
+        def _do(conn):
+            return conn.execute(
+                """UPDATE continuation_leases
+                   SET state='triggered', updated_at=?
+                   WHERE session_id = ?
+                     AND state='claimed'
+                     AND claimed_at IS NOT NULL
+                     AND claimed_at <= ?
+                     AND expires_at > ?
+                     AND budget_remaining > 0""",
+                (when, session_id, stale_cutoff, when),
+            ).rowcount
+
+        return int(self._execute_write(_do))
 
     # ── Meta key/value (for scheduler bookkeeping) ──
 
