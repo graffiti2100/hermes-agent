@@ -32,6 +32,7 @@ from agent.model_metadata import (
     estimate_messages_tokens_rough,
 )
 from agent.redact import redact_sensitive_text
+from agent.request_pressure import RequestPressureSnapshot, RequestPressureTracker
 
 logger = logging.getLogger(__name__)
 
@@ -694,6 +695,8 @@ class ContextCompressor(ContextEngine):
         self.last_compression_rough_tokens = 0
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.awaiting_real_usage_after_compression = False
+        if hasattr(self, "request_pressure_tracker"):
+            self.request_pressure_tracker.reset()
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         """Clear all per-session compaction state at a real session boundary.
@@ -730,6 +733,8 @@ class ContextCompressor(ContextEngine):
         self.last_compression_rough_tokens = 0
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.awaiting_real_usage_after_compression = False
+        if hasattr(self, "request_pressure_tracker"):
+            self.request_pressure_tracker.reset()
 
     def bind_session_state(self, session_db: Any = None, session_id: str = "") -> None:
         """Bind the current session row so durable cooldowns can round-trip."""
@@ -883,6 +888,7 @@ class ContextCompressor(ContextEngine):
         self.last_compression_rough_tokens = 0
         self.awaiting_real_usage_after_compression = False
         self._ineffective_compression_count = 0
+        self.request_pressure_tracker.reset()
 
     # When the MINIMUM_CONTEXT_LENGTH floor meets/exceeds a small context
     # window, compacting at the percentage (50% → 32K of a 64K window) wastes
@@ -1031,6 +1037,7 @@ class ContextCompressor(ContextEngine):
         self.last_compression_rough_tokens = 0
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.awaiting_real_usage_after_compression = False
+        self.request_pressure_tracker = RequestPressureTracker()
 
         self.summary_model = summary_model_override or ""
         self._session_db: Any = None
@@ -1077,8 +1084,19 @@ class ContextCompressor(ContextEngine):
         self._last_aux_model_failure_error: Optional[str] = None
         self._last_aux_model_failure_model: Optional[str] = None
 
-    def update_from_response(self, usage: Dict[str, Any]):
+    def observe_request_pressure(self, snapshot: RequestPressureSnapshot):
+        """Record a materialized request without changing compression behavior."""
+        return self.request_pressure_tracker.record(snapshot)
+
+    def update_from_response(
+        self,
+        usage: Dict[str, Any],
+        *,
+        request_id: str = "",
+    ):
         """Update tracked token usage from API response."""
+        if request_id:
+            self.request_pressure_tracker.pair_usage(request_id, usage)
         self.last_prompt_tokens = usage.get("prompt_tokens", 0)
         self.last_completion_tokens = usage.get("completion_tokens", 0)
         self.last_total_tokens = usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens)

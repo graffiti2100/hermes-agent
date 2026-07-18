@@ -58,6 +58,10 @@ from agent.model_metadata import (
 )
 from agent.process_bootstrap import _install_safe_stdio
 from agent.prompt_caching import apply_anthropic_cache_control
+from agent.request_pressure import (
+    build_request_pressure_snapshot,
+    log_pressure_decision,
+)
 from agent.retry_utils import adaptive_rate_limit_backoff, jittered_backoff
 from agent.trajectory import has_incomplete_scratchpad
 from agent.usage_pricing import estimate_usage_cost, normalize_usage
@@ -1033,14 +1037,45 @@ def run_conversation(
         _compression_cooldown = getattr(
             _compressor, "get_active_compression_failure_cooldown", lambda: None
         )()
-        if (
+        _pre_api_eligible = (
             agent.compression_enabled
             and len(messages) > 1
             and compression_attempts < 3
-            and not _defer_preflight(request_pressure_tokens)
+        )
+        _pre_api_deferred = (
+            _defer_preflight(request_pressure_tokens) if _pre_api_eligible else False
+        )
+        _pre_api_should_compress = (
+            _compressor.should_compress(request_pressure_tokens)
+            if _pre_api_eligible
+            and not _pre_api_deferred
             and not _compression_cooldown
-            and _compressor.should_compress(request_pressure_tokens)
-        ):
+            else False
+        )
+        if not _pre_api_eligible:
+            _pre_api_legacy_reason = "pre_api_not_eligible"
+        elif _pre_api_deferred:
+            _pre_api_legacy_reason = "existing_real_usage_guard_deferred"
+        elif _compression_cooldown:
+            _pre_api_legacy_reason = "compression_failure_cooldown"
+        elif request_pressure_tokens < _compressor.threshold_tokens:
+            _pre_api_legacy_reason = "rough_below_threshold"
+        else:
+            _pre_api_legacy_reason = "rough_threshold_crossed"
+        log_pressure_decision(
+            phase="pre_api",
+            session_id=agent.session_id or "",
+            model=agent.model,
+            provider=agent.provider or "",
+            threshold_tokens=_compressor.threshold_tokens,
+            rough_tokens=request_pressure_tokens,
+            last_real_prompt_tokens=_compressor.last_real_prompt_tokens,
+            legacy_decision="compress" if _pre_api_should_compress else (
+                "defer" if _pre_api_deferred or _compression_cooldown else "send"
+            ),
+            legacy_reason=_pre_api_legacy_reason,
+        )
+        if _pre_api_should_compress:
             compression_attempts += 1
             logger.info(
                 "Pre-API compression: ~%s request tokens >= %s threshold "
@@ -1146,6 +1181,7 @@ def run_conversation(
         api_kwargs = None  # Guard against UnboundLocalError in except handler
         api_request_id = f"{turn_id}:api:{api_call_count}"
         agent._current_api_request_id = api_request_id
+        _legacy_pressure_reason = _pre_api_legacy_reason
 
         while retry_count < max_retries:
             # ── Nous Portal rate limit guard ──────────────────────
@@ -1300,6 +1336,48 @@ def run_conversation(
                         )
                 except Exception:
                     pass
+
+                # Capture the final materialized request after transport,
+                # middleware, and plugin preprocessing.  This is telemetry and
+                # shadow evaluation only; failures must never block the call.
+                _pressure_request_id = (
+                    f"{api_request_id}:attempt:{retry_count + 1}"
+                )
+                try:
+                    _pressure_snapshot = build_request_pressure_snapshot(
+                        request_id=_pressure_request_id,
+                        turn_id=turn_id,
+                        session_id=agent.session_id or "",
+                        model=str(api_kwargs.get("model") or agent.model),
+                        provider=agent.provider or "",
+                        base_url=agent.base_url or "",
+                        api_mode=agent.api_mode or "",
+                        attempt=retry_count + 1,
+                        context_length=int(
+                            getattr(_compressor, "context_length", 0) or 0
+                        ),
+                        output_reserve=int(
+                            api_kwargs.get("max_output_tokens")
+                            or api_kwargs.get("max_tokens")
+                            or getattr(agent, "max_tokens", 0)
+                            or 0
+                        ),
+                        threshold_tokens=int(
+                            getattr(_compressor, "threshold_tokens", 0) or 0
+                        ),
+                        rough_tokens=request_pressure_tokens,
+                        legacy_decision="send",
+                        legacy_reason=_legacy_pressure_reason,
+                        api_kwargs=api_kwargs,
+                    )
+                    _compressor.observe_request_pressure(_pressure_snapshot)
+                    agent._current_pressure_request_id = _pressure_request_id
+                except Exception:
+                    agent._current_pressure_request_id = ""
+                    logger.debug(
+                        "Request-pressure snapshot failed",
+                        exc_info=True,
+                    )
 
                 if env_var_enabled("HERMES_DUMP_REQUESTS"):
                     agent._dump_api_request_debug(api_kwargs, reason="preflight")
@@ -2167,7 +2245,12 @@ def run_conversation(
                         "cache_write_tokens": canonical_usage.cache_write_tokens,
                         "reasoning_tokens": canonical_usage.reasoning_tokens,
                     }
-                    agent.context_compressor.update_from_response(usage_dict)
+                    agent.context_compressor.update_from_response(
+                        usage_dict,
+                        request_id=getattr(
+                            agent, "_current_pressure_request_id", ""
+                        ),
+                    )
 
                     # Cache discovered context length after successful call.
                     # Only persist limits confirmed by the provider (parsed

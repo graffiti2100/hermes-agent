@@ -34,6 +34,7 @@ from agent.model_metadata import (
     estimate_messages_tokens_rough,
     estimate_request_tokens_rough,
 )
+from agent.request_pressure import log_pressure_decision
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +372,32 @@ def build_turn_context(
             "get_active_compression_failure_cooldown",
             lambda: None,
         )()
+        _preflight_should_compress = (
+            _compressor.should_compress(_preflight_tokens)
+            if not _preflight_deferred and not _compression_cooldown
+            else False
+        )
+        if _preflight_deferred:
+            _preflight_reason = "existing_real_usage_guard_deferred"
+        elif _compression_cooldown:
+            _preflight_reason = "compression_failure_cooldown"
+        elif _preflight_should_compress:
+            _preflight_reason = "rough_threshold_crossed"
+        else:
+            _preflight_reason = "legacy_guard_sent_without_compression"
+        log_pressure_decision(
+            phase="turn_prologue",
+            session_id=agent.session_id or "",
+            model=agent.model,
+            provider=agent.provider or "",
+            threshold_tokens=_compressor.threshold_tokens,
+            rough_tokens=_preflight_tokens,
+            last_real_prompt_tokens=_compressor.last_real_prompt_tokens,
+            legacy_decision="compress" if _preflight_should_compress else (
+                "defer" if _preflight_deferred or _compression_cooldown else "send"
+            ),
+            legacy_reason=_preflight_reason,
+        )
 
         if _preflight_deferred:
             logger.info(
@@ -387,7 +414,7 @@ def build_turn_context(
                 int(_compression_cooldown.get("remaining_seconds", 0.0)),
                 agent.session_id or "none",
             )
-        elif _compressor.should_compress(_preflight_tokens):
+        elif _preflight_should_compress:
             logger.info(
                 "Preflight compression: ~%s tokens >= %s threshold (model %s, ctx %s)",
                 f"{_preflight_tokens:,}",

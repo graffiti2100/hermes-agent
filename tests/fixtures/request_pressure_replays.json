@@ -1,0 +1,69 @@
+{
+  "schema_version": "request-pressure-replay-v1",
+  "cases": [
+    {
+      "id": "2026-07-18-0914-premature",
+      "description": "Provider accepted 217806 tokens; next rough preflight crossed 316200 after a tiny tool result.",
+      "previous_rough_tokens": 360519,
+      "previous_prompt_tokens": 217806,
+      "current_rough_tokens": 316842,
+      "legacy_decision": "compress",
+      "expected_shadow_decision": "defer"
+    },
+    {
+      "id": "2026-07-18-0933-premature",
+      "description": "Provider accepted 212371 tokens; next rough preflight crossed 316200 after a tiny terminal result.",
+      "previous_rough_tokens": 506124,
+      "previous_prompt_tokens": 212371,
+      "current_rough_tokens": 316495,
+      "legacy_decision": "compress",
+      "expected_shadow_decision": "defer"
+    },
+    {
+      "id": "genuine-large-positive-text-delta",
+      "description": "A structurally compatible request grows enough to cross the effective trigger.",
+      "previous_rough_tokens": 250000,
+      "previous_prompt_tokens": 250000,
+      "current_rough_tokens": 380000,
+      "legacy_decision": "compress",
+      "expected_shadow_decision": "compress"
+    },
+    {
+      "id": "five-images-tool-heavy-structural-change",
+      "description": "Five images (~1.5MB), tool results (~1.76MB), schemas (~198KB); image changes invalidate scalar calibration.",
+      "previous_rough_tokens": 261009,
+      "previous_prompt_tokens": 180883,
+      "current_rough_tokens": 612000,
+      "legacy_decision": "compress",
+      "previous_image_payload": "image-generation-a",
+      "current_image_payload": "image-generation-b",
+      "image_count": 5,
+      "image_data_bytes": 1500000,
+      "tool_result_bytes": 1760000,
+      "tool_schema_bytes": 198000,
+      "expected_shadow_decision": "rough_fallback"
+    },
+    {
+      "id": "missing-calibration",
+      "description": "No exact paired provider usage exists, so stage 2 cannot suppress the rough fallback.",
+      "previous_rough_tokens": null,
+      "previous_prompt_tokens": 0,
+      "current_rough_tokens": 320000,
+      "legacy_decision": "compress",
+      "expected_shadow_decision": "rough_fallback"
+    },
+    {
+      "id": "fixed-floor-target-unreachable-placeholder",
+      "description": "Fixture retained for stage 3 planning: fixed overhead plus active minimum already exceeds the proposed target.",
+      "previous_rough_tokens": 300000,
+      "previous_prompt_tokens": 290000,
+      "current_rough_tokens": 330000,
+      "legacy_decision": "compress",
+      "fixed_floor_tokens": 230000,
+      "active_minimum_tokens": 30000,
+      "soft_target_tokens": 221000,
+      "expected_shadow_decision": "compress",
+      "expected_planner_status": "target_unreachable_stage3"
+    }
+  ]
+}

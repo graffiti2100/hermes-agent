@@ -946,6 +946,9 @@ def compress_context(
         agent.context_compressor.last_prompt_tokens = -1
         agent.context_compressor.last_completion_tokens = 0
         agent.context_compressor.awaiting_real_usage_after_compression = True
+        # The transcript was rewritten (in-place or into a child session), so a
+        # pre-compaction request/usage pair cannot calibrate the next request.
+        agent.context_compressor.request_pressure_tracker.reset()
 
         # Clear the file-read dedup cache.  After compression the original
         # read content is summarised away — if the model re-reads the same
