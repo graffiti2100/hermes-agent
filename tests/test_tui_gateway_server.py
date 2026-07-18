@@ -7679,6 +7679,219 @@ def test_notification_poller_emits_distinct_watch_matches_once(monkeypatch):
             process_registry.completion_queue.get_nowait()
 
 
+def test_notification_poller_active_goal_without_lease_stays_status_only(monkeypatch, tmp_path):
+    import queue as _queue_mod
+
+    from hermes_cli import goals as goals_mod
+    from hermes_cli.goals import GoalState, save_goal
+    from hermes_state import SessionDB
+    from tools.process_registry import process_registry
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    monkeypatch.setattr(goals_mod, "_get_session_db", lambda: db)
+
+    turns = []
+    emitted = []
+
+    class _Agent:
+        def run_conversation(self, prompt, conversation_history=None, stream_callback=None):
+            turns.append(prompt)
+            return {"final_response": "ok", "messages": []}
+
+    sess = _session(agent=_Agent(), session_key="lease-free")
+    server._sessions["sid_no_lease"] = sess
+    monkeypatch.setattr(server, "_emit", lambda *a, **kw: emitted.append(a))
+
+    save_goal("lease-free", GoalState(goal="stay asleep", continuation_epoch_id="epoch-free"))
+
+    isolated_queue: _queue_mod.Queue = _queue_mod.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", isolated_queue)
+    isolated_queue.put({
+        "type": "completion",
+        "session_key": "lease-free",
+        "session_id": "proc-no-lease",
+        "owner_type": "process_session",
+        "owner_id": "proc-no-lease",
+        "source": "process_registry",
+        "event_type": "completion",
+        "event_id": "process:proc-no-lease:completion",
+        "command": "echo x",
+        "exit_code": 0,
+        "output": "x",
+    })
+    stop = threading.Event()
+    stop.set()
+
+    try:
+        server._notification_poller_loop(stop, "sid_no_lease", sess)
+        assert [a for a in emitted if a[0] == "status.update"]
+        assert turns == []
+    finally:
+        server._sessions.pop("sid_no_lease", None)
+        db.close()
+
+
+def test_notification_poller_matching_lease_dispatches_exactly_once(monkeypatch, tmp_path):
+    import queue as _queue_mod
+
+    from hermes_cli import goals as goals_mod
+    from hermes_cli.continuation_leases import ContinuationLeaseManager, EventType
+    from hermes_cli.goals import GoalState, save_goal
+    from hermes_state import SessionDB
+    from tools.process_registry import process_registry
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    monkeypatch.setattr(goals_mod, "_get_session_db", lambda: db)
+
+    turns = []
+    emitted = []
+
+    class _ImmediateThread:
+        def __init__(self, target=None, daemon=None):
+            self._target = target
+        def start(self):
+            if self._target:
+                self._target()
+
+    class _Agent:
+        def clear_interrupt(self):
+            return None
+
+        def run_conversation(self, prompt, conversation_history=None, stream_callback=None):
+            turns.append(prompt)
+            return {
+                "final_response": "ok",
+                "messages": [{"role": "assistant", "content": "ok"}],
+            }
+
+    sess = _session(agent=_Agent(), session_key="lease-owned")
+    server._sessions["sid_exact_lease"] = sess
+    monkeypatch.setattr(server, "_emit", lambda *a, **kw: emitted.append(a))
+    monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
+    monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
+    monkeypatch.setattr(server, "_load_cfg", lambda: {"goals": {"max_turns": 5}})
+    monkeypatch.setattr(server, "_session_info", lambda *a, **kw: {})
+    monkeypatch.setattr(server, "_get_usage", lambda *a, **kw: {})
+    monkeypatch.setattr(server, "_voice_tts_enabled", lambda: False)
+    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    monkeypatch.setattr(
+        goals_mod.GoalManager,
+        "evaluate_after_turn",
+        lambda self, *_a, **_kw: {"message": "", "should_continue": False},
+    )
+
+    state = GoalState(
+        goal="continue only on exact lease",
+        continuation_epoch_id="epoch-lease",
+        continuation_budget_remaining=2,
+        max_turns=5,
+    )
+    save_goal("lease-owned", state)
+    manager = ContinuationLeaseManager(db)
+    lease = manager.arm_process_session(
+        session_id="lease-owned",
+        goal_id=state.goal_id,
+        epoch_id="epoch-lease",
+        process_session_id="proc-lease",
+        event_type=EventType.COMPLETION,
+        budget_remaining=2,
+        ttl_seconds=60,
+    )
+    assert lease is not None
+
+    isolated_queue: _queue_mod.Queue = _queue_mod.Queue()
+    monkeypatch.setattr(process_registry, "completion_queue", isolated_queue)
+    evt = {
+        "type": "completion",
+        "session_key": "lease-owned",
+        "session_id": "proc-lease",
+        "owner_type": "process_session",
+        "owner_id": "proc-lease",
+        "source": "process_registry",
+        "event_type": "completion",
+        "event_id": "process:proc-lease:completion",
+        "command": "echo x",
+        "exit_code": 0,
+        "output": "x",
+    }
+    isolated_queue.put(dict(evt))
+    stop = threading.Event()
+    stop.set()
+
+    try:
+        server._notification_poller_loop(stop, "sid_exact_lease", sess)
+        assert len(turns) == 1
+        assert "continue only on exact lease" in turns[0]
+        assert db.get_continuation_lease(lease.lease_id)["state"] == "completed"
+
+        isolated_queue.put(dict(evt))
+        server._notification_poller_loop(stop, "sid_exact_lease", sess)
+        assert len(turns) == 1
+    finally:
+        server._sessions.pop("sid_exact_lease", None)
+        db.close()
+
+
+def test_busy_background_event_is_persisted_once_without_queue_spin(monkeypatch):
+    from tools.process_registry import process_registry
+
+    sess = _session(session_key="busy-owner", running=True)
+    evt = {
+        "type": "completion",
+        "session_key": "busy-owner",
+        "session_id": "proc-busy",
+        "event_id": "process:proc-busy:completion",
+    }
+    original_size = process_registry.completion_queue.qsize()
+    assert not server._dispatch_background_event("r", "sid", sess, evt, "done", requeue_on_busy=True)
+    assert not server._dispatch_background_event("r", "sid", sess, {**evt, "event_id": "other"}, "other", requeue_on_busy=True)
+    assert sess["_queued_continuation_event"]["evt"]["event_id"] == evt["event_id"]
+    assert process_registry.completion_queue.qsize() == original_size
+
+
+def test_drain_queued_continuation_dispatches_after_session_is_idle(monkeypatch):
+    sess = _session(session_key="busy-owner", running=False)
+    sess["_queued_continuation_event"] = {"evt": {"event_id": "event-1"}, "text": "done"}
+    calls = []
+    monkeypatch.setattr(
+        server,
+        "_dispatch_background_event",
+        lambda rid, sid, session, evt, text, requeue_on_busy=False: calls.append((evt, text, requeue_on_busy)) or True,
+    )
+    assert server._drain_queued_continuation("r", "sid", sess)
+    assert calls == [({"event_id": "event-1"}, "done", False)]
+    assert "_queued_continuation_event" not in sess
+
+
+def test_recover_due_timer_events_requires_explicit_timer_lease(monkeypatch, tmp_path):
+    from hermes_cli.continuation_leases import ContinuationLeaseManager
+    from hermes_state import SessionDB
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    monkeypatch.setattr(server, "_get_db", lambda: db)
+    manager = ContinuationLeaseManager(db)
+
+    assert server._recover_due_timer_events(_session(session_key="timer-none"), now=time.time()) == []
+
+    lease = manager.arm_timer(
+        session_id="timer-owned",
+        goal_id="goal-timer",
+        epoch_id="epoch-timer",
+        timer_id=f"timer:timer-owned:{time.time() - 1}",
+        budget_remaining=1,
+        ttl_seconds=60,
+    )
+    assert lease is not None
+    events = server._recover_due_timer_events(_session(session_key="timer-owned"), now=time.time())
+    assert len(events) == 1
+    evt, _text = events[0]
+    assert evt["owner_type"] == "timer"
+    assert evt["event_id"].startswith("timer:")
+    db.close()
+
+
 def test_notification_event_dedup_key_keeps_completions_one_shot():
     """Completion identity remains process-session scoped to avoid floods."""
     first = {

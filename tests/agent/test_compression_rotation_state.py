@@ -89,6 +89,44 @@ class TestGoalMigratesOnRotation:
                 assert migrated.goal == "finish the migration"
             goals._DB_CACHE.clear()
 
+    def test_active_lease_follows_compression_rotation(self, tmp_path: Path):
+        db = SessionDB(db_path=tmp_path / "state.db")
+        parent = "PARENT_LEASE_ROT"
+        db.create_session(parent, source="cli")
+        agent = _build_agent_with_db(db, parent)
+
+        with patch.dict(os.environ, {"HERMES_HOME": str(tmp_path / ".hermes")}):
+            (tmp_path / ".hermes").mkdir(exist_ok=True)
+            import hermes_cli.goals as goals
+            from hermes_cli.continuation_leases import ContinuationLeaseManager, EventType
+
+            goals._DB_CACHE.clear()
+            with patch.object(goals, "_get_session_db", return_value=db):
+                state = goals.GoalState(
+                    goal="finish the migration",
+                    continuation_epoch_id="epoch-rotate",
+                    continuation_budget_remaining=2,
+                )
+                goals.save_goal(parent, state)
+                lease = ContinuationLeaseManager(db).arm_process_session(
+                    session_id=parent,
+                    goal_id=state.goal_id,
+                    epoch_id="epoch-rotate",
+                    process_session_id="proc-rotate",
+                    event_type=EventType.COMPLETION,
+                    budget_remaining=2,
+                    ttl_seconds=60,
+                )
+                assert lease is not None
+
+                agent._compress_context(_msgs(), "sys", approx_tokens=120_000)
+                child = agent.session_id
+                assert child != parent
+
+                migrated = ContinuationLeaseManager(db).list_goal_leases(session_id=child)
+                assert [row.lease_id for row in migrated] == [lease.lease_id]
+            goals._DB_CACHE.clear()
+
 
 class TestOrphanRollbackOnCreateFailure:
     def test_rolls_back_to_parent_when_child_create_fails(self, tmp_path: Path):

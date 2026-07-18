@@ -636,6 +636,34 @@ class TestMigrateGoalToSession:
         assert migrate_goal_to_session("p4", "c4") is False
         assert load_goal("c4") is None
 
+    def test_migration_reanchors_active_leases(self, hermes_home):
+        from hermes_cli import goals
+        from hermes_cli.continuation_leases import ContinuationLeaseManager, EventType
+        from hermes_cli.goals import save_goal, load_goal, migrate_goal_to_session, GoalState
+
+        state = GoalState(
+            goal="ship the feature",
+            continuation_epoch_id="epoch-1",
+            continuation_budget_remaining=2,
+        )
+        save_goal("parent-lease", state)
+        manager = ContinuationLeaseManager(goals._get_session_db())
+        lease = manager.arm_process_session(
+            session_id="parent-lease",
+            goal_id=state.goal_id,
+            epoch_id="epoch-1",
+            process_session_id="proc-lease",
+            event_type=EventType.COMPLETION,
+            budget_remaining=2,
+            ttl_seconds=60,
+        )
+        assert lease is not None
+        assert migrate_goal_to_session("parent-lease", "child-lease", reason="compression") is True
+        child = load_goal("child-lease")
+        assert child is not None and child.goal_id == state.goal_id
+        migrated = manager.list_goal_leases(session_id="child-lease")
+        assert [row.lease_id for row in migrated] == [lease.lease_id]
+
 
 class TestGoalManagerSubgoals:
     def test_add_subgoal(self, hermes_home):
@@ -1187,6 +1215,63 @@ class TestSessionTriggerBarrier:
                           return_value=("continue", "build done", False, None)):
             d3 = mgr.evaluate_after_turn("build succeeded")
         assert d3["should_continue"] is True
+
+    def test_wait_on_session_arms_exact_process_lease(self, hermes_home):
+        from hermes_cli import goals
+        from hermes_cli.continuation_leases import ContinuationLeaseManager
+        from hermes_cli.goals import GoalManager
+
+        self._inject("proc_wait_arm", watch_patterns=["READY"])
+        mgr = GoalManager(session_id="goal-wait-arm", default_max_turns=5)
+        st = mgr.set("wait for ready")
+        st.continuation_epoch_id = "epoch-arm"
+        st.continuation_budget_remaining = 3
+        goals.save_goal("goal-wait-arm", st)
+        mgr.wait_on_session("proc_wait_arm", reason="blocked")
+        leases = ContinuationLeaseManager(goals._get_session_db()).list_goal_leases(
+            session_id="goal-wait-arm",
+            goal_id=st.goal_id,
+        )
+        assert len(leases) == 1
+        assert leases[0].owner_type == "process_session"
+        assert leases[0].owner_id == "proc_wait_arm"
+
+    def test_wait_for_seconds_arms_timer_lease(self, hermes_home):
+        from hermes_cli import goals
+        from hermes_cli.continuation_leases import ContinuationLeaseManager
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="goal-wait-timer", default_max_turns=5)
+        st = mgr.set("retry later")
+        st.continuation_epoch_id = "epoch-timer"
+        st.continuation_budget_remaining = 2
+        goals.save_goal("goal-wait-timer", st)
+        mgr.wait_for_seconds(5, reason="backoff")
+        leases = ContinuationLeaseManager(goals._get_session_db()).list_goal_leases(
+            session_id="goal-wait-timer",
+            goal_id=st.goal_id,
+        )
+        assert len(leases) == 1
+        assert leases[0].owner_type == "timer"
+        assert leases[0].event_type == "timer"
+
+    def test_continuation_budget_is_bounded_and_nonresetting(self, hermes_home):
+        from hermes_cli import goals
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id="goal-budget", default_max_turns=3)
+        st = mgr.set("keep going", max_turns=3)
+        st.continuation_epoch_id = "epoch-budget"
+        st.continuation_budget_remaining = 2
+        goals.save_goal("goal-budget", st)
+
+        assert mgr.consume_continuation_budget() is True
+        assert mgr.state.continuation_budget_remaining == 1
+        assert mgr.consume_continuation_budget() is True
+        assert mgr.state.continuation_budget_remaining == 0
+        assert mgr.consume_continuation_budget() is False
+        assert mgr.state.status == "paused"
+        assert "budget exhausted" in (mgr.state.paused_reason or "")
 
     def test_wait_on_session_validation(self, hermes_home):
         from hermes_cli.goals import GoalManager
