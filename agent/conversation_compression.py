@@ -465,6 +465,16 @@ def compress_context(
         prompt — the session is NOT rotated.  Callers should detect the
         no-op via ``len(returned) == len(input)`` and stop the retry loop.
     """
+    # All automatic callers share the compressor-owned breaker. Manual force
+    # deliberately bypasses it and clears the failure cooldown in compress().
+    if not force:
+        blocked = getattr(type(agent.context_compressor), "_automatic_compression_blocked", None)
+        if callable(blocked) and blocked(agent.context_compressor):
+            existing_prompt = getattr(agent, "_cached_system_prompt", None)
+            if not existing_prompt:
+                existing_prompt = agent._build_system_prompt(system_message)
+            return messages, existing_prompt
+
     # Lazy feasibility check — run the auxiliary-provider probe + context
     # length lookup just-in-time on the first compression attempt instead of
     # at AIAgent.__init__. Saves ~400ms cold off every short session that
@@ -635,6 +645,15 @@ def compress_context(
         # session isn't permanently blocked from future compression.
         _release_lock()
         raise
+
+    # Capture quality before child-session lifecycle callbacks rebind state.
+    # No-op, contention and abort paths never reach completed-boundary recording.
+    _compression_made_progress = bool(
+        getattr(agent.context_compressor, "_last_compression_made_progress", False)
+    )
+    _compression_used_fallback = bool(
+        getattr(agent.context_compressor, "_last_summary_fallback_used", False)
+    )
 
     # If compression aborted (aux LLM failed to produce a usable summary)
     # the compressor returns the input messages unchanged.  Surface the
@@ -946,6 +965,15 @@ def compress_context(
         agent.context_compressor.last_prompt_tokens = -1
         agent.context_compressor.last_completion_tokens = 0
         agent.context_compressor.awaiting_real_usage_after_compression = True
+        if _compression_made_progress:
+            record_boundary = getattr(type(agent.context_compressor), "record_completed_compaction", None)
+            if callable(record_boundary):
+                record_boundary(
+                    agent.context_compressor,
+                    used_fallback=_compression_used_fallback,
+                )
+            else:
+                agent.context_compressor._verify_compaction_cleared_threshold = True
         # The transcript was rewritten (in-place or into a child session), so a
         # pre-compaction request/usage pair cannot calibrate the next request.
         agent.context_compressor.request_pressure_tracker.reset()
