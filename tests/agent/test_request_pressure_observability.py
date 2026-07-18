@@ -20,6 +20,9 @@ def _snapshot(
     legacy_decision: str = "send",
     model: str = "gpt-5.6-sol",
     provider: str = "openai-codex",
+    session_id: str = "session-1",
+    base_url: str = "https://chatgpt.com/backend-api/codex",
+    auth_mode: str = "oauth",
 ):
     content = [{"type": "input_text", "text": "next"}]
     if image is not None:
@@ -27,11 +30,12 @@ def _snapshot(
     return build_request_pressure_snapshot(
         request_id=request_id,
         turn_id="turn-1",
-        session_id="session-1",
+        session_id=session_id,
         model=model,
         provider=provider,
-        base_url="https://chatgpt.com/backend-api/codex",
+        base_url=base_url,
         api_mode="codex_responses",
+        auth_mode=auth_mode,
         attempt=1,
         context_length=372_000,
         output_reserve=0,
@@ -162,6 +166,34 @@ def test_tracker_does_not_pair_zero_or_partial_usage():
 
     assert tracker.pair_usage("req-1", {"prompt_tokens": 0}) is None
     assert tracker.last_paired is None
+
+    final = tracker.pair_usage("req-1", {"prompt_tokens": 123})
+    assert final is not None
+    assert final.prompt_tokens == 123
+
+
+@pytest.mark.parametrize(
+    ("current", "reason"),
+    [
+        (_snapshot("current-session", 210_000, session_id="session-2"), "session_changed"),
+        (
+            _snapshot("current-path", 210_000, base_url="https://chatgpt.com/other/path"),
+            "endpoint_changed",
+        ),
+        (_snapshot("current-auth", 210_000, auth_mode="api_key"), "auth_mode_changed"),
+    ],
+)
+def test_route_or_session_change_invalidates_calibration(current, reason):
+    previous = _snapshot("previous", 200_000)
+
+    result = evaluate_shadow_pressure(
+        current,
+        previous_snapshot=previous,
+        previous_prompt_tokens=190_000,
+    )
+
+    assert result.compatible is False
+    assert result.invalidation_reason == reason
 
 
 def test_context_compressor_pairs_usage_by_request_id():

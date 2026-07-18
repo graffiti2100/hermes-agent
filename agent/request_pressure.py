@@ -51,6 +51,13 @@ def _host(base_url: str) -> str:
     return (parsed.netloc or parsed.path.split("/", 1)[0]).lower()
 
 
+def _endpoint(base_url: str) -> str:
+    parsed = urlsplit(str(base_url or ""))
+    if parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+    return parsed.path.rstrip('/').lower()
+
+
 def _message_items(api_kwargs: Mapping[str, Any]) -> list[Any]:
     value = api_kwargs.get("messages")
     if not isinstance(value, list):
@@ -136,7 +143,9 @@ class RequestPressureSnapshot:
     model: str
     provider: str
     base_url_host: str
+    base_url_endpoint: str
     api_mode: str
+    auth_mode: str
     attempt: int
     context_length: int
     output_reserve: int
@@ -223,6 +232,7 @@ def build_request_pressure_snapshot(
     provider: str,
     base_url: str,
     api_mode: str,
+    auth_mode: str = "",
     attempt: int,
     context_length: int,
     output_reserve: int,
@@ -272,7 +282,9 @@ def build_request_pressure_snapshot(
         model=str(model),
         provider=str(provider),
         base_url_host=_host(base_url),
+        base_url_endpoint=_endpoint(base_url),
         api_mode=str(api_mode),
+        auth_mode=str(auth_mode),
         attempt=max(1, int(attempt or 1)),
         context_length=max(0, int(context_length or 0)),
         output_reserve=max(0, int(output_reserve or 0)),
@@ -310,10 +322,12 @@ def _compatibility_reason(
     previous: RequestPressureSnapshot,
 ) -> str | None:
     fields = (
+        ("session_id", "session_changed"),
         ("model", "model_changed"),
         ("provider", "provider_changed"),
-        ("base_url_host", "endpoint_changed"),
+        ("base_url_endpoint", "endpoint_changed"),
         ("api_mode", "api_mode_changed"),
+        ("auth_mode", "auth_mode_changed"),
         ("schema_version", "request_schema_changed"),
         ("context_length", "context_length_changed"),
         ("output_reserve", "output_reserve_changed"),
@@ -455,7 +469,7 @@ class RequestPressureTracker:
         request_id: str,
         usage: Mapping[str, Any],
     ) -> PairedPressureObservation | None:
-        pending = self._pending.pop(str(request_id), None)
+        pending = self._pending.get(str(request_id))
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         if pending is None or prompt_tokens <= 0:
             _emit(
@@ -467,6 +481,7 @@ class RequestPressureTracker:
                 level=logging.WARNING,
             )
             return None
+        self._pending.pop(str(request_id), None)
         sequence, snapshot = pending
         observation = PairedPressureObservation(
             snapshot=snapshot,

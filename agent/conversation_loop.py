@@ -1181,6 +1181,7 @@ def run_conversation(
         api_kwargs = None  # Guard against UnboundLocalError in except handler
         api_request_id = f"{turn_id}:api:{api_call_count}"
         agent._current_api_request_id = api_request_id
+        _pressure_dispatch_count = 0
         _legacy_pressure_reason = _pre_api_legacy_reason
 
         while retry_count < max_retries:
@@ -1337,48 +1338,6 @@ def run_conversation(
                 except Exception:
                     pass
 
-                # Capture the final materialized request after transport,
-                # middleware, and plugin preprocessing.  This is telemetry and
-                # shadow evaluation only; failures must never block the call.
-                _pressure_request_id = (
-                    f"{api_request_id}:attempt:{retry_count + 1}"
-                )
-                try:
-                    _pressure_snapshot = build_request_pressure_snapshot(
-                        request_id=_pressure_request_id,
-                        turn_id=turn_id,
-                        session_id=agent.session_id or "",
-                        model=str(api_kwargs.get("model") or agent.model),
-                        provider=agent.provider or "",
-                        base_url=agent.base_url or "",
-                        api_mode=agent.api_mode or "",
-                        attempt=retry_count + 1,
-                        context_length=int(
-                            getattr(_compressor, "context_length", 0) or 0
-                        ),
-                        output_reserve=int(
-                            api_kwargs.get("max_output_tokens")
-                            or api_kwargs.get("max_tokens")
-                            or getattr(agent, "max_tokens", 0)
-                            or 0
-                        ),
-                        threshold_tokens=int(
-                            getattr(_compressor, "threshold_tokens", 0) or 0
-                        ),
-                        rough_tokens=request_pressure_tokens,
-                        legacy_decision="send",
-                        legacy_reason=_legacy_pressure_reason,
-                        api_kwargs=api_kwargs,
-                    )
-                    _compressor.observe_request_pressure(_pressure_snapshot)
-                    agent._current_pressure_request_id = _pressure_request_id
-                except Exception:
-                    agent._current_pressure_request_id = ""
-                    logger.debug(
-                        "Request-pressure snapshot failed",
-                        exc_info=True,
-                    )
-
                 if env_var_enabled("HERMES_DUMP_REQUESTS"):
                     agent._dump_api_request_debug(api_kwargs, reason="preflight")
 
@@ -1437,6 +1396,49 @@ def run_conversation(
                         _use_streaming = False
 
                 def _perform_api_call(next_api_kwargs):
+                    nonlocal _pressure_dispatch_count
+                    _pressure_dispatch_count += 1
+                    _pressure_request_id = (
+                        f"{api_request_id}:dispatch:{_pressure_dispatch_count}"
+                    )
+                    # Capture only when execution middleware actually dispatches.
+                    # This is the terminal dispatcher input after middleware
+                    # rewrites. Provider-internal normalization may still occur,
+                    # so telemetry stays shadow-only and fail-open.
+                    try:
+                        _pressure_snapshot = build_request_pressure_snapshot(
+                            request_id=_pressure_request_id,
+                            turn_id=turn_id,
+                            session_id=agent.session_id or "",
+                            model=str(next_api_kwargs.get("model") or agent.model),
+                            provider=agent.provider or "",
+                            base_url=agent.base_url or "",
+                            api_mode=agent.api_mode or "",
+                            auth_mode=getattr(agent, "auth_mode", "") or "",
+                            attempt=_pressure_dispatch_count,
+                            context_length=int(
+                                getattr(_compressor, "context_length", 0) or 0
+                            ),
+                            output_reserve=int(
+                                next_api_kwargs.get("max_output_tokens")
+                                or next_api_kwargs.get("max_tokens")
+                                or getattr(agent, "max_tokens", 0)
+                                or 0
+                            ),
+                            threshold_tokens=int(
+                                getattr(_compressor, "threshold_tokens", 0) or 0
+                            ),
+                            rough_tokens=request_pressure_tokens,
+                            legacy_decision="send",
+                            legacy_reason=_legacy_pressure_reason,
+                            api_kwargs=next_api_kwargs,
+                        )
+                        _compressor.observe_request_pressure(_pressure_snapshot)
+                        agent._current_pressure_request_id = _pressure_request_id
+                    except Exception:
+                        agent._current_pressure_request_id = ""
+                        logger.debug("Request-pressure snapshot failed", exc_info=True)
+
                     _missing = object()
                     _previous_attempt = getattr(
                         agent, "_codex_provider_retry_attempt", _missing
