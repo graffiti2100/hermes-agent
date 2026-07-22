@@ -2639,6 +2639,145 @@ class TestTransientTransportRetry:
         assert primary.chat.completions.create.call_count == 1
         assert fb_client.chat.completions.create.call_count == 1
 
+    def test_compression_retries_same_codex_model_once_on_no_first_event(self):
+        """No first SSE event is an admission/transport failure, so compression
+        rebuilds the same Codex model once without resetting the shared hard
+        deadline."""
+        first_err = TimeoutError("no first event")
+        first_err.codex_no_first_event = True
+        first_err.codex_timeout_kind = "first_event"
+
+        primary = MagicMock()
+        primary.base_url = "https://chatgpt.com/backend-api/codex/"
+        primary.chat.completions.create.side_effect = first_err
+
+        with (
+            patch(
+                "agent.auxiliary_client._resolve_task_provider_model",
+                return_value=("openai-codex", "gpt-test", None, None, "codex_responses"),
+            ),
+            patch(
+                "agent.auxiliary_client._get_cached_client",
+                return_value=(primary, "gpt-test"),
+            ),
+            patch(
+                "agent.auxiliary_client._retry_same_provider_sync",
+                return_value={"ok": True},
+            ) as retry_same,
+            patch(
+                "agent.auxiliary_client._validate_llm_response",
+                side_effect=lambda resp, _task: resp,
+            ),
+        ):
+            result = call_llm(
+                task="compression",
+                messages=[{"role": "user", "content": "hi"}],
+                timeout=300,
+            )
+
+        assert result == {"ok": True}
+        assert retry_same.call_count == 1
+        retry_kwargs = retry_same.call_args.kwargs
+        assert retry_kwargs["watchdog_attempt"] == 2
+        assert retry_kwargs["compression_hard_deadline"] is not None
+        assert retry_kwargs["compression_id"].startswith("cmp-")
+        assert 0 < retry_kwargs["effective_timeout"] <= 300
+
+    def test_compression_watchdog_metadata_is_codex_adapter_only(self):
+        from agent.auxiliary_client import (
+            CodexAuxiliaryClient,
+            _apply_compression_watchdog_kwargs,
+        )
+
+        codex_client = object.__new__(CodexAuxiliaryClient)
+        codex_kwargs = {}
+        _apply_compression_watchdog_kwargs(
+            codex_kwargs,
+            client=codex_client,
+            task="compression",
+            hard_deadline=123.0,
+            compaction_id="cmp-shared",
+            attempt=2,
+        )
+        assert codex_kwargs["_hermes_first_event_timeout"] == 45
+        assert codex_kwargs["_hermes_hard_deadline"] == 123.0
+        assert codex_kwargs["_hermes_compaction_id"] == "cmp-shared"
+        assert codex_kwargs["_hermes_watchdog_attempt"] == 2
+
+        generic_kwargs = {}
+        _apply_compression_watchdog_kwargs(
+            generic_kwargs,
+            client=MagicMock(),
+            task="compression",
+            hard_deadline=123.0,
+            compaction_id="cmp-shared",
+            attempt=1,
+        )
+        assert generic_kwargs == {}
+
+    def test_compression_hard_timeout_uses_configured_fallback_timeout(self):
+        """A hard timeout does not restart GPT and the explicit Gemini fallback
+        receives its own bounded timeout from the task fallback entry."""
+        hard_err = TimeoutError("hard timeout")
+        hard_err.codex_no_first_event = False
+        hard_err.codex_timeout_kind = "hard"
+
+        primary = MagicMock()
+        primary.base_url = "https://chatgpt.com/backend-api/codex/"
+        primary.chat.completions.create.side_effect = hard_err
+
+        fallback = MagicMock()
+        fallback.base_url = "https://generativelanguage.googleapis.com/v1beta"
+        fallback.chat.completions.create.return_value = {"fallback": True}
+
+        task_config = {
+            "first_event_timeout": 45,
+            "fallback_chain": [
+                {"provider": "gemini", "model": "gemini-test", "timeout": 120},
+            ],
+        }
+        with (
+            patch(
+                "agent.auxiliary_client._resolve_task_provider_model",
+                return_value=("openai-codex", "gpt-test", None, None, "codex_responses"),
+            ),
+            patch(
+                "agent.auxiliary_client._get_cached_client",
+                return_value=(primary, "gpt-test"),
+            ),
+            patch(
+                "agent.auxiliary_client._try_configured_fallback_chain",
+                return_value=(
+                    fallback,
+                    "gemini-test",
+                    "fallback_chain[0](gemini)",
+                ),
+            ),
+            patch(
+                "agent.auxiliary_client._try_main_agent_model_fallback",
+            ) as main_fallback,
+            patch(
+                "agent.auxiliary_client._get_auxiliary_task_config",
+                return_value=task_config,
+            ),
+            patch(
+                "agent.auxiliary_client._validate_llm_response",
+                side_effect=lambda resp, _task: resp,
+            ),
+        ):
+            result = call_llm(
+                task="compression",
+                messages=[{"role": "user", "content": "hi"}],
+                timeout=300,
+            )
+
+        assert result == {"fallback": True}
+        assert primary.chat.completions.create.call_count == 1
+        primary_kwargs = primary.chat.completions.create.call_args.kwargs
+        assert not any(key.startswith("_hermes_") for key in primary_kwargs)
+        assert fallback.chat.completions.create.call_args.kwargs["timeout"] == 120
+        main_fallback.assert_not_called()
+
     def test_non_compression_still_retries_same_provider_on_timeout(self):
         """The timeout skip is scoped to compression only; other auxiliary
         tasks keep the single same-provider transient retry.
@@ -3915,6 +4054,98 @@ class TestCodexAuxiliaryAdapterTimeout:
             )
 
         assert time.monotonic() - started < 0.14
+
+    def test_compression_first_event_watchdog_marks_timeout_kind(self, caplog):
+        class _DelayedCreateStream:
+            def __iter__(self):
+                time.sleep(0.06)
+                yield SimpleNamespace(type="response.in_progress")
+
+            def close(self):
+                pass
+
+        closed = []
+
+        class FakeResponses:
+            def create(self, **kwargs):
+                return _DelayedCreateStream()
+
+        fake_client = SimpleNamespace(
+            responses=FakeResponses(),
+            close=lambda: closed.append(True),
+        )
+        adapter = _CodexCompletionsAdapter(fake_client, "gpt-test")
+
+        with caplog.at_level("INFO", logger="agent.auxiliary_client"):
+            with pytest.raises(TimeoutError) as excinfo:
+                adapter.create(
+                    messages=[{"role": "user", "content": "summarize"}],
+                    timeout=1.0,
+                    _hermes_task="compression",
+                    _hermes_first_event_timeout=0.02,
+                    _hermes_hard_deadline=time.monotonic() + 1.0,
+                    _hermes_watchdog_attempt=1,
+                )
+
+        assert getattr(excinfo.value, "codex_timeout_kind", None) == "first_event"
+        assert getattr(excinfo.value, "codex_no_first_event", False) is True
+        assert closed
+        assert any("Compression stream start" in record.message for record in caplog.records)
+        assert any(
+            "outcome=timeout timeout_kind=first_event" in record.message
+            for record in caplog.records
+        )
+
+    def test_compression_first_event_cancels_watchdog_and_logs_aggregate(self, caplog):
+        message_item = SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(type="output_text", text="summary")],
+        )
+        events = [
+            SimpleNamespace(type="response.in_progress"),
+            SimpleNamespace(type="response.output_text.delta", delta="sum"),
+            SimpleNamespace(type="response.output_item.done", item=message_item),
+            SimpleNamespace(
+                type="response.completed",
+                response=SimpleNamespace(status="completed", id="r1", usage=None),
+            ),
+        ]
+
+        class _CreateStream:
+            def __iter__(self):
+                return iter(events)
+
+            def close(self):
+                pass
+
+        class FakeResponses:
+            def create(self, **kwargs):
+                return _CreateStream()
+
+        fake_client = SimpleNamespace(responses=FakeResponses(), close=lambda: None)
+        adapter = _CodexCompletionsAdapter(fake_client, "gpt-test")
+
+        with caplog.at_level("INFO", logger="agent.auxiliary_client"):
+            response = adapter.create(
+                messages=[{"role": "user", "content": "summarize"}],
+                timeout=1.0,
+                _hermes_task="compression",
+                _hermes_first_event_timeout=0.2,
+                _hermes_hard_deadline=time.monotonic() + 1.0,
+                _hermes_compaction_id="cmp-shared-test",
+                _hermes_watchdog_attempt=1,
+            )
+
+        assert response.choices[0].message.content == "summary"
+        assert any("Compression stream first event" in record.message for record in caplog.records)
+        terminal = [
+            record.message for record in caplog.records
+            if "Compression stream terminal" in record.message
+        ]
+        assert len(terminal) == 1
+        assert "compaction_id=cmp-shared-test" in terminal[0]
+        assert "outcome=success" in terminal[0]
+        assert "partial_output_chars=3" in terminal[0]
 
 
 class TestCodexAuxiliaryToolMessageConversion:

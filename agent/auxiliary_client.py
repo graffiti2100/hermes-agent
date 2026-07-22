@@ -811,6 +811,13 @@ class _CodexCompletionsAdapter:
     def create(self, **kwargs) -> Any:
         messages = kwargs.get("messages", [])
         model = kwargs.get("model", self._model)
+        hermes_task = str(kwargs.pop("_hermes_task", "") or "")
+        first_event_timeout = kwargs.pop("_hermes_first_event_timeout", None)
+        hard_deadline = kwargs.pop("_hermes_hard_deadline", None)
+        watchdog_attempt = int(kwargs.pop("_hermes_watchdog_attempt", 1) or 1)
+        supplied_compaction_id = str(
+            kwargs.pop("_hermes_compaction_id", "") or ""
+        ).strip()
 
         # Separate system/instructions from replayable conversation messages,
         # then route the rest through the SINGLE shared chat->Responses
@@ -960,16 +967,94 @@ class _CodexCompletionsAdapter:
         text_parts: List[str] = []
         tool_calls_raw: List[Any] = []
         usage = None
+        call_started = time.monotonic()
         total_timeout = timeout if isinstance(timeout, (int, float)) and timeout > 0 else None
-        deadline = time.monotonic() + float(total_timeout) if total_timeout else None
+        if isinstance(hard_deadline, (int, float)):
+            deadline = float(hard_deadline)
+            total_timeout = max(0.0, deadline - call_started)
+        else:
+            deadline = call_started + float(total_timeout) if total_timeout else None
         timed_out = threading.Event()
+        first_event_seen = threading.Event()
+        timeout_lock = threading.Lock()
+        timeout_kind = [""]
         timeout_timer: Optional[threading.Timer] = None
+        first_event_timer: Optional[threading.Timer] = None
 
-        def _timeout_message() -> str:
-            return f"Codex auxiliary Responses stream exceeded {float(total_timeout):.1f}s total timeout"
+        telemetry_enabled = hermes_task == "compression"
+        telemetry_id = supplied_compaction_id or (
+            f"cmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+            if telemetry_enabled else ""
+        )
+        event_count = 0
+        meaningful_event_count = 0
+        event_type_counts: Dict[str, int] = {}
+        last_event_at: Optional[float] = None
+        max_inter_event_gap = 0.0
+        partial_output_chars = 0
+        last_heartbeat_at = call_started
 
-        def _close_client_on_timeout() -> None:
-            timed_out.set()
+        def _event_type(event: Any) -> str:
+            raw = getattr(event, "type", None)
+            if raw is None and isinstance(event, dict):
+                raw = event.get("type")
+            value = str(raw or "unknown").strip() or "unknown"
+            return "".join(ch if ch.isprintable() else "?" for ch in value)[:80]
+
+        def _event_delta_chars(event: Any) -> int:
+            delta = getattr(event, "delta", None)
+            if delta is None and isinstance(event, dict):
+                delta = event.get("delta")
+            return len(delta) if isinstance(delta, str) else 0
+
+        def _telemetry_snapshot(now: float) -> Tuple[float, float]:
+            last_age = max(0.0, now - last_event_at) if last_event_at is not None else max(0.0, now - call_started)
+            return last_age, max_inter_event_gap
+
+        def _log_terminal(outcome: str, *, kind: str = "") -> None:
+            if not telemetry_enabled:
+                return
+            now = time.monotonic()
+            last_age, max_gap = _telemetry_snapshot(now)
+            logger.info(
+                "Compression stream terminal: compaction_id=%s attempt=%d "
+                "outcome=%s timeout_kind=%s duration_seconds=%.3f "
+                "event_count=%d meaningful_event_count=%d "
+                "last_event_age_seconds=%.3f max_inter_event_gap_seconds=%.3f "
+                "partial_output_chars=%d event_type_counts=%s",
+                telemetry_id, watchdog_attempt, outcome, kind or "none",
+                now - call_started, event_count, meaningful_event_count,
+                last_age, max_gap, partial_output_chars,
+                json.dumps(event_type_counts, sort_keys=True, separators=(",", ":")),
+            )
+
+        if telemetry_enabled:
+            logger.info(
+                "Compression stream start: compaction_id=%s attempt=%d model=%s "
+                "message_count=%d first_event_timeout_seconds=%s "
+                "hard_timeout_remaining_seconds=%s",
+                telemetry_id, watchdog_attempt, model, len(messages),
+                f"{float(first_event_timeout):.1f}"
+                if isinstance(first_event_timeout, (int, float)) and first_event_timeout > 0 else "disabled",
+                f"{float(total_timeout):.1f}" if total_timeout else "disabled",
+            )
+
+        def _timeout_message(kind: str = "") -> str:
+            if kind == "first_event":
+                return (
+                    "Codex auxiliary Responses stream produced no first event "
+                    f"within {float(first_event_timeout):.1f}s"
+                )
+            return f"Codex auxiliary Responses stream exceeded {float(total_timeout):.1f}s hard timeout"
+
+        def _close_client_on_timeout(kind: str = "hard") -> None:
+            with timeout_lock:
+                if timed_out.is_set():
+                    return
+                if kind == "first_event" and first_event_seen.is_set():
+                    return
+                timeout_kind[0] = kind
+                timed_out.set()
             close = getattr(self._client, "close", None)
             if callable(close):
                 try:
@@ -988,10 +1073,19 @@ class _CodexCompletionsAdapter:
                 logger.debug("Codex auxiliary: cache eviction on timeout failed", exc_info=True)
 
         def _check_cancelled() -> None:
+            if timed_out.is_set():
+                kind = timeout_kind[0] or "hard"
+                exc = TimeoutError(_timeout_message(kind))
+                exc.codex_timeout_kind = kind
+                exc.codex_no_first_event = kind == "first_event"
+                raise exc
             if deadline is not None and time.monotonic() >= deadline:
                 if not timed_out.is_set():
-                    _close_client_on_timeout()
-                raise TimeoutError(_timeout_message())
+                    _close_client_on_timeout("hard")
+                exc = TimeoutError(_timeout_message(timeout_kind[0] or "hard"))
+                exc.codex_timeout_kind = timeout_kind[0] or "hard"
+                exc.codex_no_first_event = not first_event_seen.is_set()
+                raise exc
             try:
                 from tools.interrupt import is_interrupted
                 # Honor interrupt protection for atomic aux tasks (compression):
@@ -1009,9 +1103,23 @@ class _CodexCompletionsAdapter:
 
         try:
             if total_timeout:
-                timeout_timer = threading.Timer(float(total_timeout), _close_client_on_timeout)
+                timeout_timer = threading.Timer(
+                    float(total_timeout), _close_client_on_timeout, args=("hard",),
+                )
                 timeout_timer.daemon = True
                 timeout_timer.start()
+            if (
+                hermes_task == "compression"
+                and isinstance(first_event_timeout, (int, float))
+                and first_event_timeout > 0
+            ):
+                first_event_timer = threading.Timer(
+                    float(first_event_timeout),
+                    _close_client_on_timeout,
+                    args=("first_event",),
+                )
+                first_event_timer.daemon = True
+                first_event_timer.start()
             _check_cancelled()
 
             # Event-driven Responses streaming via the low-level
@@ -1030,9 +1138,51 @@ class _CodexCompletionsAdapter:
             stream_kwargs["stream"] = True
 
             def _on_each_event(_event: Any) -> None:
+                nonlocal event_count, meaningful_event_count, last_event_at
+                nonlocal max_inter_event_gap, partial_output_chars, last_heartbeat_at
                 # Re-check timeout/cancellation per event, matching the
                 # cadence the old in-line ``_check_cancelled()`` used.
                 _check_cancelled()
+                now = time.monotonic()
+                event_type = _event_type(_event)
+                is_first_event = False
+                with timeout_lock:
+                    if not first_event_seen.is_set() and not timed_out.is_set():
+                        first_event_seen.set()
+                        is_first_event = True
+                if is_first_event and first_event_timer is not None:
+                    first_event_timer.cancel()
+
+                event_count += 1
+                if len(event_type_counts) < 16 or event_type in event_type_counts:
+                    event_type_counts[event_type] = event_type_counts.get(event_type, 0) + 1
+                else:
+                    event_type_counts["other"] = event_type_counts.get("other", 0) + 1
+                if last_event_at is not None:
+                    max_inter_event_gap = max(max_inter_event_gap, now - last_event_at)
+                last_event_at = now
+                delta_chars = _event_delta_chars(_event)
+                partial_output_chars += delta_chars
+                if delta_chars or event_type.endswith((".delta", ".done", ".completed")):
+                    meaningful_event_count += 1
+
+                if telemetry_enabled and is_first_event:
+                    logger.info(
+                        "Compression stream first event: compaction_id=%s "
+                        "attempt=%d latency_seconds=%.3f event_type=%s",
+                        telemetry_id, watchdog_attempt, now - call_started, event_type,
+                    )
+                if telemetry_enabled and now - last_heartbeat_at >= 60.0:
+                    logger.info(
+                        "Compression stream progress: compaction_id=%s attempt=%d "
+                        "elapsed_seconds=%.3f event_count=%d "
+                        "meaningful_event_count=%d max_inter_event_gap_seconds=%.3f "
+                        "partial_output_chars=%d",
+                        telemetry_id, watchdog_attempt, now - call_started,
+                        event_count, meaningful_event_count, max_inter_event_gap,
+                        partial_output_chars,
+                    )
+                    last_heartbeat_at = now
 
             event_stream = self._client.responses.create(**stream_kwargs)
             try:
@@ -1090,14 +1240,23 @@ class _CodexCompletionsAdapter:
                 )
         except Exception as exc:
             if timed_out.is_set():
-                raise TimeoutError(_timeout_message()) from exc
+                kind = timeout_kind[0] or "hard"
+                _log_terminal("timeout", kind=kind)
+                timeout_exc = TimeoutError(_timeout_message(kind))
+                timeout_exc.codex_timeout_kind = kind
+                timeout_exc.codex_no_first_event = kind == "first_event"
+                raise timeout_exc from exc
+            _log_terminal("error")
             logger.debug("Codex auxiliary Responses API call failed: %s", exc)
             raise
         finally:
             if timeout_timer is not None:
                 timeout_timer.cancel()
+            if first_event_timer is not None:
+                first_event_timer.cancel()
 
         content = "".join(text_parts).strip() or None
+        _log_terminal("success")
 
         # Build a response that looks like chat.completions
         message = SimpleNamespace(
@@ -3257,6 +3416,9 @@ def _retry_same_provider_sync(
     tools: Optional[list],
     effective_timeout: float,
     effective_extra_body: dict,
+    compression_hard_deadline: Optional[float] = None,
+    compression_id: Optional[str] = None,
+    watchdog_attempt: int = 1,
 ) -> Any:
     if task == "vision":
         _, retry_client, retry_model = resolve_vision_provider_client(
@@ -3292,6 +3454,14 @@ def _retry_same_provider_sync(
         extra_body=effective_extra_body,
         base_url=retry_base or resolved_base_url,
     )
+    _apply_compression_watchdog_kwargs(
+        retry_kwargs,
+        client=retry_client,
+        task=task,
+        hard_deadline=compression_hard_deadline,
+        compaction_id=compression_id,
+        attempt=watchdog_attempt,
+    )
     if _is_anthropic_compat_endpoint(resolved_provider, retry_base):
         retry_kwargs["messages"] = _convert_openai_images_to_anthropic(retry_kwargs["messages"])
     return _validate_llm_response(
@@ -3314,6 +3484,9 @@ async def _retry_same_provider_async(
     tools: Optional[list],
     effective_timeout: float,
     effective_extra_body: dict,
+    compression_hard_deadline: Optional[float] = None,
+    compression_id: Optional[str] = None,
+    watchdog_attempt: int = 1,
 ) -> Any:
     if task == "vision":
         _, retry_client, retry_model = resolve_vision_provider_client(
@@ -3348,6 +3521,14 @@ async def _retry_same_provider_async(
         timeout=effective_timeout,
         extra_body=effective_extra_body,
         base_url=retry_base or resolved_base_url,
+    )
+    _apply_compression_watchdog_kwargs(
+        retry_kwargs,
+        client=retry_client,
+        task=task,
+        hard_deadline=compression_hard_deadline,
+        compaction_id=compression_id,
+        attempt=watchdog_attempt,
     )
     if _is_anthropic_compat_endpoint(resolved_provider, retry_base):
         retry_kwargs["messages"] = _convert_openai_images_to_anthropic(retry_kwargs["messages"])
@@ -5674,6 +5855,7 @@ def _resolve_task_provider_model(
 
 
 _DEFAULT_AUX_TIMEOUT = 30.0
+_DEFAULT_COMPRESSION_FIRST_EVENT_TIMEOUT = 45.0
 
 
 def _get_auxiliary_task_config(task: str) -> Dict[str, Any]:
@@ -5732,6 +5914,73 @@ def _get_task_timeout(task: str, default: float = _DEFAULT_AUX_TIMEOUT) -> float
         except (ValueError, TypeError):
             pass
     return default
+
+
+def _get_task_first_event_timeout(task: str) -> Optional[float]:
+    """Return the Codex first-event watchdog for a task.
+
+    Only compression uses this watchdog. Other auxiliary tasks retain their
+    existing timeout behavior. A non-positive configured value falls back to
+    the safe 45-second default rather than disabling the guard.
+    """
+    if task != "compression":
+        return None
+    task_config = _get_auxiliary_task_config(task)
+    raw = task_config.get(
+        "first_event_timeout", _DEFAULT_COMPRESSION_FIRST_EVENT_TIMEOUT,
+    )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_COMPRESSION_FIRST_EVENT_TIMEOUT
+    return value if value > 0 else _DEFAULT_COMPRESSION_FIRST_EVENT_TIMEOUT
+
+
+def _apply_compression_watchdog_kwargs(
+    kwargs: Dict[str, Any],
+    *,
+    client: Any,
+    task: Optional[str],
+    hard_deadline: Optional[float],
+    compaction_id: Optional[str],
+    attempt: int,
+) -> None:
+    """Attach Hermes-only watchdog metadata consumed by the Codex adapter."""
+    if task != "compression" or not isinstance(
+        client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient),
+    ):
+        return
+    kwargs["_hermes_task"] = "compression"
+    kwargs["_hermes_first_event_timeout"] = _get_task_first_event_timeout(task)
+    kwargs["_hermes_hard_deadline"] = hard_deadline
+    kwargs["_hermes_compaction_id"] = compaction_id
+    kwargs["_hermes_watchdog_attempt"] = attempt
+
+
+def _configured_fallback_timeout(
+    task: Optional[str],
+    label: str,
+    default: float,
+) -> float:
+    """Resolve an optional timeout from ``auxiliary.<task>.fallback_chain``.
+
+    ``_try_configured_fallback_chain`` deliberately keeps its stable three-item
+    return contract. Its label contains the selected list index, which lets the
+    call site recover only the non-secret timeout metadata without widening the
+    resolver API or exposing credentials.
+    """
+    if not task or not label.startswith("fallback_chain["):
+        return default
+    try:
+        index_text = label[len("fallback_chain["):].split("]", 1)[0]
+        index = int(index_text)
+        chain = _get_auxiliary_task_config(task).get("fallback_chain")
+        entry = chain[index] if isinstance(chain, list) else None
+        raw = entry.get("timeout") if isinstance(entry, dict) else None
+        value = float(raw)
+        return value if value > 0 else default
+    except (IndexError, TypeError, ValueError):
+        return default
 
 
 def _get_task_extra_body(task: str) -> Dict[str, Any]:
@@ -6172,6 +6421,15 @@ def call_llm(
                 f"Run: hermes setup")
 
     effective_timeout = timeout if timeout is not None else _get_task_timeout(task)
+    compression_hard_deadline = (
+        time.monotonic() + float(effective_timeout)
+        if task == "compression" and effective_timeout and effective_timeout > 0
+        else None
+    )
+    compression_id = (
+        f"cmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+        if task == "compression" else None
+    )
 
     # Log what we're about to do — makes auxiliary operations visible
     _base_info = str(getattr(client, "base_url", resolved_base_url) or "")
@@ -6188,6 +6446,14 @@ def call_llm(
         temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
         base_url=_base_info or resolved_base_url)
+    _apply_compression_watchdog_kwargs(
+        kwargs,
+        client=client,
+        task=task,
+        hard_deadline=compression_hard_deadline,
+        compaction_id=compression_id,
+        attempt=1,
+    )
 
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
     _client_base = str(getattr(client, "base_url", "") or "")
@@ -6233,18 +6499,45 @@ def call_llm(
         except Exception as transient_err:
             if not _is_transient_transport_error(transient_err):
                 raise
-            # Compression is on the critical preflight path: a user cannot
-            # continue or resume an oversized session until it compacts. A
-            # same-provider retry on a timeout means another full ``timeout``-
-            # long wall-clock block before the except-chain below can fall
-            # back — doubling the user-visible stall (issue #54465). Skip the
-            # same-provider retry for compression on a full-budget timeout and
-            # fall straight through to provider/model fallback; fast blips (a
-            # streaming-close or a 5xx) still retry, since those are cheap.
+            # Compression gets one fresh-client retry only when Codex produces
+            # no first SSE event. The retry shares the original hard deadline;
+            # a hard timeout falls through to provider/model fallback instead.
+            # Other fast transport blips retain the shared retry policy below.
             if task == "compression" and _is_timeout_error(transient_err):
+                if getattr(transient_err, "codex_no_first_event", False):
+                    remaining = (
+                        max(0.0, compression_hard_deadline - time.monotonic())
+                        if compression_hard_deadline is not None else effective_timeout
+                    )
+                    if remaining > 0:
+                        logger.info(
+                            "Auxiliary compression: no Codex first event; "
+                            "retrying same model once with a fresh client "
+                            "inside the shared hard deadline: %s",
+                            transient_err,
+                        )
+                        return _retry_same_provider_sync(
+                            task=task,
+                            resolved_provider=resolved_provider,
+                            resolved_model=resolved_model,
+                            resolved_base_url=resolved_base_url,
+                            resolved_api_key=resolved_api_key,
+                            resolved_api_mode=resolved_api_mode,
+                            main_runtime=main_runtime,
+                            final_model=final_model,
+                            messages=messages,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            tools=tools,
+                            effective_timeout=remaining,
+                            effective_extra_body=effective_extra_body,
+                            compression_hard_deadline=compression_hard_deadline,
+                            compression_id=compression_id,
+                            watchdog_attempt=2,
+                        )
                 logger.info(
-                    "Auxiliary compression: timeout on the critical path; "
-                    "skipping same-provider retry and falling back: %s",
+                    "Auxiliary compression: hard timeout on the critical path; "
+                    "falling back without restarting the full GPT request: %s",
                     transient_err,
                 )
                 raise
@@ -6591,10 +6884,13 @@ def call_llm(
                         resolved_provider, task, reason=reason)
 
             if fb_client is not None:
+                fallback_timeout = _configured_fallback_timeout(
+                    task, fb_label, effective_timeout,
+                )
                 fb_kwargs = _build_call_kwargs(
                     fb_label, fb_model, messages,
                     temperature=temperature, max_tokens=max_tokens,
-                    tools=tools, timeout=effective_timeout,
+                    tools=tools, timeout=fallback_timeout,
                     extra_body=effective_extra_body,
                     base_url=str(getattr(fb_client, "base_url", "") or ""))
                 return _validate_llm_response(
@@ -6765,6 +7061,15 @@ async def async_call_llm(
                 f"Run: hermes setup")
 
     effective_timeout = timeout if timeout is not None else _get_task_timeout(task)
+    compression_hard_deadline = (
+        time.monotonic() + float(effective_timeout)
+        if task == "compression" and effective_timeout and effective_timeout > 0
+        else None
+    )
+    compression_id = (
+        f"cmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+        if task == "compression" else None
+    )
 
     # Pass the client's actual base_url (not just resolved_base_url) so
     # endpoint-specific temperature overrides can distinguish
@@ -6775,6 +7080,14 @@ async def async_call_llm(
         temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
         base_url=_client_base or resolved_base_url)
+    _apply_compression_watchdog_kwargs(
+        kwargs,
+        client=client,
+        task=task,
+        hard_deadline=compression_hard_deadline,
+        compaction_id=compression_id,
+        attempt=1,
+    )
 
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
     if _is_anthropic_compat_endpoint(resolved_provider, _client_base):
@@ -6790,13 +7103,44 @@ async def async_call_llm(
         except Exception as transient_err:
             if not _is_transient_transport_error(transient_err):
                 raise
-            # See call_llm(): compression is on the critical preflight path,
-            # so skip the same-provider retry on a full-budget timeout and
-            # fall straight through to fallback (issue #54465).
+            # See call_llm(): retry once only when Codex emits no first SSE
+            # event, sharing the original hard deadline. Hard timeouts fall
+            # straight through to fallback (issue #54465).
             if task == "compression" and _is_timeout_error(transient_err):
+                if getattr(transient_err, "codex_no_first_event", False):
+                    remaining = (
+                        max(0.0, compression_hard_deadline - time.monotonic())
+                        if compression_hard_deadline is not None else effective_timeout
+                    )
+                    if remaining > 0:
+                        logger.info(
+                            "Auxiliary compression (async): no Codex first "
+                            "event; retrying same model once with a fresh "
+                            "client inside the shared hard deadline: %s",
+                            transient_err,
+                        )
+                        return await _retry_same_provider_async(
+                            task=task,
+                            resolved_provider=resolved_provider,
+                            resolved_model=resolved_model,
+                            resolved_base_url=resolved_base_url,
+                            resolved_api_key=resolved_api_key,
+                            resolved_api_mode=resolved_api_mode,
+                            final_model=final_model,
+                            messages=messages,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            tools=tools,
+                            effective_timeout=remaining,
+                            effective_extra_body=effective_extra_body,
+                            compression_hard_deadline=compression_hard_deadline,
+                            compression_id=compression_id,
+                            watchdog_attempt=2,
+                        )
                 logger.info(
-                    "Auxiliary compression (async): timeout on the critical "
-                    "path; skipping same-provider retry and falling back: %s",
+                    "Auxiliary compression (async): hard timeout on the "
+                    "critical path; falling back without restarting the full "
+                    "GPT request: %s",
                     transient_err,
                 )
                 raise
@@ -7080,10 +7424,13 @@ async def async_call_llm(
                         resolved_provider, task, reason=reason)
 
             if fb_client is not None:
+                fallback_timeout = _configured_fallback_timeout(
+                    task, fb_label, effective_timeout,
+                )
                 fb_kwargs = _build_call_kwargs(
                     fb_label, fb_model, messages,
                     temperature=temperature, max_tokens=max_tokens,
-                    tools=tools, timeout=effective_timeout,
+                    tools=tools, timeout=fallback_timeout,
                     extra_body=effective_extra_body,
                     base_url=str(getattr(fb_client, "base_url", "") or ""))
                 # Convert sync fallback client to async
