@@ -1402,7 +1402,7 @@ class TestToolUseEnforcementConfig:
 
     def test_auto_injects_execution_guidance_for_grok(self):
         """Grok also gets OPENAI_MODEL_EXECUTION_GUIDANCE (verification,
-        mandatory_tool_use, act_dont_ask). Same failure modes as GPT in
+        mandatory_tool_use, scope_alignment). Same failure modes as GPT in
         practice — claims completion without tool calls, suggests workarounds
         instead of using existing tools.
         """

@@ -1589,9 +1589,29 @@ class TestOpenAIModelExecutionGuidance:
         assert "missing_context" in text or "missing context" in text
         assert "hallucinate" in text or "guess" in text
 
+    def test_guidance_limits_immediate_action_to_clear_read_only_lookups(self):
+        text = OPENAI_MODEL_EXECUTION_GUIDANCE.lower()
+        assert "<scope_alignment>" in text
+        assert "simple read-only lookup" in text
+        assert "objectively clear local target" in text
+        assert "obvious default interpretation" not in text
+        assert "only ask for clarification when the ambiguity genuinely changes" not in text
+
+    def test_guidance_requires_alignment_on_scope_and_side_effects(self):
+        text = OPENAI_MODEL_EXECUTION_GUIDANCE.lower()
+        assert "requirements, scope, acceptance criteria, risk" in text
+        assert "even if every interpretation would use the same tool" in text
+        assert "confirm the intended scope" in text
+        assert "reversible local preparation do not authorize" in text
+        assert "the final side effect" in text
+        assert "do not add adjacent improvements" in text
+        assert "turn a plausible assumption into authorization" in text
+
     def test_guidance_uses_xml_tags(self):
         assert "<tool_persistence>" in OPENAI_MODEL_EXECUTION_GUIDANCE
         assert "</tool_persistence>" in OPENAI_MODEL_EXECUTION_GUIDANCE
+        assert "<scope_alignment>" in OPENAI_MODEL_EXECUTION_GUIDANCE
+        assert "</scope_alignment>" in OPENAI_MODEL_EXECUTION_GUIDANCE
         assert "<verification>" in OPENAI_MODEL_EXECUTION_GUIDANCE
         assert "</verification>" in OPENAI_MODEL_EXECUTION_GUIDANCE
 
