@@ -468,7 +468,7 @@ def load_cli_config() -> Dict[str, Any]:
             "skin": "default",
         },
         "clarify": {
-            "timeout": 120,  # Seconds to wait for a clarify answer before auto-proceeding
+            "timeout": 300,  # Opted-in card wait; timeout pauses, never auto-proceeds
         },
         "code_execution": {
             "timeout": 300,    # Max seconds a sandbox script can run before being killed (5 min)
@@ -11460,12 +11460,12 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
 
         Sets up the interactive selection UI (or freetext prompt for open-ended
         questions), then blocks until the user responds via the prompt_toolkit
-        key bindings.  If no response arrives within the configured timeout the
-        question is dismissed and the agent is told to decide on its own.
+        key bindings. If no response arrives within the configured timeout, the
+        card is dismissed and the task must pause without choosing for the user.
         """
         import time as _time
 
-        timeout = CLI_CONFIG.get("clarify", {}).get("timeout", 120)
+        timeout = CLI_CONFIG.get("clarify", {}).get("timeout", 300)
         response_queue = queue.Queue()
         is_open_ended = not choices
 
@@ -11504,16 +11504,16 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     _last_countdown_refresh = now
                     self._paint_now()
 
-        # Timed out — tear down the UI and let the agent decide
+        # Timed out — tear down the UI and return a stop sentinel. clarify_tool
+        # converts it into a structured instruction to summarize confirmed
+        # decisions, list the unanswered question, and end the turn.
         self._clarify_state = None
         self._clarify_freetext = False
         self._clarify_deadline = 0
         self._paint_now()
-        _cprint(f"\n{_DIM}(clarify timed out after {timeout}s — agent will decide){_RST}")
-        return (
-            "The user did not provide a response within the time limit. "
-            "Use your best judgement to make the choice and proceed."
-        )
+        _cprint(f"\n{_DIM}(clarify timed out after {timeout}s — task will pause; agent must not decide){_RST}")
+        from tools.clarify_tool import CLARIFY_TIMEOUT_SENTINEL
+        return CLARIFY_TIMEOUT_SENTINEL
 
     def _sudo_password_callback(self) -> str:
         """

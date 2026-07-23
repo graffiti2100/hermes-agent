@@ -19,6 +19,18 @@ from typing import List, Optional, Callable
 # A 5th "Other (type your answer)" option is always appended by the UI.
 MAX_CHOICES = 4
 
+# Platform callbacks return this sentinel when an interactive card times out.
+# clarify_tool converts it into a structured stop result so the model cannot
+# mistake a timeout for permission to choose on the user's behalf.
+CLARIFY_TIMEOUT_SENTINEL = "__HERMES_CLARIFY_TIMEOUT_STOP__"
+CLARIFY_TIMEOUT_REQUIRED_ACTION = (
+    "Do not choose an option, call clarify again, continue the interview or task, "
+    "or perform any follow-up action. In the final response, list all decisions "
+    "the user explicitly confirmed earlier, list the unanswered question, state "
+    "that the task is paused awaiting the user, and end the turn. The substantive "
+    "final response lets the existing PWA desktop-thread watcher notify the user."
+)
+
 
 def _flatten_choice(c) -> str:
     """Coerce a single choice into its user-facing display string.
@@ -106,6 +118,16 @@ def clarify_tool(
             ensure_ascii=False,
         )
 
+    if user_response == CLARIFY_TIMEOUT_SENTINEL:
+        return json.dumps({
+            "question": question,
+            "choices_offered": choices,
+            "user_response": "",
+            "timed_out": True,
+            "unanswered_question": question,
+            "required_action": CLARIFY_TIMEOUT_REQUIRED_ACTION,
+        }, ensure_ascii=False)
+
     return json.dumps({
         "question": question,
         "choices_offered": choices,
@@ -125,8 +147,14 @@ def check_clarify_requirements() -> bool:
 CLARIFY_SCHEMA = {
     "name": "clarify",
     "description": (
-        "Ask the user a question when you need clarification, feedback, or a "
-        "decision before proceeding. Supports two modes:\n\n"
+        "EXPLICIT USER OPT-IN REQUIRED. Never call this tool automatically. Call "
+        "it only when the user has explicitly asked to use an interactive card "
+        "for the current task. Otherwise ask the question in a normal assistant "
+        "response and end the turn. For grill-me, first ask in normal text whether "
+        "the user wants card mode; call clarify only after an explicit yes.\n\n"
+        "When an opted-in card times out, the result has timed_out=true. Follow "
+        "its required_action exactly: never choose for the user or continue.\n\n"
+        "Supports two modes:\n\n"
         "1. **Multiple choice** — provide up to 4 choices. The user picks one "
         "or types their own answer via a 5th 'Other' option.\n"
         "2. **Open-ended** — omit choices entirely. The user types a free-form "
@@ -137,14 +165,11 @@ CLARIFY_SCHEMA = {
         "into the question string render as dead prose the user can't pick. "
         "Right: question='Which deployment target?', choices=['staging', "
         "'prod']. Wrong: question='Which target? 1) staging 2) prod', choices=[].\n\n"
-        "Use this tool when:\n"
-        "- The task is ambiguous and you need the user to choose an approach\n"
-        "- You want post-task feedback ('How did that work out?')\n"
-        "- You want to offer to save a skill or update memory\n"
-        "- A decision has meaningful trade-offs the user should weigh in on\n\n"
+        "Use this tool only after explicit user opt-in to an interactive card. "
+        "Task ambiguity alone is not permission to call it.\n\n"
         "Do NOT use this tool for simple yes/no confirmation of dangerous "
-        "commands (the terminal tool handles that). Prefer making a reasonable "
-        "default choice yourself when the decision is low-stakes."
+        "commands (the terminal tool handles that). Ask through a normal assistant "
+        "response whenever the user has not explicitly opted into card mode."
     ),
     "parameters": {
         "type": "object",

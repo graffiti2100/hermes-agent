@@ -3,7 +3,7 @@
 import json
 from typing import List, Optional
 
-
+import tools.clarify_tool as clarify_module
 from tools.clarify_tool import (
     clarify_tool,
     check_clarify_requirements,
@@ -156,6 +156,24 @@ class TestClarifyToolCallbackHandling:
         result = json.loads(clarify_tool("Q?", callback=mock_callback))
         assert result["user_response"] == "response with spaces"
 
+    def test_timeout_sentinel_returns_structured_stop_result(self):
+        sentinel = getattr(clarify_module, "CLARIFY_TIMEOUT_SENTINEL", None)
+        assert sentinel
+
+        result = json.loads(clarify_tool(
+            "Which path should we take?",
+            choices=["A", "B"],
+            callback=lambda _q, _c: sentinel,
+        ))
+
+        assert result["timed_out"] is True
+        assert result["user_response"] == ""
+        assert result["unanswered_question"] == "Which path should we take?"
+        required_action = result["required_action"].lower()
+        assert "do not choose" in required_action
+        assert "decisions" in required_action
+        assert "end the turn" in required_action
+
 
 class TestCheckClarifyRequirements:
     """Tests for the requirements check function."""
@@ -240,6 +258,12 @@ class TestClarifySchema:
         """Schema should have a description."""
         assert "description" in CLARIFY_SCHEMA
         assert len(CLARIFY_SCHEMA["description"]) > 50
+
+    def test_schema_requires_explicit_user_opt_in(self):
+        description = CLARIFY_SCHEMA["description"].lower()
+        assert "explicit" in description
+        assert "never call" in description
+        assert "interactive card" in description
 
     def test_schema_question_required(self):
         """Question parameter should be required."""

@@ -645,6 +645,25 @@ class TestPersistPromptSummary:
         assert "Pick a path?" in summary
         assert "B" in summary
 
+    def test_clarify_default_timeout_is_five_minutes(self):
+        assert cli_module.CLI_CONFIG["clarify"]["timeout"] == 300
+
+    def test_clarify_timeout_stops_instead_of_deciding(self):
+        cli = _make_cli_stub()
+        cli._clarify_state = None
+        cli._clarify_freetext = False
+        cli._clarify_deadline = 0
+        printed = []
+
+        with patch.dict(cli_module.CLI_CONFIG["clarify"], {"timeout": 0}), \
+             patch.object(cli_module, "_cprint", printed.append):
+            result = cli._clarify_callback("Pick a path?", ["A", "B"])
+
+        assert result == "__HERMES_CLARIFY_TIMEOUT_STOP__"
+        summary = "\n".join(printed).lower()
+        assert "agent will decide" not in summary
+        assert "task will pause" in summary
+
 
 class TestClearOverlaysForInterrupt:
     """Regression tests for #14026 — interrupting a running agent must clear
