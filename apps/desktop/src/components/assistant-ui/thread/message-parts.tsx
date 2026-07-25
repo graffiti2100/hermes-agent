@@ -46,18 +46,16 @@ const ThinkingDisclosure: FC<{
   timerKey?: string
 }> = ({ children, messageRunning = false, pending = false, timerKey }) => {
   const { t } = useI18n()
-  // `null` = no explicit user toggle yet, defer to the streaming default.
-  // The default is "auto-open while streaming, auto-collapse when done" so
-  // reasoning surfaces a live preview without manual interaction. The first
-  // explicit toggle wins from then on.
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
+  // Thinking is readable content, so show it by default for both live and
+  // completed messages. An explicit user toggle wins from then on.
+  const [userOpen, setUserOpen] = useState(true)
   const elapsed = useElapsedSeconds(pending, timerKey)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const contentRef = useRef<HTMLDivElement | null>(null)
   const enterRef = useEnterAnimation(messageRunning, timerKey)
 
-  const open = userOpen ?? pending
-  const isPreview = pending && userOpen === null
+  const open = userOpen
+  const isPreview = pending && userOpen
 
   // While the preview is live, pin the scroll container to the bottom on
   // every content growth so the latest tokens are always visible. Combined
@@ -90,7 +88,7 @@ const ThinkingDisclosure: FC<{
 
   return (
     <div
-      className="text-[length:var(--conversation-tool-font-size)] text-(--ui-text-tertiary)"
+      className="text-[length:var(--conversation-tool-font-size)] text-(--ui-text-primary)"
       data-slot="aui_thinking-disclosure"
       ref={enterRef}
     >
@@ -98,8 +96,8 @@ const ThinkingDisclosure: FC<{
         <span className="flex min-w-0 items-baseline gap-1.5">
           <span
             className={cn(
-              'text-[length:var(--conversation-tool-font-size)] font-medium leading-(--conversation-line-height) text-(--ui-text-secondary)',
-              pending && 'shimmer text-foreground/55'
+              'text-[length:var(--conversation-tool-font-size)] font-medium leading-(--conversation-line-height) text-(--ui-text-primary)',
+              pending && 'shimmer'
             )}
           >
             {t.assistant.thread.thinking}
@@ -181,7 +179,7 @@ const ReasoningTextPart: FC<{ text: string; status?: { type: string } }> = ({ te
 
   return (
     <MarkdownTextContent
-      containerClassName="text-xs leading-snug text-muted-foreground/85"
+      containerClassName="text-xs leading-snug text-(--ui-text-primary)"
       containerProps={{ 'data-slot': 'aui_reasoning-text' } as ComponentProps<'div'>}
       isRunning={isRunning}
       text={displayText}

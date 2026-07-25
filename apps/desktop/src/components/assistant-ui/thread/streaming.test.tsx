@@ -49,6 +49,13 @@ vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
 )
 vi.stubGlobal('cancelAnimationFrame', (id: number) => window.clearTimeout(id))
 
+// jsdom does not implement CSS.escape; the thread timeline uses it to query
+// message ids, so provide the minimal standards-compatible behavior needed by
+// these fixtures.
+vi.stubGlobal('CSS', {
+  escape: (value: string) => String(value).replace(/[^a-zA-Z0-9_-]/g, char => `\\${char}`)
+})
+
 Element.prototype.scrollTo = function scrollTo() {}
 
 Element.prototype.animate = function animate() {
@@ -490,9 +497,6 @@ describe('assistant-ui streaming renderer', () => {
 
   it('renders reasoning text without a leading token space', () => {
     const { container } = render(<ReasoningHarness />)
-    const ui = within(container)
-
-    fireEvent.click(ui.getByRole('button', { name: /thinking/i }))
 
     expect(container.querySelector('[data-slot="aui_reasoning-text"]')?.textContent).toBe(
       'The user is asking what this file is.'
@@ -504,8 +508,7 @@ describe('assistant-ui streaming renderer', () => {
 
     const disclosures = container.querySelectorAll('[data-slot="aui_thinking-disclosure"]')
     expect(disclosures.length).toBe(1)
-
-    fireEvent.click(disclosures[0].querySelector('button')!)
+    expect(disclosures[0].querySelector('button')?.getAttribute('aria-expanded')).toBe('true')
 
     const reasoningParts = container.querySelectorAll('[data-slot="aui_reasoning-text"]')
     expect(reasoningParts.length).toBe(2)
@@ -513,15 +516,14 @@ describe('assistant-ui streaming renderer', () => {
     expect(reasoningParts[1]?.textContent).toBe('Second thought.')
   })
 
-  it('does not reopen an earlier completed thinking group when a later group is running', () => {
+  it('defaults both completed and running thinking groups to expanded', () => {
     const { container } = render(<RunningMessageHarness message={assistantSeparatedReasoningMessage()} />)
 
     const disclosures = container.querySelectorAll('[data-slot="aui_thinking-disclosure"]')
     expect(disclosures.length).toBe(2)
 
-    expect(disclosures[0].querySelector('button')?.getAttribute('aria-expanded')).toBe('false')
+    expect(disclosures[0].querySelector('button')?.getAttribute('aria-expanded')).toBe('true')
     expect(disclosures[1].querySelector('button')?.getAttribute('aria-expanded')).toBe('true')
-    expect(container.textContent).not.toContain('Complete first thought.')
     expect(container.textContent).toContain('Interim answer.')
   })
 
