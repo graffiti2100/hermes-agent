@@ -87,6 +87,18 @@ def browser_dialog(
 ) -> str:
     """Respond to a pending dialog on the active task's CDP supervisor."""
     effective_task_id = task_id or "default"
+    try:
+        from tools.browser_chrome_bridge import is_bridge_mode, respond_to_dialog
+        if is_bridge_mode():
+            return respond_to_dialog(
+                action=action,
+                prompt_text=prompt_text,
+                dialog_id=dialog_id,
+                task_id=effective_task_id,
+            )
+    except Exception as exc:
+        logger.debug("browser_dialog bridge path unavailable: %s", exc)
+
     supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
     if supervisor is None:
         return json.dumps(

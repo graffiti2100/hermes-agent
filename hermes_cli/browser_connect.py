@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import platform
 import shlex
 import shutil
@@ -91,11 +92,13 @@ def get_chrome_debug_candidates(system: str) -> list[str]:
     def add_windows_install_paths(
         bases: tuple[str | None, ...],
         install_groups: tuple[tuple[tuple[str, ...], tuple[tuple[str, ...], ...]], ...],
+        *,
+        join=os.path.join,
     ) -> None:
         for _, group in install_groups:
             for base in filter(None, bases):
                 for parts in group:
-                    add(os.path.join(base, *parts))
+                    add(join(base, *parts))
 
     if system == "Darwin":
         for app in _DARWIN_APPS:
@@ -121,7 +124,11 @@ def get_chrome_debug_candidates(system: str) -> list[str]:
             add(shutil.which(name))
         for path in paths:
             add(path)
-    add_windows_install_paths(("/mnt/c/Program Files", "/mnt/c/Program Files (x86)"), _WINDOWS_BROWSER_GROUPS)
+    add_windows_install_paths(
+        ("/mnt/c/Program Files", "/mnt/c/Program Files (x86)"),
+        _WINDOWS_BROWSER_GROUPS,
+        join=posixpath.join,
+    )
     return candidates
 
 

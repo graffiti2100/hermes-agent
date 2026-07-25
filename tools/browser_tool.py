@@ -2666,6 +2666,16 @@ def _truncate_snapshot(snapshot_text: str, max_chars: int = 8000) -> str:
     return '\n'.join(result)
 
 
+def _is_chrome_extension_bridge_mode() -> bool:
+    """True when high-level browser tools are routed through already-open Chrome."""
+    try:
+        from tools.browser_chrome_bridge import is_bridge_mode
+        return is_bridge_mode()
+    except Exception as exc:
+        logger.debug("Chrome extension bridge mode check failed: %s", exc)
+        return False
+
+
 def _redact_browser_output(value: Any) -> Any:
     """Redact secrets from browser-originated data before returning to the model.
 
@@ -2787,6 +2797,12 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_navigate
         return camofox_navigate(url, task_id)
+
+    # Already-open Chrome extension bridge — operate on the user's active
+    # signed-in Chrome tab instead of launching/connecting a separate browser.
+    if _is_chrome_extension_bridge_mode():
+        from tools.browser_chrome_bridge import navigate as bridge_navigate
+        return bridge_navigate(url, effective_task_id)
 
     if auto_local_this_nav:
         logger.info(
@@ -2937,6 +2953,10 @@ def browser_snapshot(
         from tools.browser_camofox import camofox_snapshot
         return camofox_snapshot(full, task_id, user_task)
 
+    if _is_chrome_extension_bridge_mode():
+        from tools.browser_chrome_bridge import snapshot as bridge_snapshot
+        return bridge_snapshot(full, task_id or "default")
+
     effective_task_id = _last_session_key(task_id or "default")
 
     # Build command args based on full flag
@@ -3031,6 +3051,10 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
     if _is_camofox_mode():
         from tools.browser_camofox import camofox_click
         return camofox_click(ref, task_id)
+
+    if _is_chrome_extension_bridge_mode():
+        from tools.browser_chrome_bridge import click as bridge_click
+        return bridge_click(ref, task_id or "default")
 
     effective_task_id = _last_session_key(task_id or "default")
     blocked = _blocked_private_page_action(effective_task_id, "click")

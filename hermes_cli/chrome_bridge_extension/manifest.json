@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Hermes Chrome Bridge",
+  "version": "0.1.0",
+  "description": "Let Hermes attach to already-open Chrome tabs through chrome.debugger with explicit user installation.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqv7F5zGZYjQ6jGyZnoLiQVwN4aHYWrwK2E0xyKPni3k+IxLQ2TO6rrSmNzd3wjyuMKb2LmTQbkcCMXEwTuQqYLBbpuB/aeBp3HSTHB5wu/1kH386UcCfDGGf8hQ++RJb1XSFWvOzsdVVSrdcqzZu3yunnt+DcfsBcrus7QIYZeyouYc01qZxt/FXiK6RXHa8MQIqTH6EAn5UwF842oxbljDH78wNu4Xt+hWNqe9X8LgEWdHYZDwnxAfNcT5rq1QvknNjuqONaieKMsbGRc0i+AX2U7p4JnErHDqYUljH507Sq/zPdmlH1p7eXKmwgkZ5rL03qjFs1jM67iKvjmNGZwIDAQAB",
+  "permissions": ["debugger", "nativeMessaging", "tabs", "tabGroups", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": {"service_worker": "service_worker.js"},
+  "action": {"default_title": "Start Hermes Chrome Bridge"}
+}
