@@ -54,7 +54,17 @@ def _validate_bundle_path(label: str, value: str, *, require_substantial: bool =
         ctx = ssl.create_default_context(cafile=str(path))
     except Exception as exc:
         raise _ssl_err(f"{label} CA bundle at {value} cannot be loaded: {exc}") from exc
-    if not ctx.get_ca_certs():
+    try:
+        loaded_certs = ctx.get_ca_certs()
+    except NotImplementedError:
+        logger.debug(
+            "%s CA bundle at %s loaded, but this SSL backend cannot enumerate "
+            "certificates",
+            label,
+            value,
+        )
+        loaded_certs = None
+    if loaded_certs == []:
         raise _ssl_err(f"{label} CA bundle at {value} did not load any certificates")
 
 
