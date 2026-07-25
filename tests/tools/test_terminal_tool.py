@@ -30,6 +30,21 @@ def test_terminal_schema_advertises_persistent_env_state():
     assert "do not re-source the same environment before every command" in description
 
 
+def test_tool_session_env_marks_nested_hermes_work_as_tool_owned():
+    base = {"EXISTING": "value", "HERMES_SESSION_SOURCE": "tui"}
+
+    child = terminal_tool._tool_session_env(base)
+
+    assert child == {"EXISTING": "value", "HERMES_SESSION_SOURCE": "tool"}
+    assert base["HERMES_SESSION_SOURCE"] == "tui"
+
+
+def test_shell_command_is_prefixed_with_tool_session_source():
+    command = terminal_tool._with_tool_session_source("python cli.py -q test")
+
+    assert command == "export HERMES_SESSION_SOURCE=tool\npython cli.py -q test"
+
+
 def test_printf_literal_sudo_does_not_trigger_rewrite(monkeypatch):
     monkeypatch.delenv("SUDO_PASSWORD", raising=False)
     monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)

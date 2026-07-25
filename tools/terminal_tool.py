@@ -513,6 +513,23 @@ def _safe_command_preview(command: Any, limit: int = 200) -> str:
     except Exception:
         return f"<{type(command).__name__}>"
 
+
+def _tool_session_env(base_env: Optional[dict] = None) -> dict:
+    """Return child env tagged as agent/tool-created session work.
+
+    A nested Hermes process otherwise inherits the foreground session's
+    ``tui``/``cli`` source and becomes indistinguishable from a user-created
+    conversation in session lists and notification feeds.
+    """
+    child_env = dict(base_env or {})
+    child_env["HERMES_SESSION_SOURCE"] = "tool"
+    return child_env
+
+
+def _with_tool_session_source(command: str) -> str:
+    """Tag shell-backed child commands without changing the caller process."""
+    return f"export HERMES_SESSION_SOURCE=tool\n{command}"
+
 def _looks_like_env_assignment(token: str) -> bool:
     """Return True when *token* is a leading shell environment assignment."""
     if "=" not in token or token.startswith("="):
@@ -2365,13 +2382,13 @@ def terminal_tool(
                         cwd=effective_cwd,
                         task_id=effective_task_id,
                         session_key=session_key,
-                        env_vars=env.env if hasattr(env, 'env') else None,
+                        env_vars=_tool_session_env(env.env if hasattr(env, 'env') else None),
                         use_pty=effective_pty,
                     )
                 else:
                     proc_session = process_registry.spawn_via_env(
                         env=env,
-                        command=command,
+                        command=_with_tool_session_source(command),
                         cwd=effective_cwd,
                         task_id=effective_task_id,
                         session_key=session_key,
@@ -2609,7 +2626,10 @@ def terminal_tool(
                         "timeout": effective_timeout,
                         "cwd": command_cwd,
                     }
-                    result = env.execute(command, **execute_kwargs)
+                    result = env.execute(
+                        _with_tool_session_source(command),
+                        **execute_kwargs,
+                    )
                 except Exception as e:
                     error_str = str(e).lower()
                     if "timeout" in error_str:
