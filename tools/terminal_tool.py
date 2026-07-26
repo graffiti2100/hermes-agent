@@ -1970,6 +1970,52 @@ def _foreground_background_guidance(command: str) -> str | None:
     return None
 
 
+_WINDOWS_CMD_START_RE = re.compile(
+    r'^\s*(?:cmd(?:\.exe)?|"(?:[^"\r\n]*[\\/])?cmd(?:\.exe)?"|'
+    r'(?:[A-Za-z]:[^\s"\r\n]*[\\/])cmd(?:\.exe)?)'
+    r'\s+/c\s+start(?:\.exe)?(?:\s|$)',
+    re.IGNORECASE,
+)
+_WINDOWS_BROWSER_EXECUTABLE_RE = re.compile(
+    r'(?:^|[\s"\\/])'
+    r'(?:chrome|chromium|msedge|brave|vivaldi|firefox)'
+    r'(?:\.exe)?(?=$|[\s"])',
+    re.IGNORECASE,
+)
+
+
+def _foreground_windows_browser_start_guidance(
+    command: str,
+    *,
+    env_type: str,
+    background: bool,
+) -> str | None:
+    """Block the Windows foreground browser-launch shape that can hang a turn.
+
+    The guard is deliberately narrow: it applies only to the local Windows
+    backend, only to foreground calls, and only when ``cmd /c start`` targets a
+    known browser executable. It does not modify ``cmd.exe`` globally or affect
+    browser launches performed through browser tools, Chrome bridge, or other
+    processes outside Hermes's foreground terminal tool.
+    """
+    if background or env_type != "local" or platform.system() != "Windows":
+        return None
+
+    match = _WINDOWS_CMD_START_RE.match(command)
+    if not match:
+        return None
+
+    if not _WINDOWS_BROWSER_EXECUTABLE_RE.search(command[match.end():]):
+        return None
+
+    return (
+        "Blocked: foreground `cmd /c start` browser launches can leave the "
+        "Windows terminal pipe open and hang the Hermes turn. Use the browser_* "
+        "tools, Chrome bridge, or a dedicated browser launcher instead. This "
+        "guard is limited to Hermes's local Windows foreground terminal path."
+    )
+
+
 def _resolve_notification_flag_conflict(
     *,
     notify_on_complete: bool,
@@ -2129,6 +2175,19 @@ def terminal_tool(
             cwd = config["cwd"]
         default_timeout = config["timeout"]
         effective_timeout = timeout or default_timeout
+
+        browser_start_guidance = _foreground_windows_browser_start_guidance(
+            command,
+            env_type=env_type,
+            background=background,
+        )
+        if browser_start_guidance:
+            return json.dumps({
+                "output": "",
+                "exit_code": -1,
+                "error": browser_start_guidance,
+                "status": "blocked",
+            }, ensure_ascii=False)
 
         # Reject foreground commands where the model explicitly requests
         # a timeout above FOREGROUND_MAX_TIMEOUT — nudge it toward background.
