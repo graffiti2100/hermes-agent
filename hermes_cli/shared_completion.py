@@ -31,6 +31,14 @@ class CompletionEnvelope:
     terminal_state: str
     outcome_reference: dict[str, Any]
     created_at: float
+    producer_kind: str = "legacy"
+    work_class: str = "finite_job"
+    owner_scope: str = "session"
+    event_kind: str = "terminal"
+    definition_id: Optional[str] = None
+    occurrence_id: Optional[str] = None
+    delivery_mode: str = "session_inbox"
+    delivery_targets: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,23 @@ class SharedCompletionManager:
     """Fail-closed typed facade over ``SessionDB`` completion operations."""
 
     _DISPOSITIONS = {"visible", "inbox_only", "orphaned", "superseded", "failed"}
+    _WORK_CLASSES = {
+        "finite_job", "recurring_run", "service_lifecycle",
+        "watcher_result", "maintenance_job",
+    }
+    _OWNER_SCOPES = {"session", "system", "external"}
+    _EVENT_KINDS = {"terminal", "lifecycle", "occurrence"}
+    _DELIVERY_MODES = {
+        "session_inbox", "configured_channel", "fanout",
+        "local_only", "reconnect_retrieval",
+    }
+    _EXPECTED_EVENT_KIND = {
+        "finite_job": "terminal",
+        "recurring_run": "terminal",
+        "service_lifecycle": "lifecycle",
+        "watcher_result": "occurrence",
+        "maintenance_job": "terminal",
+    }
 
     def __init__(self, db: Any):
         self.db = db
@@ -66,6 +91,14 @@ class SharedCompletionManager:
             "completion_event_id": envelope.completion_event_id,
             "work_type": envelope.work_type,
             "work_id": envelope.work_id,
+            "producer_kind": envelope.producer_kind,
+            "work_class": envelope.work_class,
+            "owner_scope": envelope.owner_scope,
+            "event_kind": envelope.event_kind,
+            "definition_id": envelope.definition_id,
+            "occurrence_id": envelope.occurrence_id,
+            "delivery_mode": envelope.delivery_mode,
+            "delivery_targets": list(envelope.delivery_targets),
             "terminal_revision": envelope.terminal_revision,
             "origin_session_id": envelope.origin_session_id,
             "origin_session_generation": envelope.origin_session_generation,
@@ -83,12 +116,51 @@ class SharedCompletionManager:
             envelope.completion_event_id,
             envelope.work_type,
             envelope.work_id,
-            envelope.origin_session_id,
-            envelope.origin_session_generation,
-            envelope.spawn_turn_id,
+            envelope.producer_kind,
             envelope.terminal_state,
         )
         if any(not isinstance(value, str) or not value.strip() for value in required):
+            return None
+        if envelope.work_class not in cls._WORK_CLASSES:
+            return None
+        if envelope.owner_scope not in cls._OWNER_SCOPES:
+            return None
+        if envelope.event_kind not in cls._EVENT_KINDS:
+            return None
+        if envelope.delivery_mode not in cls._DELIVERY_MODES:
+            return None
+        if cls._EXPECTED_EVENT_KIND[envelope.work_class] != envelope.event_kind:
+            return None
+        if not isinstance(envelope.delivery_targets, tuple) or any(
+            not isinstance(target, str) or not target.strip()
+            for target in envelope.delivery_targets
+        ):
+            return None
+        if len(set(envelope.delivery_targets)) != len(envelope.delivery_targets):
+            return None
+        origin_fields = (
+            envelope.origin_session_id,
+            envelope.origin_session_generation,
+            envelope.spawn_turn_id,
+        )
+        if envelope.owner_scope == "session" or envelope.delivery_mode == "session_inbox":
+            if any(not isinstance(value, str) or not value.strip() for value in origin_fields):
+                return None
+        elif any(origin_fields) and any(
+            not isinstance(value, str) or not value.strip() for value in origin_fields
+        ):
+            return None
+        if envelope.work_class != "finite_job" and (
+            not str(envelope.definition_id or "").strip()
+            or not str(envelope.occurrence_id or "").strip()
+        ):
+            return None
+        target_count = len(envelope.delivery_targets)
+        if envelope.delivery_mode in {"session_inbox", "local_only"} and target_count:
+            return None
+        if envelope.delivery_mode in {"configured_channel", "reconnect_retrieval"} and target_count != 1:
+            return None
+        if envelope.delivery_mode == "fanout" and target_count < 2:
             return None
         if not isinstance(envelope.terminal_revision, int) or envelope.terminal_revision <= 0:
             return None
@@ -114,6 +186,18 @@ class SharedCompletionManager:
             "completion_event_id": envelope.completion_event_id,
             "work_type": envelope.work_type,
             "work_id": envelope.work_id,
+            "producer_kind": envelope.producer_kind,
+            "work_class": envelope.work_class,
+            "owner_scope": envelope.owner_scope,
+            "event_kind": envelope.event_kind,
+            "definition_id": envelope.definition_id,
+            "occurrence_id": envelope.occurrence_id,
+            "delivery_mode": envelope.delivery_mode,
+            "delivery_targets_json": json.dumps(
+                list(envelope.delivery_targets),
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ),
             "terminal_revision": envelope.terminal_revision,
             "origin_session_id": envelope.origin_session_id,
             "origin_session_generation": envelope.origin_session_generation,
@@ -134,6 +218,14 @@ class SharedCompletionManager:
             completion_event_id=row["completion_event_id"],
             work_type=row["work_type"],
             work_id=row["work_id"],
+            producer_kind=row.get("producer_kind") or "legacy",
+            work_class=row.get("work_class") or "finite_job",
+            owner_scope=row.get("owner_scope") or "session",
+            event_kind=row.get("event_kind") or "terminal",
+            definition_id=row.get("definition_id"),
+            occurrence_id=row.get("occurrence_id"),
+            delivery_mode=row.get("delivery_mode") or "session_inbox",
+            delivery_targets=tuple(json.loads(row.get("delivery_targets_json") or "[]")),
             terminal_revision=int(row["terminal_revision"]),
             origin_session_id=row["origin_session_id"],
             origin_session_generation=row["origin_session_generation"],

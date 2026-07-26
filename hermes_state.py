@@ -800,6 +800,22 @@ CREATE TABLE IF NOT EXISTS completion_events (
     completion_event_id TEXT PRIMARY KEY,
     work_type TEXT NOT NULL,
     work_id TEXT NOT NULL,
+    producer_kind TEXT NOT NULL DEFAULT 'legacy',
+    work_class TEXT NOT NULL DEFAULT 'finite_job' CHECK (
+        work_class IN ('finite_job', 'recurring_run', 'service_lifecycle', 'watcher_result', 'maintenance_job')
+    ),
+    owner_scope TEXT NOT NULL DEFAULT 'session' CHECK (
+        owner_scope IN ('session', 'system', 'external')
+    ),
+    event_kind TEXT NOT NULL DEFAULT 'terminal' CHECK (
+        event_kind IN ('terminal', 'lifecycle', 'occurrence')
+    ),
+    definition_id TEXT,
+    occurrence_id TEXT,
+    delivery_mode TEXT NOT NULL DEFAULT 'session_inbox' CHECK (
+        delivery_mode IN ('session_inbox', 'configured_channel', 'fanout', 'local_only', 'reconnect_retrieval')
+    ),
+    delivery_targets_json TEXT NOT NULL DEFAULT '[]',
     terminal_revision INTEGER NOT NULL,
     origin_session_id TEXT NOT NULL,
     origin_session_generation TEXT NOT NULL,
@@ -870,6 +886,10 @@ CREATE INDEX IF NOT EXISTS idx_sessions_gateway_peer
     ON sessions(source, user_id, chat_id, chat_type, thread_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_handoff_state
     ON sessions(handoff_state, started_at);
+CREATE INDEX IF NOT EXISTS idx_completion_events_delivery_mode_state
+    ON completion_events(delivery_mode, delivery_state, created_at);
+CREATE INDEX IF NOT EXISTS idx_completion_events_definition_occurrence
+    ON completion_events(producer_kind, definition_id, occurrence_id);
 """
 
 FTS_SQL = """
@@ -5488,13 +5508,20 @@ class SessionDB:
             try:
                 conn.execute(
                     """INSERT INTO completion_events (
-                           completion_event_id, work_type, work_id, terminal_revision,
+                           completion_event_id, work_type, work_id,
+                           producer_kind, work_class, owner_scope, event_kind,
+                           definition_id, occurrence_id, delivery_mode,
+                           delivery_targets_json, terminal_revision,
                            origin_session_id, origin_session_generation, spawn_turn_id,
                            goal_id, epoch_id, terminal_state, outcome_reference_json,
                            immutable_fingerprint, created_at, updated_at, delivery_state
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
                     (
                         event_id, event["work_type"], event["work_id"],
+                        event["producer_kind"], event["work_class"],
+                        event["owner_scope"], event["event_kind"],
+                        event.get("definition_id"), event.get("occurrence_id"),
+                        event["delivery_mode"], event["delivery_targets_json"],
                         event["terminal_revision"], event["origin_session_id"],
                         event["origin_session_generation"], event["spawn_turn_id"],
                         event.get("goal_id"), event.get("epoch_id"),

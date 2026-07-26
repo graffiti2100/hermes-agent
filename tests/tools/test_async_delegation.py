@@ -287,6 +287,13 @@ def test_batch_completion_persists_shared_envelope_before_wake_hint(tmp_path, mo
     assert durable is not None
     assert durable.envelope.work_type == "async_delegation"
     assert durable.envelope.work_id == dispatch["delegation_id"]
+    assert durable.envelope.producer_kind == "async_delegation"
+    assert durable.envelope.work_class == "finite_job"
+    assert durable.envelope.owner_scope == "session"
+    assert durable.envelope.event_kind == "terminal"
+    assert durable.envelope.definition_id == "delegate_task"
+    assert durable.envelope.delivery_mode == "session_inbox"
+    assert durable.envelope.delivery_targets == ()
     assert durable.envelope.origin_session_id == "physical-session-1"
     assert durable.envelope.spawn_turn_id == "message-1"
     assert durable.envelope.terminal_state == "partial_failure"

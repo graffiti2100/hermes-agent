@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+import sqlite3
 import threading
 import time
 
@@ -184,4 +186,160 @@ def test_ack_requires_durable_disposition_and_message_commit_is_exactly_once(tmp
     assert event.delivery_state == "acknowledged"
     assert event.user_visible_disposition == "visible"
     assert event.message_id == "message-1"
+    db.close()
+
+
+@pytest.mark.parametrize(
+    ("work_class", "owner_scope", "event_kind", "delivery_mode", "targets"),
+    [
+        ("finite_job", "session", "terminal", "session_inbox", ()),
+        ("recurring_run", "system", "terminal", "configured_channel", ("telegram:42",)),
+        ("service_lifecycle", "system", "lifecycle", "fanout", ("slack:ops", "local",)),
+        ("watcher_result", "external", "occurrence", "reconnect_retrieval", ("operator-inbox",)),
+        ("maintenance_job", "system", "terminal", "local_only", ()),
+    ],
+)
+def test_generic_work_and_delivery_taxonomy_round_trips(
+    tmp_path, work_class, owner_scope, event_kind, delivery_mode, targets
+):
+    db = _db(tmp_path)
+    manager = SharedCompletionManager(db)
+    session_owned = owner_scope == "session"
+    envelope = _envelope(
+        completion_event_id=f"completion:{work_class}",
+        work_type="generic_completion",
+        work_id=f"instance:{work_class}",
+        producer_kind="test_producer",
+        work_class=work_class,
+        owner_scope=owner_scope,
+        event_kind=event_kind,
+        definition_id=f"definition:{work_class}",
+        occurrence_id=f"occurrence:{work_class}",
+        delivery_mode=delivery_mode,
+        delivery_targets=targets,
+        origin_session_id="session-origin" if session_owned else "",
+        origin_session_generation="generation-1" if session_owned else "",
+        spawn_turn_id="turn-1" if session_owned else "",
+    )
+
+    assert manager.enqueue(envelope) is True
+    assert manager.get(envelope.completion_event_id).envelope == envelope
+    db.close()
+
+
+def test_taxonomy_is_part_of_immutable_identity_and_invalid_delivery_fails_closed(tmp_path):
+    db = _db(tmp_path)
+    manager = SharedCompletionManager(db)
+    configured = _envelope(
+        producer_kind="cron",
+        work_class="recurring_run",
+        owner_scope="system",
+        event_kind="terminal",
+        definition_id="cron-definition-1",
+        occurrence_id="cron-run-1",
+        delivery_mode="configured_channel",
+        delivery_targets=("telegram:42",),
+        origin_session_id="",
+        origin_session_generation="",
+        spawn_turn_id="",
+    )
+    assert manager.enqueue(configured) is True
+    assert manager.enqueue(
+        _envelope(
+            producer_kind="cron",
+            work_class="recurring_run",
+            owner_scope="system",
+            event_kind="terminal",
+            definition_id="cron-definition-1",
+            occurrence_id="cron-run-1",
+            delivery_mode="local_only",
+            delivery_targets=(),
+            origin_session_id="",
+            origin_session_generation="",
+            spawn_turn_id="",
+        )
+    ) is False
+    assert manager.enqueue(
+        _envelope(
+            completion_event_id="completion:invalid-fanout",
+            producer_kind="service",
+            work_class="service_lifecycle",
+            owner_scope="system",
+            event_kind="lifecycle",
+            definition_id="service-1",
+            occurrence_id="restart-1",
+            delivery_mode="fanout",
+            delivery_targets=("slack:ops",),
+            origin_session_id="",
+            origin_session_generation="",
+            spawn_turn_id="",
+        )
+    ) is False
+    db.close()
+
+
+def test_existing_v1_completion_table_reconciles_v2_taxonomy_columns(tmp_path):
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """CREATE TABLE completion_events (
+            completion_event_id TEXT PRIMARY KEY,
+            work_type TEXT NOT NULL,
+            work_id TEXT NOT NULL,
+            terminal_revision INTEGER NOT NULL,
+            origin_session_id TEXT NOT NULL,
+            origin_session_generation TEXT NOT NULL,
+            spawn_turn_id TEXT NOT NULL,
+            goal_id TEXT,
+            epoch_id TEXT,
+            terminal_state TEXT NOT NULL,
+            outcome_reference_json TEXT NOT NULL,
+            immutable_fingerprint TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            delivery_state TEXT NOT NULL DEFAULT 'pending',
+            claim_id TEXT,
+            claimant_id TEXT,
+            claimed_at REAL,
+            claim_expires_at REAL,
+            delivery_attempts INTEGER NOT NULL DEFAULT 0,
+            user_visible_disposition TEXT,
+            message_id TEXT,
+            disposed_at REAL,
+            acknowledged_at REAL,
+            last_error_category TEXT,
+            cleanup_state TEXT,
+            cleanup_updated_at REAL,
+            cleanup_error_category TEXT
+        )"""
+    )
+    conn.commit()
+    conn.close()
+
+    db = SessionDB(db_path=db_path)
+    columns = {
+        row["name"]
+        for row in db._conn.execute("PRAGMA table_info(completion_events)").fetchall()
+    }
+    assert {
+        "producer_kind", "work_class", "owner_scope", "event_kind",
+        "definition_id", "occurrence_id", "delivery_mode", "delivery_targets_json",
+    } <= columns
+    manager = SharedCompletionManager(db)
+    assert manager.enqueue(
+        _envelope(
+            completion_event_id="completion:maintenance-after-reconcile",
+            producer_kind="checkpoint_maintenance",
+            work_class="maintenance_job",
+            owner_scope="system",
+            event_kind="terminal",
+            definition_id="checkpoint-prune",
+            occurrence_id="run-1",
+            delivery_mode="local_only",
+            delivery_targets=(),
+            origin_session_id="",
+            origin_session_generation="",
+            spawn_turn_id="",
+        )
+    ) is True
     db.close()
