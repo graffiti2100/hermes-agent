@@ -121,6 +121,94 @@ def _prune_completed_locked() -> None:
         _records.pop(rid, None)
 
 
+def _classify_batch_outcome(child_results: List[Dict[str, Any]]) -> str:
+    """Return the truthful aggregate state for required child outcomes."""
+    required = [result for result in child_results if result.get("required", True)]
+    if not required:
+        return "completed"
+    success_states = {"completed", "success"}
+    cancelled_states = {"cancelled", "interrupted"}
+    states = [str(result.get("status") or "failed") for result in required]
+    successes = sum(state in success_states for state in states)
+    if successes == len(states):
+        return "completed"
+    if successes:
+        return "partial_failure"
+    if all(state in cancelled_states for state in states):
+        return "cancelled"
+    return "failed"
+
+
+def _persist_batch_completion(
+    record: Dict[str, Any], combined: Dict[str, Any], status: str
+) -> Optional[Dict[str, Any]]:
+    """Persist the shared envelope before publishing a volatile wake hint.
+
+    Legacy direct callers without physical origin identity remain queue-only;
+    the production delegate-tool adapter always supplies the complete identity.
+    """
+    origin_session_id = str(record.get("origin_session_id") or "")
+    origin_generation = str(record.get("origin_session_generation") or "")
+    spawn_turn_id = str(record.get("spawn_turn_id") or "")
+    if not all((origin_session_id, origin_generation, spawn_turn_id)):
+        return None
+
+    delegation_id = str(record.get("delegation_id") or "")
+    completion_event_id = f"async_delegation:{delegation_id}:terminal:1"
+    outcome_reference = {
+        "kind": "async_delegation_batch",
+        "delegation_id": delegation_id,
+        "results": combined.get("results") or [],
+        "error": combined.get("error"),
+        "total_duration_seconds": combined.get("total_duration_seconds"),
+        "goals": record.get("goals") or [],
+    }
+
+    db = None
+    try:
+        from hermes_constants import get_hermes_home
+        from hermes_cli.continuation_leases import CompletionEnvelope, SharedCompletionManager
+        from hermes_state import SessionDB
+
+        db = SessionDB(db_path=get_hermes_home() / "state.db")
+        envelope = CompletionEnvelope(
+            completion_event_id=completion_event_id,
+            work_type="async_delegation",
+            work_id=delegation_id,
+            terminal_revision=1,
+            origin_session_id=origin_session_id,
+            origin_session_generation=origin_generation,
+            spawn_turn_id=spawn_turn_id,
+            goal_id=record.get("goal_id"),
+            epoch_id=record.get("epoch_id"),
+            terminal_state=status,
+            outcome_reference=outcome_reference,
+            created_at=float(record.get("completed_at") or time.time()),
+        )
+        if not SharedCompletionManager(db).enqueue(envelope):
+            logger.error(
+                "Async delegation batch %s could not persist shared completion envelope",
+                delegation_id,
+            )
+            return None
+        return {
+            "completion_event_id": completion_event_id,
+            "terminal_revision": 1,
+            "origin_session_id": origin_session_id,
+            "origin_session_generation": origin_generation,
+            "spawn_turn_id": spawn_turn_id,
+        }
+    except Exception:
+        logger.exception(
+            "Async delegation batch %s failed to persist shared completion envelope",
+            delegation_id,
+        )
+        return None
+    finally:
+        if db is not None:
+            db.close()
+
+
 def dispatch_async_delegation(
     *,
     goal: str,
@@ -319,6 +407,9 @@ def dispatch_async_delegation_batch(
     runner: Callable[[], Dict[str, Any]],
     interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN,
+    origin_session_id: str = "",
+    origin_session_generation: str = "",
+    spawn_turn_id: str = "",
 ) -> Dict[str, Any]:
     """Dispatch a WHOLE fan-out batch as ONE background unit.
 
@@ -356,6 +447,9 @@ def dispatch_async_delegation_batch(
         "role": role,
         "model": model,
         "session_key": session_key,
+        "origin_session_id": origin_session_id,
+        "origin_session_generation": origin_session_generation,
+        "spawn_turn_id": spawn_turn_id,
         "status": "running",
         "dispatched_at": dispatched_at,
         "completed_at": None,
@@ -385,15 +479,7 @@ def dispatch_async_delegation_batch(
         status = "error"
         try:
             combined = runner() or {}
-            # Batch status: completed unless every child errored/was interrupted.
-            child_results = combined.get("results") or []
-            if child_results and all(
-                (r.get("status") not in ("completed", "success"))
-                for r in child_results
-            ):
-                status = "error"
-            else:
-                status = "completed"
+            status = _classify_batch_outcome(combined.get("results") or [])
         except Exception as exc:  # noqa: BLE001 — must never crash the worker
             logger.exception("Async delegation batch %s crashed", delegation_id)
             combined = {
@@ -401,7 +487,7 @@ def dispatch_async_delegation_batch(
                 "error": f"{type(exc).__name__}: {exc}",
                 "total_duration_seconds": round(time.time() - dispatched_at, 2),
             }
-            status = "error"
+            status = "failed"
         finally:
             _finalize_batch(delegation_id, combined, status)
 
@@ -469,6 +555,21 @@ def _finalize_batch(
         "dispatched_at": dispatched_at,
         "completed_at": completed_at,
     }
+    durable_identity = _persist_batch_completion(event_record, combined, status)
+    has_durable_origin = all(
+        str(event_record.get(field) or "")
+        for field in ("origin_session_id", "origin_session_generation", "spawn_turn_id")
+    )
+    if has_durable_origin and durable_identity is None:
+        # The wake queue is only a hint. Never publish it when the authoritative
+        # durable envelope failed, or a consumer could falsely report delivery.
+        with _records_lock:
+            current = _records.get(delegation_id)
+            if current is not None:
+                current["delivery_state"] = "persistence_failed"
+        return
+    if durable_identity is not None:
+        evt.update(durable_identity)
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover

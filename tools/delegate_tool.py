@@ -2796,6 +2796,24 @@ def delegate_task(
             return json.dumps(_sync_result, ensure_ascii=False)
 
         _session_key = get_current_session_key(default="")
+        try:
+            from gateway.session_context import get_session_env
+
+            _origin_session_id = (
+                get_session_env("HERMES_SESSION_ID", "")
+                or str(getattr(parent_agent, "session_id", "") or "")
+                or _session_key
+            )
+            _spawn_turn_id = (
+                get_session_env("HERMES_SESSION_MESSAGE_ID", "")
+                or f"turn:{_origin_session_id}"
+            )
+        except Exception:
+            _origin_session_id = str(getattr(parent_agent, "session_id", "") or "") or _session_key
+            _spawn_turn_id = f"turn:{_origin_session_id}"
+        # Physical session ids rotate on compression and therefore serve as the
+        # fail-closed generation token for this baseline.
+        _origin_session_generation = _origin_session_id
         _child_agents = [c for (_, _, c) in children]
 
         # Detach every child from the parent's interrupt-propagation list — the
@@ -2839,6 +2857,9 @@ def delegate_task(
             runner=_batch_runner,
             interrupt_fn=_batch_interrupt,
             max_async_children=_get_max_async_children(),
+            origin_session_id=_origin_session_id,
+            origin_session_generation=_origin_session_generation,
+            spawn_turn_id=_spawn_turn_id,
         )
 
         if dispatch.get("status") == "dispatched":

@@ -16,7 +16,8 @@ from tools.process_registry import process_registry, format_process_notification
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ad._reset_for_tests()
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
@@ -219,6 +220,116 @@ def test_completed_records_pruned_to_cap():
     while time.monotonic() < deadline and ad.active_count() > 0:
         time.sleep(0.05)
     assert len(ad.list_async_delegations()) <= ad._MAX_RETAINED_COMPLETED
+
+
+def test_batch_outcome_map_is_truthful_for_required_children():
+    completed = [{"status": "completed"}, {"status": "success"}]
+    mixed = [{"status": "completed"}, {"status": "timed_out"}]
+    failed = [{"status": "error"}, {"status": "timed_out"}]
+    cancelled = [{"status": "cancelled"}, {"status": "interrupted"}]
+
+    assert ad._classify_batch_outcome(completed) == "completed"
+    assert ad._classify_batch_outcome(mixed) == "partial_failure"
+    assert ad._classify_batch_outcome(failed) == "failed"
+    assert ad._classify_batch_outcome(cancelled) == "cancelled"
+
+
+def test_optional_child_failure_does_not_fail_required_batch():
+    results = [
+        {"status": "completed", "required": True},
+        {"status": "error", "required": False},
+    ]
+    assert ad._classify_batch_outcome(results) == "completed"
+
+
+def test_batch_completion_persists_shared_envelope_before_wake_hint(tmp_path, monkeypatch):
+    from hermes_cli.continuation_leases import SharedCompletionManager
+    from hermes_state import SessionDB
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    results = [
+        {
+            "task_index": 0,
+            "status": "completed",
+            "summary": "artifact A",
+            "artifact_reference": "artifact://a",
+        },
+        {
+            "task_index": 1,
+            "status": "timed_out",
+            "summary": None,
+            "error": "deadline",
+        },
+    ]
+
+    dispatch = ad.dispatch_async_delegation_batch(
+        goals=["a", "b"],
+        context="ctx",
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="route-key",
+        origin_session_id="physical-session-1",
+        origin_session_generation="physical-session-1",
+        spawn_turn_id="message-1",
+        runner=lambda: {"results": results, "total_duration_seconds": 1.0},
+        max_async_children=1,
+    )
+    evt = _drain_one()
+    assert evt is not None
+    assert evt["status"] == "partial_failure"
+    assert evt["completion_event_id"] == (
+        f"async_delegation:{dispatch['delegation_id']}:terminal:1"
+    )
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    durable = SharedCompletionManager(db).get(evt["completion_event_id"])
+    assert durable is not None
+    assert durable.envelope.work_type == "async_delegation"
+    assert durable.envelope.work_id == dispatch["delegation_id"]
+    assert durable.envelope.origin_session_id == "physical-session-1"
+    assert durable.envelope.spawn_turn_id == "message-1"
+    assert durable.envelope.terminal_state == "partial_failure"
+    assert durable.envelope.outcome_reference["results"] == results
+    assert durable.delivery_state == "pending"
+    db.close()
+
+
+def test_batch_completion_durable_identity_is_stable_across_replay(tmp_path, monkeypatch):
+    from hermes_cli.continuation_leases import SharedCompletionManager
+    from hermes_state import SessionDB
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    record = {
+        "delegation_id": "deleg_stable",
+        "session_key": "route-key",
+        "origin_session_id": "physical-session-1",
+        "origin_session_generation": "physical-session-1",
+        "spawn_turn_id": "message-1",
+        "goal": "g",
+        "goals": ["g"],
+        "context": None,
+        "toolsets": None,
+        "role": "leaf",
+        "model": "m",
+        "dispatched_at": 1.0,
+        "completed_at": 2.0,
+        "is_batch": True,
+    }
+    combined = {
+        "results": [{"status": "completed", "summary": "ok"}],
+        "total_duration_seconds": 1.0,
+    }
+
+    assert ad._persist_batch_completion(record, combined, "completed") is not None
+    assert ad._persist_batch_completion(record, combined, "completed") is not None
+
+    event_id = "async_delegation:deleg_stable:terminal:1"
+    db = SessionDB(db_path=tmp_path / "state.db")
+    durable = SharedCompletionManager(db).get(event_id)
+    assert durable is not None
+    assert durable.envelope.outcome_reference["results"] == combined["results"]
+    db.close()
 
 
 # ---------------------------------------------------------------------------
