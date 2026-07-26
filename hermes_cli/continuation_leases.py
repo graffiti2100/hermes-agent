@@ -13,6 +13,13 @@ import time
 import uuid
 from typing import Any, Optional
 
+from hermes_cli.shared_completion import (
+    CompletionClaim,
+    CompletionEnvelope,
+    CompletionEvent,
+    SharedCompletionManager,
+)
+
 logger = logging.getLogger(__name__)
 
 

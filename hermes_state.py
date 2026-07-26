@@ -796,6 +796,36 @@ CREATE TABLE IF NOT EXISTS continuation_leases (
     terminal_reason TEXT
 );
 
+CREATE TABLE IF NOT EXISTS completion_events (
+    completion_event_id TEXT PRIMARY KEY,
+    work_type TEXT NOT NULL,
+    work_id TEXT NOT NULL,
+    terminal_revision INTEGER NOT NULL,
+    origin_session_id TEXT NOT NULL,
+    origin_session_generation TEXT NOT NULL,
+    spawn_turn_id TEXT NOT NULL,
+    goal_id TEXT,
+    epoch_id TEXT,
+    terminal_state TEXT NOT NULL,
+    outcome_reference_json TEXT NOT NULL,
+    immutable_fingerprint TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    delivery_state TEXT NOT NULL DEFAULT 'pending' CHECK (
+        delivery_state IN ('pending', 'claimed', 'disposed', 'acknowledged')
+    ),
+    claim_id TEXT,
+    claimant_id TEXT,
+    claimed_at REAL,
+    claim_expires_at REAL,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    user_visible_disposition TEXT,
+    message_id TEXT,
+    disposed_at REAL,
+    acknowledged_at REAL,
+    last_error_category TEXT
+);
+
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
@@ -816,6 +846,10 @@ CREATE INDEX IF NOT EXISTS idx_continuation_leases_expires
 CREATE UNIQUE INDEX IF NOT EXISTS idx_continuation_leases_one_live_owner
     ON continuation_leases(session_id, goal_id, epoch_id, owner_type, owner_id, source, event_type)
     WHERE state IN ('armed', 'triggered', 'claimed', 'running');
+CREATE INDEX IF NOT EXISTS idx_completion_events_origin_delivery
+    ON completion_events(origin_session_id, origin_session_generation, delivery_state, created_at);
+CREATE INDEX IF NOT EXISTS idx_completion_events_claim_expiry
+    ON completion_events(delivery_state, claim_expires_at);
 """
 
 # Indexes that reference columns added in later schema versions must be
@@ -5429,6 +5463,160 @@ class SessionDB:
             ).rowcount
 
         return int(self._execute_write(_do))
+
+    # ── Shared durable background completion ledger ──
+
+    def enqueue_completion_event(self, event: Dict[str, Any]) -> bool:
+        event_id = str(event.get("completion_event_id") or "")
+        fingerprint = str(event.get("immutable_fingerprint") or "")
+        if not event_id or not fingerprint:
+            return False
+        now = time.time()
+
+        def _do(conn):
+            existing = conn.execute(
+                "SELECT immutable_fingerprint FROM completion_events WHERE completion_event_id=?",
+                (event_id,),
+            ).fetchone()
+            if existing is not None:
+                return existing["immutable_fingerprint"] == fingerprint
+            try:
+                conn.execute(
+                    """INSERT INTO completion_events (
+                           completion_event_id, work_type, work_id, terminal_revision,
+                           origin_session_id, origin_session_generation, spawn_turn_id,
+                           goal_id, epoch_id, terminal_state, outcome_reference_json,
+                           immutable_fingerprint, created_at, updated_at, delivery_state
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+                    (
+                        event_id, event["work_type"], event["work_id"],
+                        event["terminal_revision"], event["origin_session_id"],
+                        event["origin_session_generation"], event["spawn_turn_id"],
+                        event.get("goal_id"), event.get("epoch_id"),
+                        event["terminal_state"], event["outcome_reference_json"],
+                        fingerprint, event["created_at"], now,
+                    ),
+                )
+            except (KeyError, sqlite3.IntegrityError, TypeError, ValueError):
+                return False
+            return True
+
+        return bool(self._execute_write(_do))
+
+    def get_completion_event(self, completion_event_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM completion_events WHERE completion_event_id=?",
+                (completion_event_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def claim_next_completion_event(
+        self, *, origin_session_id: str, origin_session_generation: str,
+        claimant_id: str, claim_id: str, lease_seconds: float,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        fields = (origin_session_id, origin_session_generation, claimant_id, claim_id)
+        if any(not isinstance(value, str) or not value.strip() for value in fields):
+            return None
+        try:
+            lease = float(lease_seconds)
+        except (TypeError, ValueError):
+            return None
+        if lease <= 0:
+            return None
+        when = float(time.time() if now is None else now)
+
+        def _do(conn):
+            conn.execute(
+                """UPDATE completion_events
+                   SET delivery_state='pending', claim_id=NULL, claimant_id=NULL,
+                       claimed_at=NULL, claim_expires_at=NULL, updated_at=?
+                   WHERE delivery_state='claimed' AND claim_expires_at <= ?""",
+                (when, when),
+            )
+            row = conn.execute(
+                """SELECT completion_event_id FROM completion_events
+                   WHERE origin_session_id=? AND origin_session_generation=?
+                     AND delivery_state='pending'
+                   ORDER BY created_at ASC, completion_event_id ASC LIMIT 1""",
+                (origin_session_id, origin_session_generation),
+            ).fetchone()
+            if row is None:
+                return None
+            event_id = row["completion_event_id"]
+            changed = conn.execute(
+                """UPDATE completion_events
+                   SET delivery_state='claimed', claim_id=?, claimant_id=?,
+                       claimed_at=?, claim_expires_at=?, updated_at=?,
+                       delivery_attempts=delivery_attempts+1
+                   WHERE completion_event_id=? AND delivery_state='pending'""",
+                (claim_id, claimant_id, when, when + lease, when, event_id),
+            ).rowcount
+            if changed != 1:
+                return None
+            claimed = conn.execute(
+                "SELECT * FROM completion_events WHERE completion_event_id=?",
+                (event_id,),
+            ).fetchone()
+            return dict(claimed) if claimed is not None else None
+
+        return self._execute_write(_do)
+
+    def record_completion_disposition(
+        self, completion_event_id: str, claim_id: str, *,
+        disposition: str, message_id: Optional[str],
+        now: Optional[float] = None,
+    ) -> bool:
+        when = float(time.time() if now is None else now)
+
+        def _do(conn):
+            row = conn.execute(
+                """SELECT delivery_state, claim_id, user_visible_disposition, message_id
+                   FROM completion_events WHERE completion_event_id=?""",
+                (completion_event_id,),
+            ).fetchone()
+            if row is None or row["claim_id"] != claim_id:
+                return False
+            if row["delivery_state"] in {"disposed", "acknowledged"}:
+                return row["user_visible_disposition"] == disposition and row["message_id"] == message_id
+            if row["delivery_state"] != "claimed":
+                return False
+            return conn.execute(
+                """UPDATE completion_events
+                   SET delivery_state='disposed', user_visible_disposition=?,
+                       message_id=?, disposed_at=?, updated_at=?
+                   WHERE completion_event_id=? AND delivery_state='claimed' AND claim_id=?""",
+                (disposition, message_id, when, when, completion_event_id, claim_id),
+            ).rowcount == 1
+
+        return bool(self._execute_write(_do))
+
+    def acknowledge_completion_event(
+        self, completion_event_id: str, claim_id: str,
+        *, now: Optional[float] = None,
+    ) -> bool:
+        when = float(time.time() if now is None else now)
+
+        def _do(conn):
+            row = conn.execute(
+                "SELECT delivery_state, claim_id FROM completion_events WHERE completion_event_id=?",
+                (completion_event_id,),
+            ).fetchone()
+            if row is None or row["claim_id"] != claim_id:
+                return False
+            if row["delivery_state"] == "acknowledged":
+                return True
+            if row["delivery_state"] != "disposed":
+                return False
+            return conn.execute(
+                """UPDATE completion_events
+                   SET delivery_state='acknowledged', acknowledged_at=?, updated_at=?
+                   WHERE completion_event_id=? AND delivery_state='disposed' AND claim_id=?""",
+                (when, when, completion_event_id, claim_id),
+            ).rowcount == 1
+
+        return bool(self._execute_write(_do))
 
     # ── Meta key/value (for scheduler bookkeeping) ──
 
