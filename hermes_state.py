@@ -823,7 +823,12 @@ CREATE TABLE IF NOT EXISTS completion_events (
     message_id TEXT,
     disposed_at REAL,
     acknowledged_at REAL,
-    last_error_category TEXT
+    last_error_category TEXT,
+    cleanup_state TEXT CHECK (
+        cleanup_state IN ('requested', 'succeeded', 'timed_out', 'failed', 'orphaned')
+    ),
+    cleanup_updated_at REAL,
+    cleanup_error_category TEXT
 );
 
 CREATE TABLE IF NOT EXISTS compression_locks (
@@ -5614,6 +5619,37 @@ class SessionDB:
                    SET delivery_state='acknowledged', acknowledged_at=?, updated_at=?
                    WHERE completion_event_id=? AND delivery_state='disposed' AND claim_id=?""",
                 (when, when, completion_event_id, claim_id),
+            ).rowcount == 1
+
+        return bool(self._execute_write(_do))
+
+    def record_completion_cleanup_state(
+        self, completion_event_id: str, cleanup_state: str, *,
+        error_category: Optional[str] = None, now: Optional[float] = None,
+    ) -> bool:
+        """Record cleanup separately without mutating the logical outcome."""
+        allowed = {"requested", "succeeded", "timed_out", "failed", "orphaned"}
+        if cleanup_state not in allowed:
+            return False
+        when = float(time.time() if now is None else now)
+
+        def _do(conn):
+            row = conn.execute(
+                "SELECT cleanup_state FROM completion_events WHERE completion_event_id=?",
+                (completion_event_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            current = row["cleanup_state"]
+            if current in {"succeeded", "timed_out", "failed", "orphaned"}:
+                return current == cleanup_state
+            if current not in {None, "requested"}:
+                return False
+            return conn.execute(
+                """UPDATE completion_events
+                   SET cleanup_state=?, cleanup_updated_at=?, cleanup_error_category=?,
+                       updated_at=? WHERE completion_event_id=?""",
+                (cleanup_state, when, error_category, when, completion_event_id),
             ).rowcount == 1
 
         return bool(self._execute_write(_do))

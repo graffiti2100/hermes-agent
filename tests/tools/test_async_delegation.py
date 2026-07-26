@@ -295,6 +295,102 @@ def test_batch_completion_persists_shared_envelope_before_wake_hint(tmp_path, mo
     db.close()
 
 
+def test_blocking_cleanup_does_not_delay_durable_batch_terminalization(tmp_path, monkeypatch):
+    from hermes_cli.continuation_leases import SharedCompletionManager
+    from hermes_state import SessionDB
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cleanup_gate = threading.Event()
+
+    def blocking_cleanup():
+        cleanup_gate.wait(timeout=5)
+
+    started = time.monotonic()
+    dispatch = ad.dispatch_async_delegation_batch(
+        goals=["timeout child"],
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="route-key",
+        origin_session_id="physical-session-1",
+        origin_session_generation="physical-session-1",
+        spawn_turn_id="message-1",
+        runner=lambda: {
+            "results": [{
+                "task_index": 0,
+                "status": "timed_out",
+                "summary": None,
+                "error": "deadline",
+                "cleanup_requested": True,
+            }],
+            "_cleanup_requests": [{"task_index": 0, "fn": blocking_cleanup}],
+            "total_duration_seconds": 0.01,
+        },
+        max_async_children=1,
+    )
+    evt = _drain_one(timeout=1.0)
+    assert evt is not None
+    assert time.monotonic() - started < 0.5
+    assert evt["completion_event_id"] == (
+        f"async_delegation:{dispatch['delegation_id']}:terminal:1"
+    )
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    manager = SharedCompletionManager(db)
+    deadline = time.monotonic() + 2
+    durable = manager.get(evt["completion_event_id"])
+    while time.monotonic() < deadline and durable.cleanup_state != "timed_out":
+        time.sleep(0.02)
+        durable = manager.get(evt["completion_event_id"])
+    assert durable.envelope.terminal_state == "failed"
+    assert durable.cleanup_state == "timed_out"
+    cleanup_gate.set()
+    db.close()
+
+
+def test_late_success_cannot_overwrite_durable_timeout(tmp_path, monkeypatch):
+    from hermes_cli.continuation_leases import SharedCompletionManager
+    from hermes_state import SessionDB
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    record = {
+        "delegation_id": "deleg_timeout_winner",
+        "session_key": "route-key",
+        "origin_session_id": "physical-session-1",
+        "origin_session_generation": "physical-session-1",
+        "spawn_turn_id": "message-1",
+        "goal": "g",
+        "goals": ["g"],
+        "context": None,
+        "toolsets": None,
+        "role": "leaf",
+        "model": "m",
+        "dispatched_at": 1.0,
+        "completed_at": 2.0,
+        "is_batch": True,
+    }
+    timed_out = {
+        "results": [{"status": "timed_out", "summary": None}],
+        "total_duration_seconds": 1.0,
+    }
+    late_success = {
+        "results": [{"status": "completed", "summary": "too late"}],
+        "total_duration_seconds": 2.0,
+    }
+
+    assert ad._persist_batch_completion(record, timed_out, "failed") is not None
+    assert ad._persist_batch_completion(record, late_success, "completed") is None
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    durable = SharedCompletionManager(db).get(
+        "async_delegation:deleg_timeout_winner:terminal:1"
+    )
+    assert durable.envelope.terminal_state == "failed"
+    assert durable.envelope.outcome_reference["results"] == timed_out["results"]
+    db.close()
+
+
 def test_batch_completion_durable_identity_is_stable_across_replay(tmp_path, monkeypatch):
     from hermes_cli.continuation_leases import SharedCompletionManager
     from hermes_state import SessionDB

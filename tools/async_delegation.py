@@ -72,6 +72,98 @@ _records: Dict[str, Dict[str, Any]] = {}
 _DEFAULT_MAX_ASYNC_CHILDREN = 3
 # How many completed records to retain for status queries before pruning.
 _MAX_RETAINED_COMPLETED = 50
+_CLEANUP_TIMEOUT_SECONDS = 0.25
+
+
+def _record_shared_cleanup_state(
+    completion_event_id: str,
+    cleanup_state: str,
+    *,
+    db_path: Optional[Any] = None,
+    error_category: Optional[str] = None,
+) -> bool:
+    if not completion_event_id or db_path is None:
+        return False
+    db = None
+    try:
+        from hermes_cli.continuation_leases import SharedCompletionManager
+        from hermes_state import SessionDB
+
+        db = SessionDB(db_path=db_path)
+        return SharedCompletionManager(db).record_cleanup_state(
+            completion_event_id,
+            cleanup_state,
+            error_category=error_category,
+        )
+    except Exception:
+        logger.exception("Could not persist cleanup state for %s", completion_event_id)
+        return False
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _schedule_cleanup_requests(
+    completion_event_id: str,
+    cleanup_requests: List[Dict[str, Any]],
+    *,
+    db_path: Optional[Any] = None,
+    timeout_seconds: float = _CLEANUP_TIMEOUT_SECONDS,
+) -> None:
+    """Run child interrupts independently and persist one bounded aggregate."""
+    requests = list(cleanup_requests or [])
+    if not requests:
+        return
+
+    def _coordinator() -> None:
+        states: List[Optional[str]] = [None] * len(requests)
+        done_events = [threading.Event() for _ in requests]
+
+        def _invoke(index: int, request: Dict[str, Any]) -> None:
+            fn = request.get("fn")
+            if not callable(fn):
+                states[index] = "orphaned"
+                done_events[index].set()
+                return
+            try:
+                fn()
+                states[index] = "succeeded"
+            except Exception:
+                states[index] = "failed"
+            finally:
+                done_events[index].set()
+
+        for index, request in enumerate(requests):
+            threading.Thread(
+                target=_invoke,
+                args=(index, request),
+                name=f"async-cleanup-{index}",
+                daemon=True,
+            ).start()
+
+        deadline = time.monotonic() + max(0.01, float(timeout_seconds))
+        for done in done_events:
+            done.wait(max(0.0, deadline - time.monotonic()))
+        if any(not done.is_set() for done in done_events):
+            aggregate = "timed_out"
+        elif any(state == "failed" for state in states):
+            aggregate = "failed"
+        elif all(state == "orphaned" for state in states):
+            aggregate = "orphaned"
+        else:
+            aggregate = "succeeded"
+        _record_shared_cleanup_state(
+            completion_event_id,
+            aggregate,
+            db_path=db_path,
+            error_category=None if aggregate == "succeeded" else aggregate,
+        )
+
+    threading.Thread(
+        target=_coordinator,
+        name="async-cleanup-coordinator",
+        daemon=True,
+    ).start()
 
 
 def _get_executor(max_workers: int) -> ThreadPoolExecutor:
@@ -476,9 +568,11 @@ def dispatch_async_delegation_batch(
 
     def _worker() -> None:
         combined: Dict[str, Any] = {}
+        cleanup_requests: List[Dict[str, Any]] = []
         status = "error"
         try:
             combined = runner() or {}
+            cleanup_requests = list(combined.pop("_cleanup_requests", []) or [])
             status = _classify_batch_outcome(combined.get("results") or [])
         except Exception as exc:  # noqa: BLE001 — must never crash the worker
             logger.exception("Async delegation batch %s crashed", delegation_id)
@@ -489,7 +583,12 @@ def dispatch_async_delegation_batch(
             }
             status = "failed"
         finally:
-            _finalize_batch(delegation_id, combined, status)
+            _finalize_batch(
+                delegation_id,
+                combined,
+                status,
+                cleanup_requests=cleanup_requests,
+            )
 
     try:
         # Propagate the dispatching profile to the detached batch children.
@@ -510,9 +609,13 @@ def dispatch_async_delegation_batch(
 
 
 def _finalize_batch(
-    delegation_id: str, combined: Dict[str, Any], status: str
+    delegation_id: str,
+    combined: Dict[str, Any],
+    status: str,
+    *,
+    cleanup_requests: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
-    """Mark a batch record complete and push ONE combined completion event."""
+    """Persist terminal result, publish wake hint, then request cleanup."""
     with _records_lock:
         record = _records.get(delegation_id)
         if record is None:
@@ -522,16 +625,6 @@ def _finalize_batch(
         record["interrupt_fn"] = None
         event_record = dict(record)
         _prune_completed_locked()
-
-    try:
-        from tools.process_registry import process_registry
-    except Exception as exc:  # pragma: no cover
-        logger.error(
-            "Async delegation batch %s finished but process_registry import "
-            "failed; result lost: %s",
-            delegation_id, exc,
-        )
-        return
 
     dispatched_at = event_record.get("dispatched_at") or time.time()
     completed_at = event_record.get("completed_at") or time.time()
@@ -547,8 +640,6 @@ def _finalize_batch(
         "model": event_record.get("model"),
         "status": status,
         "is_batch": True,
-        # The full per-task results list — the formatter renders a
-        # consolidated multi-task block from this.
         "results": combined.get("results") or [],
         "error": combined.get("error"),
         "total_duration_seconds": combined.get("total_duration_seconds"),
@@ -561,23 +652,47 @@ def _finalize_batch(
         for field in ("origin_session_id", "origin_session_generation", "spawn_turn_id")
     )
     if has_durable_origin and durable_identity is None:
-        # The wake queue is only a hint. Never publish it when the authoritative
-        # durable envelope failed, or a consumer could falsely report delivery.
         with _records_lock:
             current = _records.get(delegation_id)
             if current is not None:
                 current["delivery_state"] = "persistence_failed"
+        _schedule_cleanup_requests("", cleanup_requests or [])
         return
+
+    completion_event_id = ""
+    state_db_path = None
     if durable_identity is not None:
         evt.update(durable_identity)
+        completion_event_id = str(durable_identity["completion_event_id"])
+        try:
+            from hermes_constants import get_hermes_home
+
+            state_db_path = get_hermes_home() / "state.db"
+        except Exception:
+            state_db_path = None
+        if cleanup_requests:
+            _record_shared_cleanup_state(
+                completion_event_id,
+                "requested",
+                db_path=state_db_path,
+            )
+
     try:
+        from tools.process_registry import process_registry
+
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
         logger.error(
-            "Async delegation batch %s: failed to enqueue completion event; "
-            "result lost: %s",
-            delegation_id, exc,
+            "Async delegation batch %s: failed to enqueue wake hint: %s",
+            delegation_id,
+            exc,
         )
+
+    _schedule_cleanup_requests(
+        completion_event_id,
+        cleanup_requests or [],
+        db_path=state_db_path,
+    )
 
 
 def list_async_delegations() -> List[Dict[str, Any]]:

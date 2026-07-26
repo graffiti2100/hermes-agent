@@ -1721,6 +1721,7 @@ def _run_single_child(
     goal: str,
     child=None,
     parent_agent=None,
+    defer_cleanup: bool = False,
     **_kwargs,
 ) -> Dict[str, Any]:
     """
@@ -1928,16 +1929,14 @@ def _run_single_child(
         try:
             result = _child_future.result(timeout=child_timeout)
         except Exception as _timeout_exc:
-            # Signal the child to stop so its thread can exit cleanly.
-            try:
+            is_timeout = isinstance(_timeout_exc, (FuturesTimeoutError, TimeoutError))
+
+            def _cleanup_child() -> None:
                 if hasattr(child, "interrupt"):
                     child.interrupt()
                 elif hasattr(child, "_interrupt_requested"):
                     child._interrupt_requested = True
-            except Exception:
-                pass
 
-            is_timeout = isinstance(_timeout_exc, (FuturesTimeoutError, TimeoutError))
             duration = round(time.monotonic() - child_start, 2)
             logger.warning(
                 "Subagent %d %s after %.1fs",
@@ -2009,6 +2008,17 @@ def _run_single_child(
             else:
                 _err = str(_timeout_exc)
 
+            cleanup_request = (
+                {"task_index": task_index, "fn": _cleanup_child}
+                if is_timeout
+                else None
+            )
+            if cleanup_request is not None and not defer_cleanup:
+                from tools.async_delegation import _schedule_cleanup_requests
+
+                _schedule_cleanup_requests("", [cleanup_request])
+                cleanup_request = None
+
             return {
                 "task_index": task_index,
                 "status": "timeout" if is_timeout else "error",
@@ -2017,6 +2027,8 @@ def _run_single_child(
                 "exit_reason": "timeout" if is_timeout else "error",
                 "api_calls": child_api_calls,
                 "duration_seconds": duration,
+                "cleanup_requested": is_timeout,
+                "_cleanup_request": cleanup_request,
                 "_child_role": getattr(child, "_delegate_role", None),
                 "diagnostic_path": diagnostic_path,
             }
@@ -2524,7 +2536,13 @@ def delegate_task(
         if n_tasks == 1:
             # Single task -- run directly (no thread pool overhead)
             _i, _t, child = children[0]
-            result = _run_single_child(_i, _t["goal"], child, parent_agent)
+            result = _run_single_child(
+                _i,
+                _t["goal"],
+                child,
+                parent_agent,
+                defer_cleanup=background,
+            )
             results.append(result)
         else:
             # Batch -- run in parallel with per-task progress lines
@@ -2544,6 +2562,7 @@ def delegate_task(
                         goal=t["goal"],
                         child=child,
                         parent_agent=parent_agent,
+                        defer_cleanup=background,
                     )
                     futures[future] = i
 
@@ -2697,7 +2716,11 @@ def delegate_task(
         # closed; we fold them into the parent in one pass alongside the
         # subagent_stop hook loop so we don't walk `results` twice.
         _children_cost_total = 0.0
+        _cleanup_requests: List[Dict[str, Any]] = []
         for entry in results:
+            cleanup_request = entry.pop("_cleanup_request", None)
+            if isinstance(cleanup_request, dict):
+                _cleanup_requests.append(cleanup_request)
             child_role = entry.pop("_child_role", None)
             child_cost = entry.pop("_child_cost_usd", 0.0)
             try:
@@ -2751,10 +2774,18 @@ def delegate_task(
 
         total_duration = round(time.monotonic() - overall_start, 2)
 
-        return {
+        combined_result = {
             "results": results,
             "total_duration_seconds": total_duration,
         }
+        if _cleanup_requests:
+            if background:
+                combined_result["_cleanup_requests"] = _cleanup_requests
+            else:
+                from tools.async_delegation import _schedule_cleanup_requests
+
+                _schedule_cleanup_requests("", _cleanup_requests)
+        return combined_result
 
     # ----- Background dispatch: run the WHOLE batch as one async unit -----
     # When background is true, the entire fan-out runs on the daemon executor

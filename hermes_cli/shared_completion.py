@@ -42,6 +42,8 @@ class CompletionEvent:
     claim_expires_at: Optional[float] = None
     user_visible_disposition: Optional[str] = None
     message_id: Optional[str] = None
+    cleanup_state: Optional[str] = None
+    cleanup_error_category: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,8 @@ class SharedCompletionManager:
             claim_expires_at=row.get("claim_expires_at"),
             user_visible_disposition=row.get("user_visible_disposition"),
             message_id=row.get("message_id"),
+            cleanup_state=row.get("cleanup_state"),
+            cleanup_error_category=row.get("cleanup_error_category"),
         )
 
     def enqueue(self, envelope: CompletionEnvelope) -> bool:
@@ -209,6 +213,24 @@ class SharedCompletionManager:
                     claim_id,
                     disposition=disposition,
                     message_id=message_id,
+                )
+            )
+        except Exception:
+            return False
+
+    def record_cleanup_state(
+        self,
+        completion_event_id: str,
+        cleanup_state: str,
+        *,
+        error_category: Optional[str] = None,
+    ) -> bool:
+        try:
+            return bool(
+                self.db.record_completion_cleanup_state(
+                    completion_event_id,
+                    cleanup_state,
+                    error_category=error_category,
                 )
             )
         except Exception:

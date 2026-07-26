@@ -266,6 +266,24 @@ class TestRunSingleChildTimeoutDump:
         assert "Diagnostic:" in result["error"]
         assert str(dump_path) in result["error"]
 
+    def test_blocking_interrupt_does_not_delay_timeout_result(self, hermes_home, monkeypatch):
+        child = _StubChild(api_call_count=1, hang_seconds=10.0)
+        cleanup_gate = threading.Event()
+
+        def blocking_interrupt():
+            cleanup_gate.wait(timeout=5)
+
+        child.interrupt = blocking_interrupt
+        started = time.monotonic()
+        result = self._invoke_with_short_timeout(child, monkeypatch)
+        elapsed = time.monotonic() - started
+
+        assert result["status"] == "timeout"
+        assert result["cleanup_requested"] is True
+        assert elapsed < 1.0
+        cleanup_gate.set()
+        child._hang.set()
+
     def test_nonzero_api_calls_skips_dump_and_uses_old_message(self, hermes_home, monkeypatch):
         child = _StubChild(api_call_count=5, hang_seconds=10.0)
         result = self._invoke_with_short_timeout(child, monkeypatch)
