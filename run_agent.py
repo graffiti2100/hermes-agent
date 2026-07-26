@@ -3058,6 +3058,12 @@ class AIAgent:
         """
         self._last_activity_ts = time.time()
         self._last_activity_desc = desc
+        try:
+            from agent.shadow_activity import record_agent_activity
+
+            record_agent_activity(self, "transport_activity", phase="runtime_activity")
+        except Exception:
+            pass
         if os.environ.get("HERMES_KANBAN_TASK"):
             try:
                 from tools.kanban_tools import heartbeat_current_worker_from_env
@@ -4678,6 +4684,12 @@ class AIAgent:
 
     def _fire_stream_delta(self, text: str) -> None:
         """Fire all registered stream delta callbacks (display + TTS)."""
+        try:
+            from agent.shadow_activity import record_agent_activity
+
+            record_agent_activity(self, "text_delta", has_payload=bool(text))
+        except Exception:
+            pass
         # If a tool iteration set the break flag, prepend a single paragraph
         # break before the first real text delta.  This prevents the original
         # problem (text concatenation across tool boundaries) without stacking
@@ -4731,6 +4743,12 @@ class AIAgent:
 
     def _fire_reasoning_delta(self, text: str) -> None:
         """Fire reasoning callback if registered."""
+        try:
+            from agent.shadow_activity import record_agent_activity
+
+            record_agent_activity(self, "reasoning_delta", has_payload=bool(text))
+        except Exception:
+            pass
         cb = self.reasoning_callback
         if cb is not None:
             try:
@@ -4746,6 +4764,12 @@ class AIAgent:
         or status line so the user isn't staring at a frozen screen while a
         large tool payload (e.g. a 45 KB write_file) is being generated.
         """
+        try:
+            from agent.shadow_activity import record_agent_activity
+
+            record_agent_activity(self, "tool_call", has_payload=bool(tool_name))
+        except Exception:
+            pass
         cb = self.tool_gen_callback
         if cb is not None:
             try:

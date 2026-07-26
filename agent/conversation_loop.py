@@ -1181,6 +1181,13 @@ def run_conversation(
         api_kwargs = None  # Guard against UnboundLocalError in except handler
         api_request_id = f"{turn_id}:api:{api_call_count}"
         agent._current_api_request_id = api_request_id
+        try:
+            from agent.shadow_activity import bind_agent_activity_tracker
+
+            bind_agent_activity_tracker(agent, attempt_id=api_request_id)
+        except Exception:
+            # Shadow instrumentation cannot change request execution.
+            pass
         _pressure_dispatch_count = 0
         _legacy_pressure_reason = _pre_api_legacy_reason
 
@@ -1736,6 +1743,19 @@ def run_conversation(
                                 f"{int(sleep_end - time.time())}s remaining"
                             )
                     continue  # Retry the API call
+
+                try:
+                    from agent.shadow_activity import record_agent_activity
+
+                    record_agent_activity(
+                        agent,
+                        "terminal_response",
+                        event_id=f"{api_request_id}:terminal",
+                        has_payload=True,
+                        phase="model_response",
+                    )
+                except Exception:
+                    pass
 
                 # Check finish_reason before proceeding
                 if agent.api_mode == "codex_responses":
@@ -4893,7 +4913,36 @@ def run_conversation(
                     except Exception:
                         pass
 
-                agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+                _tool_message_start = len(messages)
+                agent._execute_tool_calls(
+                    assistant_message,
+                    messages,
+                    effective_task_id,
+                    api_call_count,
+                )
+                try:
+                    from agent.shadow_activity import record_agent_activity
+
+                    for _tool_index, _tool_message in enumerate(
+                        messages[_tool_message_start:]
+                    ):
+                        if (
+                            isinstance(_tool_message, dict)
+                            and _tool_message.get("role") == "tool"
+                        ):
+                            _tool_event_id = (
+                                _tool_message.get("tool_call_id")
+                                or f"{api_request_id}:tool-result:{_tool_index}"
+                            )
+                            record_agent_activity(
+                                agent,
+                                "tool_result",
+                                event_id=str(_tool_event_id),
+                                has_payload=True,
+                                phase="tool_result_accepted",
+                            )
+                except Exception:
+                    pass
 
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision

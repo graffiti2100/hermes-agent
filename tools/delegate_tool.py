@@ -1345,6 +1345,11 @@ def _build_child_agent(
     child._parent_subagent_id = parent_subagent_id
     child._subagent_goal = goal
     child._parent_turn_id = getattr(parent_agent, "_current_turn_id", "") or ""
+    # Generic shadow-activity adapter metadata. The common classifier does not
+    # import delegation code; foreground and background agents use one API.
+    child._activity_execution_class = "background_child"
+    child._activity_producer_kind = "async_delegation"
+    child._activity_work_id = subagent_id
     # Stable sidebar marker: delegate subagent sessions must stay out of
     # session pickers even when a parent delete orphans them (parent_session_id
     # → NULL). Mirrors /branch's ``_branched_from`` pattern — see

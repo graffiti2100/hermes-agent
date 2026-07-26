@@ -547,6 +547,13 @@ def init_agent(
     agent._last_activity_desc: str = "initializing"
     agent._current_tool: str | None = None
     agent._api_call_count: int = 0
+    # Shadow-only semantic activity identity. Foreground and background agents
+    # share the same tracker API; adapters only change these opaque metadata
+    # fields. No timeout or watchdog policy is attached here.
+    agent._activity_execution_class = "foreground_turn"
+    agent._activity_producer_kind = "model_transport"
+    agent._activity_work_id = None
+    agent._shadow_activity_tracker = None
     # Opt-out flag for the between-turns MCP tool refresh (build_turn_context).
     # Set on internal forks (e.g. background_review) that must keep ``tools[]``
     # byte-identical to a parent for provider cache parity.

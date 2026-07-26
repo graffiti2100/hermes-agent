@@ -2438,6 +2438,17 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                             entry["function"]["name"] = tc_delta.function.name
                         if tc_delta.function.arguments:
                             entry["function"]["arguments"] += tc_delta.function.arguments
+                            try:
+                                from agent.shadow_activity import record_agent_activity
+
+                                record_agent_activity(
+                                    agent,
+                                    "tool_arguments",
+                                    has_payload=True,
+                                    phase="tool_arguments_streaming",
+                                )
+                            except Exception:
+                                pass
                     extra = getattr(tc_delta, "extra_content", None)
                     if extra is None and hasattr(tc_delta, "model_extra"):
                         extra = (tc_delta.model_extra if isinstance(tc_delta.model_extra, dict) else {}).get("extra_content")
