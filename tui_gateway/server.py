@@ -5070,6 +5070,130 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     return True
 
 
+def _get_session_inbox_manager():
+    """Return the durable completion facade for the active profile DB."""
+    try:
+        from hermes_cli.shared_completion import SharedCompletionManager
+
+        db = _get_db()
+        return SharedCompletionManager(db) if db is not None else None
+    except Exception:
+        return None
+
+
+def _finalize_active_session_inbox(session: dict) -> bool:
+    """Ack the active completion only after its assistant reply is durable."""
+    context = session.get("_active_session_inbox")
+    if not isinstance(context, dict):
+        return False
+    manager = context.get("manager")
+    claim = context.get("claim")
+    current_session_id = str(session.get("session_key") or "")
+    if manager is None or claim is None or not current_session_id:
+        return False
+    try:
+        from hermes_cli.session_inbox import (
+            finalize_inbox_delivery,
+            find_committed_inbox_message,
+        )
+
+        message_id = find_committed_inbox_message(
+            manager,
+            current_session_id=current_session_id,
+            event=claim.event,
+        )
+        if not message_id:
+            return False
+        if not finalize_inbox_delivery(
+            manager,
+            claim,
+            committed=True,
+            message_id=message_id,
+        ):
+            return False
+        if session.get("_active_session_inbox") is context:
+            session.pop("_active_session_inbox", None)
+        return True
+    except Exception:
+        logger.debug("Session inbox finalization failed", exc_info=True)
+        return False
+
+
+def _drain_session_inbox(rid: str, sid: str, session: dict) -> bool:
+    """Claim and dispatch one exact-origin durable completion when idle.
+
+    Real user prompts retain priority because this helper never claims while the
+    session is running.  A committed completion discovered during restart is
+    dispositioned and acknowledged without invoking the model again.
+    """
+    with session["history_lock"]:
+        if session.get("running") or session.get("_finalized"):
+            return False
+    manager = _get_session_inbox_manager()
+    current_session_id = str(session.get("session_key") or "")
+    if manager is None or not current_session_id:
+        return False
+    try:
+        from hermes_cli.session_inbox import (
+            build_inbox_completion_prompt,
+            claim_inbox_candidate,
+            finalize_inbox_delivery,
+            find_committed_inbox_message,
+            list_session_inbox_candidates,
+        )
+
+        candidates = list_session_inbox_candidates(
+            manager,
+            current_session_id=current_session_id,
+            limit=20,
+        )
+        for candidate in candidates:
+            with session["history_lock"]:
+                if session.get("running") or session.get("_finalized"):
+                    return False
+                claim = claim_inbox_candidate(
+                    manager,
+                    candidate,
+                    current_session_id=current_session_id,
+                    claimant_id=f"tui:{sid}",
+                    lease_seconds=3600.0,
+                )
+                if claim is None:
+                    continue
+                committed_message_id = find_committed_inbox_message(
+                    manager,
+                    current_session_id=current_session_id,
+                    event=claim.event,
+                )
+                if committed_message_id:
+                    if finalize_inbox_delivery(
+                        manager,
+                        claim,
+                        committed=True,
+                        message_id=committed_message_id,
+                    ):
+                        return True
+                    continue
+                session["running"] = True
+                session["_active_session_inbox"] = {
+                    "claim": claim,
+                    "manager": manager,
+                }
+                prompt = build_inbox_completion_prompt(claim.event)
+            try:
+                _run_prompt_submit(rid, sid, session, prompt)
+                return True
+            except Exception:
+                with session["history_lock"]:
+                    session["running"] = False
+                    session.pop("_active_session_inbox", None)
+                logger.exception("Session inbox dispatch failed")
+                return False
+    except Exception:
+        logger.debug("Session inbox drain failed", exc_info=True)
+    return False
+
+
 def _inflight_snapshot(session: dict) -> dict | None:
     turn = session.get("inflight_turn")
     if not isinstance(turn, dict):
@@ -8772,7 +8896,24 @@ def _notification_poller_loop(
     from tools.process_registry import process_registry, format_process_notification
 
     _emitted = set()  # dedup re-queued events so same completion isn't emitted 50 times while session is busy
+    inbox_manager = _get_session_inbox_manager()
+    if inbox_manager is not None:
+        try:
+            from hermes_cli.session_inbox import orphan_deleted_session_inboxes
+
+            orphan_deleted_session_inboxes(
+                inbox_manager,
+                claimant_id=f"tui-orphan-reaper:{sid}",
+                limit=100,
+            )
+        except Exception:
+            logger.debug("Session inbox orphan scan failed", exc_info=True)
     while not stop_event.is_set() and not session.get("_finalized"):
+        _drain_session_inbox(
+            f"__inbox__{int(time.time() * 1000)}",
+            sid,
+            session,
+        )
         for timer_evt, timer_text in _recover_due_timer_events(session):
             _dedup_key = _notification_event_dedup_key(timer_evt)
             if _dedup_key not in _emitted:
@@ -9213,6 +9354,15 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 )
             _emit("message.complete", sid, payload)
 
+            if session.get("_active_session_inbox"):
+                if status == "complete":
+                    _finalize_active_session_inbox(session)
+                else:
+                    # Keep the durable event claimed until its lease expires;
+                    # a later replay may retry it, but a failed parent turn is
+                    # never acknowledged as user-visible delivery.
+                    session.pop("_active_session_inbox", None)
+
             if continuation_ctx:
                 manager = _get_continuation_lease_manager()
                 if manager is not None:
@@ -9401,6 +9551,12 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 with session["history_lock"]:
                     session["post_turn_compacting"] = False
                     session["running"] = False
+            return
+
+        # Durable async-subagent completions are independent of ordinary
+        # process notifications. Drain them only after real user input and
+        # before lower-priority automatic continuations.
+        if _drain_session_inbox(rid, sid, session):
             return
 
         # Persist at most one background continuation while busy, and only

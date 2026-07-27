@@ -14932,49 +14932,171 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if parsed.get("thread_id"):
             evt["thread_id"] = parsed["thread_id"]
 
+    async def _drain_durable_session_inboxes(self, *, limit: int = 20) -> int:
+        """Route exact-origin async completions from the durable ledger.
+
+        Idle/live sessions may process one synthetic result turn. Busy sessions
+        rely on the platform adapter's normal pending-message queue. Ended
+        sessions remain pending inbox-only and are never resurrected.
+        """
+        db = getattr(self, "_session_db", None)
+        if db is None:
+            return 0
+        try:
+            from hermes_cli.session_inbox import (
+                InboxCandidate,
+                build_inbox_completion_prompt,
+                claim_inbox_candidate,
+                finalize_inbox_delivery,
+                find_committed_inbox_message,
+                orphan_deleted_session_inboxes,
+            )
+            from hermes_cli.shared_completion import SharedCompletionManager
+
+            manager = SharedCompletionManager(db)
+            orphan_deleted_session_inboxes(
+                manager,
+                claimant_id="gateway-orphan-reaper",
+                limit=limit,
+            )
+            handled = 0
+            for completion in manager.list_pending(limit=limit):
+                envelope = completion.envelope
+                if envelope.delivery_mode != "session_inbox":
+                    continue
+                tip_session_id = str(
+                    db.get_compression_tip(envelope.origin_session_id)
+                    or envelope.origin_session_id
+                )
+                row = db.get_session(tip_session_id)
+                if not row or row.get("ended_at") is not None:
+                    continue
+                source = self._build_process_event_source(
+                    {
+                        "platform": row.get("source") or "",
+                        "chat_id": row.get("chat_id") or "",
+                        "chat_type": row.get("chat_type") or "",
+                        "thread_id": row.get("thread_id") or "",
+                        "user_id": row.get("user_id") or "",
+                    }
+                )
+                if source is None or not source.chat_id:
+                    continue
+                adapter = next(
+                    (
+                        candidate
+                        for platform, candidate in self.adapters.items()
+                        if platform == source.platform
+                        or getattr(platform, "value", platform)
+                        == getattr(source.platform, "value", source.platform)
+                    ),
+                    None,
+                )
+                if adapter is None:
+                    continue
+                session_key = str(row.get("session_key") or "")
+                if not session_key:
+                    session_key = self._session_key_for_source(source)
+                candidate = InboxCandidate(
+                    event=completion,
+                    origin_tip_session_id=tip_session_id,
+                )
+                claim = claim_inbox_candidate(
+                    manager,
+                    candidate,
+                    current_session_id=tip_session_id,
+                    claimant_id=f"gateway:{session_key}",
+                    lease_seconds=3600.0,
+                )
+                if claim is None:
+                    continue
+                committed_message_id = find_committed_inbox_message(
+                    manager,
+                    current_session_id=tip_session_id,
+                    event=claim.event,
+                )
+                if committed_message_id:
+                    if finalize_inbox_delivery(
+                        manager,
+                        claim,
+                        committed=True,
+                        message_id=committed_message_id,
+                    ):
+                        handled += 1
+                    continue
+
+                async def _finalize_after_delivery(
+                    *,
+                    _claim=claim,
+                    _origin=envelope.origin_session_id,
+                    _manager=manager,
+                ) -> None:
+                    current_tip = str(
+                        db.get_compression_tip(_origin) or _origin
+                    )
+                    message_id = find_committed_inbox_message(
+                        _manager,
+                        current_session_id=current_tip,
+                        event=_claim.event,
+                    )
+                    if message_id:
+                        finalize_inbox_delivery(
+                            _manager,
+                            _claim,
+                            committed=True,
+                            message_id=message_id,
+                        )
+
+                if hasattr(adapter, "register_post_delivery_callback"):
+                    generation = None
+                    active = getattr(adapter, "_active_sessions", {}).get(session_key)
+                    if active is not None:
+                        generation = getattr(active, "_hermes_run_generation", None)
+                    adapter.register_post_delivery_callback(
+                        session_key,
+                        _finalize_after_delivery,
+                        generation=generation,
+                    )
+                synth_event = MessageEvent(
+                    text=build_inbox_completion_prompt(claim.event),
+                    message_type=MessageType.TEXT,
+                    source=source,
+                    internal=True,
+                    message_id=envelope.completion_event_id,
+                )
+                await adapter.handle_message(synth_event)
+                handled += 1
+            return handled
+        except Exception:
+            logger.debug("Durable session inbox drain failed", exc_info=True)
+            return 0
+
     async def _async_delegation_watcher(self, interval: float = 2.0) -> None:
-        """Drain async-delegation completions and inject them as new turns.
+        """Replay durable async-delegation inboxes and discard wake hints.
 
-        Background subagents (``delegate_task(background=true)``) run on the
-        async-delegation daemon executor — they have no per-process watcher
-        task, so their completion events would only be seen by the post-turn
-        queue drain. This watcher covers the IDLE case: when a background
-        subagent finishes while no agent turn is running, its result still
-        re-enters the originating session promptly.
-
-        Mirrors the CLI's idle ``process_loop`` drain. Stays silent when the
-        queue has nothing for us; ignores non-async event types (those are
-        handled by ``_run_process_watcher`` / the post-turn drain).
+        The completion ledger is authoritative for outcome, exact origin,
+        restart replay, claim, disposition, and acknowledgement. The shared
+        process queue merely wakes this loop and never supplies delivery truth.
         """
         await asyncio.sleep(3)  # let platforms finish connecting
         from tools.process_registry import process_registry as _pr
         while self._running:
             try:
-                # Peek the queue for async-delegation events. We must NOT
-                # consume watch/completion events here (other drains own them),
-                # so requeue anything that isn't ours.
+                await self._drain_durable_session_inboxes(limit=20)
+
+                # The process-wide queue is now only a wake hint for async
+                # delegation. Discard those hints after the durable scan; all
+                # outcome/routing/ack truth comes from the shared ledger.
                 requeue = []
-                async_events = []
                 while not _pr.completion_queue.empty():
                     try:
                         evt = _pr.completion_queue.get_nowait()
                     except Exception:
                         break
-                    if evt.get("type") == "async_delegation":
-                        async_events.append(evt)
-                    else:
+                    if evt.get("type") != "async_delegation":
                         requeue.append(evt)
                 for evt in requeue:
                     _pr.completion_queue.put(evt)
-                for evt in async_events:
-                    self._enrich_async_delegation_routing(evt)
-                    synth_text = _format_gateway_process_notification(evt)
-                    if not synth_text:
-                        continue
-                    try:
-                        await self._inject_watch_notification(synth_text, evt)
-                    except Exception as e:
-                        logger.error("Async delegation injection error: %s", e)
             except Exception as e:
                 logger.debug("Async delegation watcher error: %s", e)
             await asyncio.sleep(interval)

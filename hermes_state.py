@@ -5543,6 +5543,77 @@ class SessionDB:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def list_pending_completion_events(
+        self, *, now: Optional[float] = None, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        """List replayable session-inbox events without claiming them."""
+        current = float(time.time() if now is None else now)
+        capped = max(1, min(int(limit), 1000))
+        with self._lock:
+            cursor = self._conn.execute(
+                """SELECT * FROM completion_events
+                   WHERE delivery_mode = 'session_inbox'
+                     AND (delivery_state = 'pending'
+                          OR (delivery_state = 'claimed'
+                              AND COALESCE(claim_expires_at, 0) <= ?))
+                   ORDER BY created_at ASC, completion_event_id ASC
+                   LIMIT ?""",
+                (current, capped),
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def claim_completion_event(
+        self,
+        *,
+        completion_event_id: str,
+        origin_session_id: str,
+        origin_session_generation: str,
+        claimant_id: str,
+        claim_id: str,
+        lease_seconds: float = 30.0,
+        now: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Claim one exact session-inbox event, including expired-lease replay."""
+        current = float(time.time() if now is None else now)
+        lease_until = current + max(float(lease_seconds), 1.0)
+
+        def _do(conn):
+            changed = conn.execute(
+                """UPDATE completion_events
+                   SET delivery_state = 'claimed',
+                       claim_id = ?, claimant_id = ?, claimed_at = ?,
+                       claim_expires_at = ?,
+                       delivery_attempts = delivery_attempts + 1,
+                       updated_at = ?, last_error_category = NULL
+                   WHERE completion_event_id = ?
+                     AND delivery_mode = 'session_inbox'
+                     AND origin_session_id = ?
+                     AND origin_session_generation = ?
+                     AND (delivery_state = 'pending'
+                          OR (delivery_state = 'claimed'
+                              AND COALESCE(claim_expires_at, 0) <= ?))""",
+                (
+                    claim_id,
+                    claimant_id,
+                    current,
+                    lease_until,
+                    current,
+                    completion_event_id,
+                    origin_session_id,
+                    origin_session_generation,
+                    current,
+                ),
+            ).rowcount
+            if changed != 1:
+                return None
+            row = conn.execute(
+                "SELECT * FROM completion_events WHERE completion_event_id = ?",
+                (completion_event_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+        return self._execute_write(_do)
+
     def claim_next_completion_event(
         self, *, origin_session_id: str, origin_session_generation: str,
         claimant_id: str, claim_id: str, lease_seconds: float,

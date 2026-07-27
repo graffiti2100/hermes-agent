@@ -263,6 +263,39 @@ class SharedCompletionManager:
             logger.warning("completion lookup denied: %s", exc)
             return None
 
+    def list_pending(self, *, limit: int = 100) -> list[CompletionEvent]:
+        try:
+            rows = self.db.list_pending_completion_events(limit=limit)
+            return [event for row in rows if (event := self._from_row(row)) is not None]
+        except Exception as exc:
+            logger.warning("completion pending-list denied: %s", exc)
+            return []
+
+    def claim_exact(
+        self,
+        *,
+        completion_event_id: str,
+        origin_session_id: str,
+        origin_session_generation: str,
+        claimant_id: str,
+        lease_seconds: float = 300.0,
+    ) -> Optional[CompletionClaim]:
+        claim_id = f"completion_claim_{uuid.uuid4().hex}"
+        try:
+            row = self.db.claim_completion_event(
+                completion_event_id=completion_event_id,
+                origin_session_id=origin_session_id,
+                origin_session_generation=origin_session_generation,
+                claimant_id=claimant_id,
+                claim_id=claim_id,
+                lease_seconds=lease_seconds,
+            )
+            event = self._from_row(row)
+            return CompletionClaim(claim_id=claim_id, event=event) if event else None
+        except Exception as exc:
+            logger.warning("completion exact-claim denied: %s", exc)
+            return None
+
     def claim_next(
         self,
         *,
