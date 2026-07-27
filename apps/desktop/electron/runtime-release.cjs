@@ -32,6 +32,10 @@ function sha256File(filePath, { fsModule = fs } = {}) {
   return crypto.createHash('sha256').update(fsModule.readFileSync(filePath)).digest('hex')
 }
 
+function resolveBootstrapMarkerPath(hermesHome, { pathModule = path } = {}) {
+  return pathModule.join(hermesHome, SOURCE_DIRNAME, '.hermes-bootstrap-complete')
+}
+
 function resolveActiveReleaseRoot(hermesHome, {
   fsModule = fs,
   pathModule = path,
@@ -73,5 +77,6 @@ module.exports = {
   SOURCE_DIRNAME,
   readJsonWithRetry,
   resolveActiveReleaseRoot,
+  resolveBootstrapMarkerPath,
   sha256File
 }

@@ -56,7 +56,10 @@ const {
 } = require('./titlebar-overlay-width.cjs')
 const { readDirForIpc } = require('./fs-read-dir.cjs')
 const { readLiveUpdateMarker } = require('./update-marker.cjs')
-const { resolveActiveReleaseRoot } = require('./runtime-release.cjs')
+const {
+  resolveActiveReleaseRoot,
+  resolveBootstrapMarkerPath
+} = require('./runtime-release.cjs')
 const {
   resolveUnpackedRelease,
   decideRelaunchOutcome,
@@ -356,18 +359,10 @@ const ACTIVE_HERMES_ROOT = resolveActiveReleaseRoot(HERMES_HOME) || LEGACY_HERME
 // The Phase 2 release artifact contains source only. Reuse the established
 // Desktop venv while both Desktop and Gateway move to the same immutable code.
 const VENV_ROOT = path.join(LEGACY_HERMES_ROOT, 'venv')
-// BOOTSTRAP_COMPLETE_MARKER — written by the first-launch bootstrap runner
-// (Phase 1D) after install.ps1 has completed all stages and the user has
-// finished initial configuration. Presence of this marker means the install
-// is in a known-good state and we can skip the bootstrap flow on subsequent
-// boots, going straight to `resolveHermesBackend()`. Missing or stale marker
-// means we re-run the bootstrap; install.ps1's stages are idempotent so a
-// re-run on an already-good install just discovers everything in place.
-//
-// We deliberately put the marker INSIDE ACTIVE_HERMES_ROOT (not alongside)
-// so that deleting the checkout to start fresh also deletes the marker --
-// avoids the confusing "marker exists but checkout is gone" state.
-const BOOTSTRAP_COMPLETE_MARKER = path.join(ACTIVE_HERMES_ROOT, '.hermes-bootstrap-complete')
+// The bootstrap marker is mutable installation state, not release content. It
+// remains next to the established mutable venv so switching immutable source
+// releases cannot make an installed Desktop look uninstalled.
+const BOOTSTRAP_COMPLETE_MARKER = resolveBootstrapMarkerPath(HERMES_HOME)
 const BOOTSTRAP_MARKER_SCHEMA_VERSION = 1
 
 const DESKTOP_CONNECTION_CONFIG_PATH = path.join(app.getPath('userData'), 'connection.json')

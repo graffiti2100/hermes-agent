@@ -7,7 +7,10 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 
-const { resolveActiveReleaseRoot } = require('./runtime-release.cjs')
+const {
+  resolveActiveReleaseRoot,
+  resolveBootstrapMarkerPath
+} = require('./runtime-release.cjs')
 
 function makeRelease(home, releaseId = 'aaaaaaaaaaaa') {
   const release = path.join(home, 'releases', releaseId)
@@ -28,6 +31,17 @@ function makeRelease(home, releaseId = 'aaaaaaaaaaaa') {
 test('missing release pointer preserves the legacy startup fallback', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-release-'))
   assert.equal(resolveActiveReleaseRoot(home), null)
+})
+
+test('bootstrap marker remains in mutable install when release pointer changes', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-release-'))
+  const markerBefore = resolveBootstrapMarkerPath(home)
+  makeRelease(home)
+  fs.writeFileSync(path.join(home, 'current-release.json'), JSON.stringify({ release_id: 'aaaaaaaaaaaa' }))
+  const markerAfter = resolveBootstrapMarkerPath(home)
+  assert.equal(markerBefore, path.join(home, 'hermes-agent', '.hermes-bootstrap-complete'))
+  assert.equal(markerAfter, markerBefore)
+  assert.equal(markerAfter.includes(`${path.sep}releases${path.sep}`), false)
 })
 
 test('verified pointer resolves immutable release source', () => {
