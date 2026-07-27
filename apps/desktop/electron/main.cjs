@@ -56,6 +56,7 @@ const {
 } = require('./titlebar-overlay-width.cjs')
 const { readDirForIpc } = require('./fs-read-dir.cjs')
 const { readLiveUpdateMarker } = require('./update-marker.cjs')
+const { resolveActiveReleaseRoot } = require('./runtime-release.cjs')
 const {
   resolveUnpackedRelease,
   decideRelaunchOutcome,
@@ -345,12 +346,16 @@ function pathWithHermesManagedNode(...entries) {
   return [...hermesManagedNodePathEntries(), ...entries, process.env.PATH].filter(Boolean).join(path.delimiter)
 }
 
-// ACTIVE_HERMES_ROOT — the canonical mutable Hermes install. Same path
-// install.ps1 / install.sh use, so a desktop-only user and a CLI-only user end
-// up with identical layouts and can share one install.
-const ACTIVE_HERMES_ROOT = path.join(HERMES_HOME, 'hermes-agent')
-// VENV_ROOT — venv lives inside the repo, exactly like install.ps1 does it.
-const VENV_ROOT = path.join(ACTIVE_HERMES_ROOT, 'venv')
+// ACTIVE_HERMES_ROOT is the immutable source selected by the atomic runtime
+// release pointer. Until the first release cutover, preserve the legacy
+// mutable install as a bootstrap fallback. Once a pointer exists, an invalid
+// release fails closed in resolveActiveReleaseRoot() rather than silently
+// loading mixed or stale source.
+const LEGACY_HERMES_ROOT = path.join(HERMES_HOME, 'hermes-agent')
+const ACTIVE_HERMES_ROOT = resolveActiveReleaseRoot(HERMES_HOME) || LEGACY_HERMES_ROOT
+// The Phase 2 release artifact contains source only. Reuse the established
+// Desktop venv while both Desktop and Gateway move to the same immutable code.
+const VENV_ROOT = path.join(LEGACY_HERMES_ROOT, 'venv')
 // BOOTSTRAP_COMPLETE_MARKER — written by the first-launch bootstrap runner
 // (Phase 1D) after install.ps1 has completed all stages and the user has
 // finished initial configuration. Presence of this marker means the install
