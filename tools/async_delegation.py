@@ -195,6 +195,25 @@ def _new_delegation_id() -> str:
     return f"deleg_{uuid.uuid4().hex[:8]}"
 
 
+def _current_origin_session_id() -> str:
+    """Return the request-scoped API origin that child builds cannot clobber.
+
+    ``set_current_session_id(child.session_id)`` rewrites HERMES_SESSION_ID
+    during child construction.  API requests separately bind their raw session
+    id as ``chat_id``; that binding is task-local and untouched by child
+    initialization.  Push-platform chat ids are not session ids, so they fail
+    closed here.
+    """
+    try:
+        from gateway.session_context import get_session_env
+
+        if get_session_env("HERMES_SESSION_PLATFORM", "") != "api_server":
+            return ""
+        return get_session_env("HERMES_SESSION_CHAT_ID", "") or ""
+    except Exception:
+        return ""
+
+
 def _prune_completed_locked() -> None:
     """Drop the oldest completed records beyond the retention cap.
 
