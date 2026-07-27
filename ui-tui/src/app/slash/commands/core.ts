@@ -180,16 +180,20 @@ export const coreCommands: SlashCommand[] = [
     help: 'start a new session',
     name: 'clear',
     run: (arg, ctx, cmd) => {
-      if (ctx.session.guardBusySessionSwitch('switch sessions')) {
+      const isNew = cmd.startsWith('/new')
+      if (!isNew && ctx.session.guardBusySessionSwitch('switch sessions')) {
         return
       }
 
-      const isNew = cmd.startsWith('/new')
       const requestedTitle = isNew ? arg.trim() : ''
 
       const commit = () => {
         patchUiState({ status: 'forging session…' })
-        ctx.session.newSession(isNew ? 'new session started' : undefined, requestedTitle || undefined)
+        if (isNew) {
+          ctx.session.newLiveSession('new session started', requestedTitle || undefined)
+        } else {
+          ctx.session.newSession()
+        }
       }
 
       if (NO_CONFIRM_DESTRUCTIVE) {
@@ -200,8 +204,10 @@ export const coreCommands: SlashCommand[] = [
         confirm: {
           cancelLabel: 'No, keep going',
           confirmLabel: isNew ? 'Yes, start a new session' : 'Yes, clear the session',
-          danger: true,
-          detail: 'This ends the current conversation and clears the transcript.',
+          danger: !isNew,
+          detail: isNew
+            ? 'This starts an independent live session and leaves the current conversation available.'
+            : 'This ends the current conversation and clears the transcript.',
           onConfirm: commit,
           title: isNew ? 'Start a new session?' : 'Clear the current session?'
         }

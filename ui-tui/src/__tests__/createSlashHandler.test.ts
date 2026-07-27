@@ -348,14 +348,38 @@ describe('createSlashHandler', () => {
     })
   })
 
-  it('passes /new <title> through to the session lifecycle', () => {
+  it('passes /new <title> through to the independent live-session lifecycle', () => {
     const ctx = buildCtx()
 
     createSlashHandler(ctx)('/new sprint planning')
     getOverlayState().confirm?.onConfirm()
 
-    expect(ctx.session.newSession).toHaveBeenCalledWith('new session started', 'sprint planning')
+    expect(ctx.session.newLiveSession).toHaveBeenCalledWith('new session started', 'sprint planning')
+    expect(ctx.session.newSession).not.toHaveBeenCalled()
     expect(ctx.gateway.rpc).not.toHaveBeenCalled()
+  })
+
+  it('allows /new while the current session is busy', () => {
+    const guard = vi.fn(() => true)
+    const ctx = buildCtx({ session: { ...buildSession(), guardBusySessionSwitch: guard } })
+
+    createSlashHandler(ctx)('/new independent work')
+    getOverlayState().confirm?.onConfirm()
+
+    expect(guard).not.toHaveBeenCalled()
+    expect(ctx.session.newLiveSession).toHaveBeenCalledWith('new session started', 'independent work')
+  })
+
+  it('keeps /clear destructive and guarded by current-session busy state', () => {
+    const guard = vi.fn(() => false)
+    const ctx = buildCtx({ session: { ...buildSession(), guardBusySessionSwitch: guard } })
+
+    createSlashHandler(ctx)('/clear')
+    getOverlayState().confirm?.onConfirm()
+
+    expect(guard).toHaveBeenCalledWith('switch sessions')
+    expect(ctx.session.newSession).toHaveBeenCalledWith()
+    expect(ctx.session.newLiveSession).not.toHaveBeenCalled()
   })
 
   it('keeps visible scrollback when branching a TUI session', async () => {

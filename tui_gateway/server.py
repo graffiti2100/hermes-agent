@@ -2883,6 +2883,167 @@ def _compress_session_history(
     return len(history) - len(compressed), usage
 
 
+def _active_todo_count(agent: Any) -> int:
+    """Return the number of structured Todo items that still require work."""
+    store = getattr(agent, "_todo_store", None)
+    if store is None or not hasattr(store, "read"):
+        return 0
+    items = store.read()
+    if not isinstance(items, list):
+        return 0
+    return sum(
+        1
+        for item in items
+        if isinstance(item, dict)
+        and str(item.get("status") or "").strip().lower()
+        in {"pending", "in_progress"}
+    )
+
+
+def _should_start_post_turn_compaction(
+    session: dict,
+    *,
+    result: dict,
+    goal_followup: str | None,
+) -> tuple[bool, str, int]:
+    """Return whether a delivered Desktop/TUI turn should compact now.
+
+    This gate reuses the canonical rough request estimator and compressor
+    threshold. It reads structured continuation state only; response prose is
+    never parsed for a next-step signal.
+    """
+    status = str(result.get("status") or "")
+    final_response = result.get("final_response")
+    if (
+        status != "complete"
+        or not isinstance(final_response, str)
+        or not final_response.strip()
+    ):
+        return False, "skip_abnormal_turn", 0
+
+    agent = session.get("agent")
+    if agent is None or not bool(getattr(agent, "compression_enabled", False)):
+        return False, "skip_compression_disabled", 0
+
+    try:
+        active_todos = _active_todo_count(agent)
+    except Exception:
+        return False, "skip_followup_state_error", 0
+    has_goal_followup = isinstance(goal_followup, str) and bool(goal_followup.strip())
+    if not active_todos and not has_goal_followup:
+        return False, "skip_no_followup", 0
+
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is None or not hasattr(compressor, "should_compress"):
+        return False, "skip_compression_unavailable", 0
+
+    try:
+        from agent.model_metadata import estimate_request_tokens_rough
+
+        with session["history_lock"]:
+            history = list(session.get("history", []))
+        if len(history) < 4:
+            return False, "skip_history_too_short", 0
+        rough_tokens = estimate_request_tokens_rough(
+            history,
+            system_prompt=getattr(agent, "_cached_system_prompt", "") or "",
+            tools=getattr(agent, "tools", None) or None,
+        )
+        if not compressor.should_compress(rough_tokens):
+            return False, "skip_below_threshold", rough_tokens
+    except Exception:
+        return False, "skip_pressure_error", 0
+
+    reason = "eligible_active_todo" if active_todos else "eligible_goal_followup"
+    return True, reason, rough_tokens
+
+
+def _run_post_turn_opportunistic_compaction(
+    sid: str,
+    session: dict,
+    *,
+    result: dict,
+    goal_followup: str | None,
+) -> None:
+    """Compact an eligible delivered turn without changing its visible result."""
+    eligible, reason, rough_tokens = _should_start_post_turn_compaction(
+        session,
+        result=result,
+        goal_followup=goal_followup,
+    )
+    agent = session.get("agent")
+    compressor = getattr(agent, "context_compressor", None)
+    threshold_tokens = int(getattr(compressor, "threshold_tokens", 0) or 0)
+    try:
+        active_todos = _active_todo_count(agent) if agent is not None else 0
+    except Exception:
+        active_todos = 0
+    has_goal_followup = isinstance(goal_followup, str) and bool(goal_followup.strip())
+
+    logger.info(
+        "Post-turn compaction decision: sid=%s reason=%s rough_tokens=%s "
+        "threshold_tokens=%s active_todos=%s goal_followup=%s",
+        sid,
+        reason,
+        rough_tokens,
+        threshold_tokens,
+        active_todos,
+        has_goal_followup,
+    )
+    if not eligible:
+        return
+
+    from agent.conversation_compression import COMPACTION_STATUS
+
+    started_at = time.perf_counter()
+    old_session_key = str(session.get("session_key") or "")
+    _status_update(sid, "lifecycle", COMPACTION_STATUS)
+    try:
+        removed, _usage = _compress_session_history(
+            session,
+            approx_tokens=rough_tokens,
+        )
+        _sync_session_key_after_compress(
+            sid,
+            session,
+            clear_pending_title=False,
+            restart_slash_worker=True,
+        )
+        new_session_key = str(session.get("session_key") or "")
+        logger.info(
+            "Post-turn compaction complete: sid=%s reason=%s rough_tokens=%s "
+            "threshold_tokens=%s active_todos=%s goal_followup=%s "
+            "queued_prompt=%s removed_messages=%s rotated_session=%s elapsed_seconds=%.3f",
+            sid,
+            reason,
+            rough_tokens,
+            threshold_tokens,
+            active_todos,
+            has_goal_followup,
+            bool(session.get("queued_prompt")),
+            removed,
+            new_session_key != old_session_key,
+            time.perf_counter() - started_at,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Post-turn compaction failed: sid=%s reason=%s rough_tokens=%s "
+            "error_type=%s elapsed_seconds=%.3f",
+            sid,
+            reason,
+            rough_tokens,
+            type(exc).__name__,
+            time.perf_counter() - started_at,
+        )
+        _status_update(
+            sid,
+            "lifecycle",
+            "Context compaction failed; continuing with the original conversation.",
+        )
+    finally:
+        _status_update(sid, "status", "ready")
+
+
 def _sync_session_key_after_compress(
     sid: str,
     session: dict,
@@ -4857,6 +5018,28 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any)
     _enqueue_prompt(session, text, transport)
     session["last_active"] = time.time()
     return _ok(rid, {"status": "queued"})
+
+
+def _finish_turn_and_claim_queued_prompt(session: dict) -> dict | None:
+    """Atomically release a turn or claim its oldest queued follow-up.
+
+    Keeping ``running`` true while claiming closes the small FIFO race where a
+    later prompt could start after the maintenance barrier was cleared but
+    before the earlier queued prompt was drained.
+    """
+    with session["history_lock"]:
+        queued = session.get("queued_prompt")
+        if queued:
+            session["queued_prompt"] = None
+            session["running"] = True
+            if queued.get("transport") is not None:
+                session["transport"] = queued["transport"]
+        else:
+            session["post_turn_compacting"] = False
+            session["running"] = False
+        session["last_active"] = time.time()
+        _clear_inflight_turn(session)
+    return queued
 
 
 def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
@@ -7753,6 +7936,16 @@ def _(rid, params: dict) -> dict:
 @method("session.close")
 def _(rid, params: dict) -> dict:
     sid = params.get("session_id", "")
+    # A delivered report may still be compacting on its turn thread. Closing
+    # the same session here would race agent.close()/finalize against context
+    # rotation. /new uses session.create independently; destructive /clear may
+    # be retried once this short maintenance window finishes.
+    with _sessions_lock:
+        live_session = _sessions.get(sid)
+    if live_session is not None:
+        with live_session["history_lock"]:
+            if live_session.get("post_turn_compacting"):
+                return _err(rid, 4009, "session compaction in progress")
     # Serialize against the WS-orphan reaper (which also pops under
     # _session_resume_lock) so a disconnect-reap and an explicit close can't
     # both tear the same session down. _close_session_by_id is the single
@@ -8153,6 +8346,16 @@ def _(rid, params: dict) -> dict:
     if (t := current_transport()) is not None:
         session["transport"] = t
     with session["history_lock"]:
+        if session.get("post_turn_compacting"):
+            # The final report is already delivered. This is maintenance, not
+            # a live agent turn, so queue without interrupting or steering the
+            # compressor.
+            _enqueue_prompt(session, text, t or session.get("transport"))
+            session["last_active"] = time.time()
+            return _ok(
+                rid,
+                {"status": "queued", "reason": "post_turn_compaction"},
+            )
         if session.get("running"):
             # Don't reject a mid-turn prompt — queue it (and, by default,
             # interrupt the live turn) so it runs as the next turn. See
@@ -8730,6 +8933,10 @@ def _start_notification_poller(sid: str, session: dict) -> threading.Event:
 
 def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
     with session["history_lock"]:
+        # A queued post-compaction turn is now genuinely starting. Clear the
+        # maintenance barrier only after taking ownership under the same lock,
+        # so a later submit cannot steer into the handoff gap.
+        session["post_turn_compacting"] = False
         history = list(session["history"])
         history_version = int(session.get("history_version", 0))
         images = list(session.get("attached_images", []))
@@ -8749,6 +8956,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
         session_tokens = []
         home_token = None  # per-turn HERMES_HOME override for a resumed remote profile
         goal_followup = None  # set by the post-turn goal hook below
+        queued_after_turn = None  # atomically claimed before releasing running
         continuation_ctx = dict(session.get("_active_continuation") or {})
         try:
             from tools.approval import (
@@ -8994,6 +9202,15 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 payload["rendered"] = rendered
             with session["history_lock"]:
                 _clear_inflight_turn(session)
+                # Install the admission barrier before delivery. A follow-up
+                # can arrive immediately after message.complete; it must queue
+                # rather than steer/interrupt while post-turn hooks decide
+                # whether the delivered transcript needs compaction.
+                session["post_turn_compacting"] = bool(
+                    status == "complete"
+                    and isinstance(raw, str)
+                    and raw.strip()
+                )
             _emit("message.complete", sid, payload)
 
             if continuation_ctx:
@@ -9132,6 +9349,14 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                     logger.warning("voice TTS skipped: hermes_cli.voice unavailable")
                 except Exception as e:
                     logger.warning("voice TTS dispatch failed: %s", e)
+
+            if session.get("post_turn_compacting"):
+                _run_post_turn_opportunistic_compaction(
+                    sid,
+                    session,
+                    result={"status": status, "final_response": raw},
+                    goal_followup=goal_followup,
+                )
         except Exception as e:
             import traceback
 
@@ -9159,16 +9384,23 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
             if home_token is not None:
                 reset_hermes_home_override(home_token)
             _clear_session_context(session_tokens)
-            with session["history_lock"]:
-                session["running"] = False
-                session["last_active"] = time.time()
-                _clear_inflight_turn(session)
+            queued_after_turn = _finish_turn_and_claim_queued_prompt(session)
             _emit("session.info", sid, _session_info(agent, session))
 
-        # A user prompt that arrived mid-turn (interrupt + queue) wins over
-        # every auto follow-up below — drain it first and skip them this cycle;
-        # the goal judge / notifications re-evaluate at the end of that turn.
-        if _drain_queued_prompt(rid, sid, session):
+        # The oldest user prompt is claimed atomically before ``running`` can
+        # become false, so a later submit cannot overtake it.
+        if queued_after_turn is not None:
+            try:
+                _run_prompt_submit(rid, sid, session, queued_after_turn["text"])
+            except Exception as exc:
+                print(
+                    f"[tui_gateway] queued prompt dispatch failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                with session["history_lock"]:
+                    session["post_turn_compacting"] = False
+                    session["running"] = False
             return
 
         # Persist at most one background continuation while busy, and only
