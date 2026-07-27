@@ -10,7 +10,7 @@ from gateway.run import GatewayRunner
 from gateway.session import Platform
 from hermes_cli.session_inbox import build_inbox_completion_prompt
 from hermes_cli.shared_completion import CompletionEnvelope, SharedCompletionManager
-from hermes_state import SessionDB
+from hermes_state import AsyncSessionDB, SessionDB
 
 
 def _enqueue(manager: SharedCompletionManager, *, event_id: str, origin: str) -> None:
@@ -111,6 +111,67 @@ async def test_gateway_idle_inbox_claims_exact_origin_and_registers_commit_callb
     result = callback()
     if hasattr(result, "__await__"):
         await result
+    delivered = manager.get("event-1")
+    assert delivered.delivery_state == "acknowledged"
+    assert delivered.message_id == str(assistant_id)
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_idle_inbox_supports_production_async_session_db(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    _create_gateway_session(db, "origin-1")
+    manager = SharedCompletionManager(db)
+    _enqueue(manager, event_id="event-1", origin="origin-1")
+    adapter = _Adapter()
+    runner = _runner(AsyncSessionDB(db), adapter)
+
+    assert await runner._drain_durable_session_inboxes(limit=20) == 1
+    assert len(adapter.events) == 1
+    assert manager.get("event-1").delivery_state == "claimed"
+    event = adapter.events[0]
+    db.append_message("origin-1", role="user", content=event.text)
+    assistant_id = db.append_message(
+        "origin-1", role="assistant", content="Gateway delivered synthesis."
+    )
+    await adapter.callbacks["agent:main:telegram:dm:12345"]()
+    delivered = manager.get("event-1")
+    assert delivered.delivery_state == "acknowledged"
+    assert delivered.message_id == str(assistant_id)
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_async_session_db_leaves_ended_origin_pending(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    _create_gateway_session(db, "origin-1", ended=True)
+    manager = SharedCompletionManager(db)
+    _enqueue(manager, event_id="event-1", origin="origin-1")
+    adapter = _Adapter()
+    runner = _runner(AsyncSessionDB(db), adapter)
+
+    assert await runner._drain_durable_session_inboxes(limit=20) == 0
+    assert adapter.events == []
+    assert manager.get("event-1").delivery_state == "pending"
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_async_session_db_dedupes_restart_replay(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    _create_gateway_session(db, "origin-1")
+    manager = SharedCompletionManager(db)
+    _enqueue(manager, event_id="event-1", origin="origin-1")
+    event = manager.get("event-1")
+    db.append_message("origin-1", role="user", content=build_inbox_completion_prompt(event))
+    assistant_id = db.append_message(
+        "origin-1", role="assistant", content="Already delivered."
+    )
+    adapter = _Adapter()
+    runner = _runner(AsyncSessionDB(db), adapter)
+
+    assert await runner._drain_durable_session_inboxes(limit=20) == 1
+    assert adapter.events == []
     delivered = manager.get("event-1")
     assert delivered.delivery_state == "acknowledged"
     assert delivered.message_id == str(assistant_id)

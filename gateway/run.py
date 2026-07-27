@@ -14942,6 +14942,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         db = getattr(self, "_session_db", None)
         if db is None:
             return 0
+        # ``_session_db`` is an AsyncSessionDB in the real gateway, while the
+        # durable completion helpers intentionally expose a synchronous API.
+        # Give those helpers the underlying SessionDB and run every database
+        # operation off the event loop. Tests may still provide SessionDB
+        # directly, so keep that path compatible.
+        sync_db = getattr(db, "_db", db)
         try:
             from hermes_cli.session_inbox import (
                 InboxCandidate,
@@ -14953,22 +14959,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             from hermes_cli.shared_completion import SharedCompletionManager
 
-            manager = SharedCompletionManager(db)
-            orphan_deleted_session_inboxes(
+            manager = SharedCompletionManager(sync_db)
+            await asyncio.to_thread(
+                orphan_deleted_session_inboxes,
                 manager,
                 claimant_id="gateway-orphan-reaper",
                 limit=limit,
             )
             handled = 0
-            for completion in manager.list_pending(limit=limit):
+            completions = await asyncio.to_thread(manager.list_pending, limit=limit)
+            for completion in completions:
                 envelope = completion.envelope
                 if envelope.delivery_mode != "session_inbox":
                     continue
                 tip_session_id = str(
-                    db.get_compression_tip(envelope.origin_session_id)
+                    await asyncio.to_thread(
+                        sync_db.get_compression_tip,
+                        envelope.origin_session_id,
+                    )
                     or envelope.origin_session_id
                 )
-                row = db.get_session(tip_session_id)
+                row = await asyncio.to_thread(sync_db.get_session, tip_session_id)
                 if not row or row.get("ended_at") is not None:
                     continue
                 source = self._build_process_event_source(
@@ -15001,7 +15012,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     event=completion,
                     origin_tip_session_id=tip_session_id,
                 )
-                claim = claim_inbox_candidate(
+                claim = await asyncio.to_thread(
+                    claim_inbox_candidate,
                     manager,
                     candidate,
                     current_session_id=tip_session_id,
@@ -15010,13 +15022,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 if claim is None:
                     continue
-                committed_message_id = find_committed_inbox_message(
+                committed_message_id = await asyncio.to_thread(
+                    find_committed_inbox_message,
                     manager,
                     current_session_id=tip_session_id,
                     event=claim.event,
                 )
                 if committed_message_id:
-                    if finalize_inbox_delivery(
+                    if await asyncio.to_thread(
+                        finalize_inbox_delivery,
                         manager,
                         claim,
                         committed=True,
@@ -15032,15 +15046,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _manager=manager,
                 ) -> None:
                     current_tip = str(
-                        db.get_compression_tip(_origin) or _origin
+                        await asyncio.to_thread(
+                            sync_db.get_compression_tip,
+                            _origin,
+                        )
+                        or _origin
                     )
-                    message_id = find_committed_inbox_message(
+                    message_id = await asyncio.to_thread(
+                        find_committed_inbox_message,
                         _manager,
                         current_session_id=current_tip,
                         event=_claim.event,
                     )
                     if message_id:
-                        finalize_inbox_delivery(
+                        await asyncio.to_thread(
+                            finalize_inbox_delivery,
                             _manager,
                             _claim,
                             committed=True,
