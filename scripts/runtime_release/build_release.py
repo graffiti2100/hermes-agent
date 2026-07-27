@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import uuid
 from pathlib import Path
 
 from scripts.runtime_release.common import (
@@ -55,7 +54,10 @@ def build_release(source_root: Path, hermes_home: Path, ref: str = "HEAD") -> Pa
 
     root = releases_root(hermes_home)
     root.mkdir(parents=True, exist_ok=True)
-    temporary = root / f".{release_id}.build-{uuid.uuid4().hex}"
+    # Keep the staging basename short: the repository contains deeply nested
+    # documentation paths that otherwise cross Windows MAX_PATH even though
+    # the final immutable release path itself is valid.
+    temporary = Path(tempfile.mkdtemp(prefix=f".{release_id}.tmp-", dir=root))
     source_destination = temporary / SOURCE_DIRNAME
     archive = temporary / "source.tar"
     try:
