@@ -89,6 +89,7 @@ import {
 } from './chat/right-rail'
 import { ChatSidebar } from './chat/sidebar'
 import { CommandPalette } from './command-palette'
+import { messagingTranscriptSignature } from './desktop-controller-utils'
 import { useGatewayBoot } from './gateway/hooks/use-gateway-boot'
 import { useGatewayRequest } from './gateway/hooks/use-gateway-request'
 import { useKeybinds } from './hooks/use-keybinds'
@@ -153,29 +154,6 @@ const ACTIVE_MESSAGING_SESSION_POLL_INTERVAL_MS = 5_000
 
 function sessionMatchesStoredId(session: { id: string; _lineage_root_id?: null | string }, id: string): boolean {
   return session.id === id || session._lineage_root_id === id
-}
-
-function hashString(hash: number, value: string): number {
-  let next = hash
-
-  for (let i = 0; i < value.length; i++) {
-    next ^= value.charCodeAt(i)
-    next = Math.imul(next, 16777619)
-  }
-
-  return next >>> 0
-}
-
-function sessionMessagesSignature(messages: SessionMessage[]): string {
-  let hash = 2166136261
-
-  for (const m of messages) {
-    hash = hashString(hash, m.role)
-    hash = hashString(hash, String(m.timestamp ?? ''))
-    hash = hashString(hash, typeof m.content === 'string' ? m.content : (JSON.stringify(m.content) ?? ''))
-  }
-
-  return `${messages.length}:${hash}`
 }
 
 export function DesktopController() {
@@ -569,7 +547,7 @@ export function DesktopController() {
       const latest = await getSessionDisplayMessages(storedSessionId, stored.profile)
       const signatureKey = `${stored.profile ?? 'default'}:${storedSessionId}`
       const dialogue = latest.data.filter(message => message.message_kind !== 'compression_summary')
-      const sig = sessionMessagesSignature(dialogue)
+      const sig = messagingTranscriptSignature(dialogue, latest.folded)
 
       if (messagingTranscriptSignatureRef.current.get(signatureKey) === sig) {
         return

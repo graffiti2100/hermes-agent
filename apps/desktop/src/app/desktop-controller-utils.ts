@@ -1,4 +1,39 @@
-import type { SessionInfo } from '@/hermes'
+import type { SessionInfo, SessionMessage } from '@/hermes'
+import type { FoldedTranscriptDescriptor } from '@/types/hermes'
+
+function hashString(hash: number, value: string): number {
+  let next = hash
+
+  for (let i = 0; i < value.length; i++) {
+    next ^= value.charCodeAt(i)
+    next = Math.imul(next, 16777619)
+  }
+
+  return next >>> 0
+}
+
+export function messagingTranscriptSignature(
+  messages: SessionMessage[],
+  folded: FoldedTranscriptDescriptor
+): string {
+  let hash = 2166136261
+
+  for (const message of messages) {
+    hash = hashString(hash, message.role)
+    hash = hashString(hash, String(message.timestamp ?? ''))
+    hash = hashString(
+      hash,
+      typeof message.content === 'string' ? message.content : (JSON.stringify(message.content) ?? '')
+    )
+  }
+
+  hash = hashString(hash, String(folded.exists))
+  hash = hashString(hash, folded.summary)
+  hash = hashString(hash, String(folded.dialogue_count))
+  hash = hashString(hash, String(folded.last_compacted_at))
+
+  return `${messages.length}:${hash}`
+}
 
 // Cheap signature compare so a poll only swaps the atom (and re-renders the
 // sidebar) when the visible rows actually changed.
