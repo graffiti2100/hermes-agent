@@ -364,19 +364,43 @@ export interface SessionInfo {
 }
 
 export interface SessionMessage {
+  id?: number
   codex_reasoning_items?: unknown
   content: unknown
   context?: unknown
+  message_kind?: 'assistant_final' | 'compression_summary' | 'user' | null
   name?: string
   reasoning?: null | string
   reasoning_content?: null | string
   reasoning_details?: unknown
   role: 'assistant' | 'system' | 'tool' | 'user'
+  source_message_id?: null | number
   text?: unknown
   timestamp?: number
   tool_call_id?: null | string
   tool_calls?: unknown
   tool_name?: string
+}
+
+export interface FoldedTranscriptDescriptor {
+  dialogue_count: number
+  exists: boolean
+  last_compacted_at: number
+  summary: string
+}
+
+export interface SessionDisplayMessagesResponse {
+  data: SessionMessage[]
+  folded: FoldedTranscriptDescriptor
+  object?: string
+  session_id: string
+}
+
+export interface SessionArchiveDialogueResponse {
+  data: SessionMessage[]
+  next_cursor: null | number
+  object?: string
+  session_id: string
 }
 
 export interface SessionMessagesResponse {

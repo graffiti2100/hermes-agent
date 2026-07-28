@@ -369,11 +369,10 @@ async def test_compress_command_does_not_repoint_session_when_transcript_write_f
 
 
 @pytest.mark.asyncio
-async def test_compress_command_in_place_write_failure_reports_error():
-    """In-place compaction (compression.in_place / #38763) does not rotate the
-    session_id, so a failed rewrite_transcript would leave the DB untouched
-    while the handler reported success. The write failure must surface as a
-    failure banner, not a false "Compressed" success."""
+async def test_compress_command_in_place_preserves_compaction_archive():
+    """Successful in-place compaction is already persisted atomically by
+    archive_and_compact(). /compress must not follow it with a hard transcript
+    rewrite, which would delete the archived source rows used by lazy expansion."""
     history = _make_history()
     compressed = [
         history[0],
@@ -383,7 +382,6 @@ async def test_compress_command_in_place_write_failure_reports_error():
     runner = _make_runner(history)
     runner._session_db = object()
     session_entry = runner.session_store.get_or_create_session.return_value
-    runner.session_store.rewrite_transcript = MagicMock(return_value=False)
 
     agent_instance = MagicMock()
     agent_instance.shutdown_memory_provider = MagicMock()
@@ -391,25 +389,21 @@ async def test_compress_command_in_place_write_failure_reports_error():
     agent_instance._cached_system_prompt = ""
     agent_instance.tools = None
     agent_instance.context_compressor.has_content_to_compress.return_value = True
-    # In-place compaction: session_id is UNCHANGED but marked as a success.
     agent_instance._last_compaction_in_place = True
     agent_instance.session_id = "sess-1"
     agent_instance._compress_context.return_value = (compressed, "")
-
-    def _estimate(messages, **_kwargs):
-        return 100
 
     with (
         patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "***"}),
         patch("gateway.run._resolve_gateway_model", return_value="test-model"),
         patch("run_agent.AIAgent", return_value=agent_instance),
-        patch("agent.model_metadata.estimate_request_tokens_rough", side_effect=_estimate),
+        patch("agent.model_metadata.estimate_request_tokens_rough", return_value=100),
     ):
         result = await runner._handle_compress_command(_make_event())
 
-    assert "failed" in result.lower()
-    assert "Compressed:" not in result
+    assert "Compressed:" in result
     assert session_entry.session_id == "sess-1"
+    runner.session_store.rewrite_transcript.assert_not_called()
     runner.session_store._save.assert_not_called()
     agent_instance.shutdown_memory_provider.assert_called_once()
     agent_instance.close.assert_called_once()

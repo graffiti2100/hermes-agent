@@ -15,12 +15,13 @@ import { cn } from '@/lib/utils'
 import { useSkinCommand } from '@/themes/use-skin-command'
 
 import { formatRefValue } from '../components/assistant-ui/directive-text'
-import { getSessionMessages, type SessionMessage, triggerCronJob } from '../hermes'
+import { getSessionDisplayMessages, type SessionMessage, triggerCronJob } from '../hermes'
 import { type ChatMessage, chatMessageText, preserveLocalAssistantErrors, toChatMessages } from '../lib/chat-messages'
 import { storedSessionIdForNotification } from '../lib/session-ids'
 import { isMessagingSource } from '../lib/session-source'
 import { latestSessionTodos } from '../lib/todos'
 import { setCronFocusJobId } from '../store/cron'
+import { setFoldedTranscript } from '../store/folded-transcript'
 import {
   $fileBrowserOpen,
   $panesFlipped,
@@ -506,8 +507,13 @@ export function DesktopController() {
 
       for (let index = 0; index < Math.max(1, attempts); index += 1) {
         try {
-          const latest = await getSessionMessages(storedSessionId, storedProfile)
-          const messages = toChatMessages(latest.messages)
+          const latest = await getSessionDisplayMessages(storedSessionId, storedProfile)
+          const messages = toChatMessages(latest.data.filter(message => message.message_kind !== 'compression_summary'))
+          setFoldedTranscript(runtimeSessionId, {
+            descriptor: latest.folded,
+            profile: storedProfile,
+            storedSessionId
+          })
           updateSessionState(
             runtimeSessionId,
             state => ({
@@ -560,16 +566,22 @@ export function DesktopController() {
     }
 
     try {
-      const latest = await getSessionMessages(storedSessionId, stored.profile)
+      const latest = await getSessionDisplayMessages(storedSessionId, stored.profile)
       const signatureKey = `${stored.profile ?? 'default'}:${storedSessionId}`
-      const sig = sessionMessagesSignature(latest.messages)
+      const dialogue = latest.data.filter(message => message.message_kind !== 'compression_summary')
+      const sig = sessionMessagesSignature(dialogue)
 
       if (messagingTranscriptSignatureRef.current.get(signatureKey) === sig) {
         return
       }
 
       messagingTranscriptSignatureRef.current.set(signatureKey, sig)
-      const messages = toChatMessages(latest.messages)
+      const messages = toChatMessages(dialogue)
+      setFoldedTranscript(runtimeSessionId, {
+        descriptor: latest.folded,
+        profile: stored.profile,
+        storedSessionId
+      })
 
       updateSessionState(
         runtimeSessionId,

@@ -25,6 +25,8 @@ import {
 import { isSecondaryWindow } from '@/store/windows'
 
 import { MessageRenderBoundary } from '../message-render-boundary'
+import { FoldedTranscriptCard } from './folded-transcript-card'
+import type { FoldedTranscriptState } from '@/store/folded-transcript'
 
 type ThreadMessageComponents = ComponentProps<typeof ThreadPrimitive.MessageByIndex>['components']
 
@@ -46,6 +48,7 @@ interface ThreadMessageListProps {
   clampToComposer: boolean
   components: ThreadMessageComponents
   emptyPlaceholder?: ReactNode
+  foldedTranscript?: FoldedTranscriptState
   loadingIndicator?: ReactNode
   sessionKey?: string | null
 }
@@ -93,6 +96,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   clampToComposer,
   components,
   emptyPlaceholder,
+  foldedTranscript,
   loadingIndicator,
   sessionKey
 }) => {
@@ -289,6 +293,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
             data-slot="aui_thread-content"
             ref={contentRef as React.RefCallback<HTMLDivElement>}
           >
+            {foldedTranscript && <FoldedTranscriptCard state={foldedTranscript} />}
             {hiddenCount > 0 && (
               <button
                 className="mx-auto mb-(--conversation-turn-gap) rounded-full border border-border/65 bg-(--composer-fill) px-3 py-1 text-xs text-muted-foreground hover:text-foreground"

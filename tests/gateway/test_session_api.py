@@ -438,3 +438,40 @@ async def test_session_header_rejected_without_api_key(adapter, session_db):
         assert resp.status == 403
         data = await resp.json()
         assert "X-Hermes-Session-Key requires API key" in data["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_session_display_and_archive_dialogue_views(adapter, session_db):
+    sid = session_db.create_session("folded-session", "api_server")
+    session_db.append_message(sid, "user", "old user")
+    session_db.append_message(sid, "assistant", "old answer", finish_reason="stop")
+    session_db.append_message(sid, "tool", "hidden tool output")
+    session_db.archive_and_compact(
+        sid,
+        [
+            {"role": "assistant", "content": "cumulative summary", "_compressed_summary": True},
+            {"role": "user", "content": "recent user"},
+            {"role": "assistant", "content": "recent answer", "finish_reason": "stop"},
+        ],
+    )
+
+    app = _create_session_app(adapter)
+    async with TestClient(TestServer(app)) as cli:
+        display_resp = await cli.get(f"/api/sessions/{sid}/messages?view=display")
+        assert display_resp.status == 200
+        display = await display_resp.json()
+        archive_resp = await cli.get(
+            f"/api/sessions/{sid}/messages?view=archive_dialogue&limit=1"
+        )
+        assert archive_resp.status == 200
+        archive = await archive_resp.json()
+        bad = await cli.get(f"/api/sessions/{sid}/messages?view=archive_dialogue&cursor=bad")
+        assert bad.status == 400
+
+    assert display["session_id"] == sid
+    assert display["folded"]["summary"] == "cumulative summary"
+    assert display["folded"]["dialogue_count"] == 2
+    assert [row["content"] for row in display["data"]] == ["recent user", "recent answer"]
+    assert archive["data"][0]["content"] == "old user"
+    assert archive["next_cursor"] is not None
+    assert all(row["role"] != "tool" for row in display["data"] + archive["data"])

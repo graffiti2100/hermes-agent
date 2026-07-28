@@ -762,7 +762,9 @@ CREATE TABLE IF NOT EXISTS messages (
     platform_message_id TEXT,
     observed INTEGER DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
-    compacted INTEGER NOT NULL DEFAULT 0
+    compacted INTEGER NOT NULL DEFAULT 0,
+    message_kind TEXT,
+    source_message_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS state_meta (
@@ -3252,6 +3254,33 @@ class SessionDB:
                 return content
         return content
 
+    @staticmethod
+    def _derive_display_message_kind(message: Dict[str, Any]) -> Optional[str]:
+        """Classify rows that are safe for the user-visible dialogue projection.
+
+        Explicit compression metadata wins. Legacy rows use a conservative
+        durable-field fallback: real user text remains visible, while assistant
+        tool/interim/reasoning-only rows remain hidden.
+        """
+        explicit = message.get("message_kind")
+        if explicit in {"user", "assistant_final", "compression_summary"}:
+            return explicit
+        if message.get("_compressed_summary"):
+            return "compression_summary"
+        role = message.get("role")
+        content = message.get("content")
+        if isinstance(content, list):
+            has_content = bool(content)
+        else:
+            has_content = bool(str(content or "").strip())
+        if role == "user" and has_content:
+            return "user"
+        if role != "assistant" or not has_content or message.get("tool_calls"):
+            return None
+        if message.get("finish_reason") in {"tool_calls", "incomplete"}:
+            return None
+        return "assistant_final"
+
     def append_message(
         self,
         session_id: str,
@@ -3270,6 +3299,8 @@ class SessionDB:
         platform_message_id: str = None,
         observed: bool = False,
         timestamp: Any = None,
+        message_kind: str = None,
+        source_message_id: int = None,
     ) -> int:
         """
         Append a message to a session. Returns the message row ID.
@@ -3316,13 +3347,24 @@ class SessionDB:
         if tool_calls is not None:
             num_tool_calls = len(tool_calls) if isinstance(tool_calls, list) else 1
 
+        if message_kind is None:
+            message_kind = self._derive_display_message_kind(
+                {
+                    "role": role,
+                    "content": content,
+                    "tool_calls": tool_calls,
+                    "finish_reason": finish_reason,
+                }
+            )
+
         def _do(conn):
             cursor = conn.execute(
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
-                   codex_message_items, platform_message_id, observed)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   codex_message_items, platform_message_id, observed, message_kind,
+                   source_message_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     role,
@@ -3340,6 +3382,8 @@ class SessionDB:
                     codex_message_items_json,
                     platform_message_id,
                     1 if observed else 0,
+                    message_kind,
+                    source_message_id,
                 ),
             )
             msg_id = cursor.lastrowid
@@ -3408,12 +3452,20 @@ class SessionDB:
                 msg.get("platform_message_id") or msg.get("message_id")
             )
 
+            source_message_id = msg.get("source_message_id") or msg.get("id")
+            message_kind = msg.get("message_kind")
+            if msg.get("_compressed_summary"):
+                message_kind = "compression_summary"
+            elif message_kind is None:
+                message_kind = self._derive_display_message_kind(msg)
+
             conn.execute(
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
-                   codex_message_items, platform_message_id, observed)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   codex_message_items, platform_message_id, observed, message_kind,
+                   source_message_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     role,
@@ -3431,6 +3483,8 @@ class SessionDB:
                     codex_message_items_json,
                     platform_msg_id,
                     1 if msg.get("observed") else 0,
+                    message_kind,
+                    source_message_id,
                 ),
             )
             inserted += 1
@@ -3590,6 +3644,84 @@ class SessionDB:
                     msg["tool_calls"] = []
             result.append(msg)
         return result
+
+    @staticmethod
+    def _display_identity(message: Dict[str, Any]) -> int:
+        return int(message.get("source_message_id") or message["id"])
+
+    @staticmethod
+    def _summary_display_text(content: Any) -> str:
+        text = str(content or "").strip()
+        try:
+            from agent.context_compressor import SUMMARY_PREFIX
+
+            if text.startswith(SUMMARY_PREFIX):
+                return text[len(SUMMARY_PREFIX):].lstrip(" :\n")
+        except Exception:
+            pass
+        if text.startswith("[CONTEXT SUMMARY]:"):
+            return text[len("[CONTEXT SUMMARY]:"):].lstrip()
+        return text
+
+    def _display_dialogue_rows(self, session_id: str) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        rows = self.get_messages(session_id, include_inactive=True)
+        active_dialogue: List[Dict[str, Any]] = []
+        archived_candidates: List[Dict[str, Any]] = []
+        for row in rows:
+            kind = self._derive_display_message_kind(row)
+            row["message_kind"] = kind
+            if kind not in {"user", "assistant_final"}:
+                continue
+            if row.get("active", 1):
+                active_dialogue.append(row)
+            elif row.get("compacted"):
+                archived_candidates.append(row)
+
+        active_identities = {self._display_identity(row) for row in active_dialogue}
+        archived_dialogue: List[Dict[str, Any]] = []
+        seen: set[int] = set()
+        for row in archived_candidates:
+            identity = self._display_identity(row)
+            if identity in active_identities or identity in seen:
+                continue
+            seen.add(identity)
+            archived_dialogue.append(row)
+        return active_dialogue, archived_dialogue
+
+    def get_display_transcript(self, session_id: str) -> Dict[str, Any]:
+        """Return the folded user-facing projection for one stable session."""
+        active_dialogue, archived_dialogue = self._display_dialogue_rows(session_id)
+        all_rows = self.get_messages(session_id, include_inactive=True)
+        summaries = [
+            row for row in all_rows
+            if row.get("active", 1)
+            and self._derive_display_message_kind(row) == "compression_summary"
+        ]
+        summary = summaries[-1] if summaries else None
+        compacted_rows = [row for row in all_rows if not row.get("active", 1) and row.get("compacted")]
+        folded = {
+            "exists": bool(summary or archived_dialogue),
+            "summary": self._summary_display_text(summary.get("content")) if summary else "",
+            "dialogue_count": len(archived_dialogue),
+            "last_compacted_at": max((row.get("timestamp") or 0 for row in compacted_rows), default=0),
+        }
+        return {"session_id": session_id, "folded": folded, "data": active_dialogue}
+
+    def get_archive_dialogue(
+        self,
+        session_id: str,
+        *,
+        cursor: Optional[int] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """Return a stable-id page of archived user/final-Assistant dialogue."""
+        _, archived = self._display_dialogue_rows(session_id)
+        if cursor is not None:
+            archived = [row for row in archived if int(row["id"]) > cursor]
+        bounded = max(1, min(int(limit), 100))
+        page = archived[:bounded]
+        next_cursor = int(page[-1]["id"]) if len(archived) > len(page) and page else None
+        return {"session_id": session_id, "data": page, "next_cursor": next_cursor}
 
     def get_messages_around(
         self,

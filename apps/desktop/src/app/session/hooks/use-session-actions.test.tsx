@@ -21,14 +21,25 @@ import type { ClientSessionState } from '../../types'
 
 import { useSessionActions } from './use-session-actions'
 
-vi.mock('@/hermes', async importOriginal => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  deleteSession: vi.fn(),
-  getSessionMessages: vi.fn(),
-  listAllProfileSessions: vi.fn(),
-  setApiRequestProfile: vi.fn(),
-  setSessionArchived: vi.fn()
-}))
+vi.mock('@/hermes', async importOriginal => {
+  const getSessionMessages = vi.fn()
+  return {
+    ...(await importOriginal<Record<string, unknown>>()),
+    deleteSession: vi.fn(),
+    getSessionMessages,
+    getSessionDisplayMessages: vi.fn(async (...args: unknown[]) => {
+      const legacy = await getSessionMessages(...args)
+      return {
+        ...legacy,
+        data: legacy?.messages || [],
+        folded: { exists: false, summary: '', dialogue_count: 0, last_compacted_at: 0 }
+      }
+    }),
+    listAllProfileSessions: vi.fn(),
+    setApiRequestProfile: vi.fn(),
+    setSessionArchived: vi.fn()
+  }
+})
 
 const RUNTIME_SESSION_ID = 'rt-new-001'
 

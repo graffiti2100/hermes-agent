@@ -10910,6 +10910,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         getattr(_hyg_agent, "_last_compaction_in_place", False)
                                     )
                                     if _hyg_rotated:
+                                        # Rotation creates a fresh child and still
+                                        # requires an explicit write before the
+                                        # live entry is repointed.
+                                        if not self.session_store.rewrite_transcript(
+                                            _hyg_new_sid, _compressed
+                                        ):
+                                            raise RuntimeError(
+                                                f"failed to persist hygiene-compressed transcript for {_hyg_new_sid}"
+                                            )
                                         session_entry.session_id = _hyg_new_sid
                                         self.session_store._save()
                                         await asyncio.to_thread(
@@ -10918,21 +10927,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             reason="hygiene-compression",
                                         )
 
-                                    # Only rewrite the transcript when rotation produced
-                                    # a NEW session id OR in-place compaction succeeded.
-                                    # The danger this guards against (mirrors the
-                                    # /compress fix #44794/#39704): the hygiene agent is
-                                    # built WITHOUT a session_db, so _compress_context
-                                    # cannot rotate — if it also wasn't in-place, the
-                                    # session_id is unchanged for a FAILURE reason, and an
-                                    # unconditional rewrite_transcript() would DELETE the
-                                    # original messages and replace them with only the
-                                    # compressed summary (permanent data loss, #21301).
+                                    # In-place compression has already persisted
+                                    # active and archived rows atomically through
+                                    # archive_and_compact(). Never follow it with
+                                    # rewrite_transcript(), which hard-deletes the
+                                    # archive required by folded-transcript lazy load.
                                     if _hyg_rotated or _hyg_in_place:
-                                        self.session_store.rewrite_transcript(
-                                            session_entry.session_id, _compressed
-                                        )
-                                        # Reset stored token count — transcript rewritten
                                         session_entry.last_prompt_tokens = 0
                                         history = _compressed
                                         _new_count = len(_compressed)

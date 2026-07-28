@@ -1,4 +1,5 @@
 import { type FC, useCallback, useMemo, useState } from 'react'
+import { useStore } from '@nanostores/react'
 
 import { AssistantMessage } from '@/components/assistant-ui/thread/assistant-message'
 import { ThreadMessageList } from '@/components/assistant-ui/thread/list'
@@ -17,6 +18,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import type { HermesGateway } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { notifyError } from '@/store/notifications'
+import { $foldedTranscriptByRuntimeId } from '@/store/folded-transcript'
 
 type ThreadLoadingState = 'response' | 'session'
 
@@ -47,6 +49,8 @@ export const Thread: FC<{
 }) => {
   const { t } = useI18n()
   const copy = t.assistant.thread
+  const foldedByRuntimeId = useStore($foldedTranscriptByRuntimeId)
+  const foldedTranscript = sessionId ? foldedByRuntimeId[sessionId] : undefined
 
   const [restoreConfirmTarget, setRestoreConfirmTarget] = useState<
     (RestoreMessageTarget & { messageId: string }) | null
@@ -100,6 +104,7 @@ export const Thread: FC<{
         clampToComposer={clampToComposer}
         components={messageComponents}
         emptyPlaceholder={emptyPlaceholder}
+        foldedTranscript={foldedTranscript}
         loadingIndicator={loading === 'response' ? <ResponseLoadingIndicator /> : <BackgroundResumeNotice />}
         sessionKey={sessionKey}
       />

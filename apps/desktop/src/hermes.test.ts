@@ -7,6 +7,8 @@ import {
   getHermesConfig,
   getHermesConfigDefaults,
   getProfiles,
+  getSessionArchiveDialogue,
+  getSessionDisplayMessages,
   getSessionMessages,
   getStatus,
   listAllProfileSessions,
@@ -131,6 +133,28 @@ describe('Hermes REST session helpers', () => {
 
     expect(api).toHaveBeenCalledWith({
       path: '/api/sessions/session-1/messages?profile=xiaoxuxu',
+      profile: 'xiaoxuxu'
+    })
+  })
+
+  it('uses the typed folded display view for Desktop transcript hydration', async () => {
+    api.mockResolvedValue({ data: [], folded: { exists: false }, session_id: 'session-1' })
+
+    await getSessionDisplayMessages('session-1', 'xiaoxuxu')
+
+    expect(api).toHaveBeenCalledWith({
+      path: '/api/sessions/session-1/messages?view=display&profile=xiaoxuxu',
+      profile: 'xiaoxuxu'
+    })
+  })
+
+  it('requests lazy archive pages with stable cursor and bounded limit', async () => {
+    api.mockResolvedValue({ data: [], next_cursor: null, session_id: 'session-1' })
+
+    await getSessionArchiveDialogue('session-1', { cursor: 41, limit: 25, profile: 'xiaoxuxu' })
+
+    expect(api).toHaveBeenCalledWith({
+      path: '/api/sessions/session-1/messages?limit=25&view=archive_dialogue&cursor=41&profile=xiaoxuxu',
       profile: 'xiaoxuxu'
     })
   })

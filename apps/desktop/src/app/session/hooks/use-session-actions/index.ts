@@ -2,11 +2,12 @@ import type { MutableRefObject } from 'react'
 import { useCallback, useRef } from 'react'
 import type { NavigateFunction } from 'react-router-dom'
 
-import { deleteSession, getSessionMessages, setSessionArchived } from '@/hermes'
+import { deleteSession, getSessionDisplayMessages, getSessionMessages, setSessionArchived } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { preserveLocalAssistantErrors, toChatMessages } from '@/lib/chat-messages'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { clearQueuedPrompts } from '@/store/composer-queue'
+import { setFoldedTranscript } from '@/store/folded-transcript'
 import { $pinnedSessionIds } from '@/store/layout'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { $activeGatewayProfile, $newChatProfile, ensureGatewayProfile, normalizeProfileKey } from '@/store/profile'
@@ -449,13 +450,14 @@ export function useSessionActions({
       try {
         const watchWindow = isWatchWindow()
         let localSnapshot = $messages.get()
+        let foldedSnapshot = null as Awaited<ReturnType<typeof getSessionDisplayMessages>> | null
 
         // REST transcript prefetch and the gateway resume RPC are independent
         // — run them concurrently so a big session's wall time is
         // max(prefetch, resume) instead of their sum. The prefetch paints the
         // transcript as soon as it lands; the RPC binds the runtime id.
         // Watch windows skip the prefetch — lazy resume attaches the live mirror.
-        const prefetchPromise = watchWindow ? null : getSessionMessages(storedSessionId, sessionProfile)
+        const prefetchPromise = watchWindow ? null : getSessionDisplayMessages(storedSessionId, sessionProfile)
 
         const resumePromise = requestGateway<SessionResumeResponse>('session.resume', {
           session_id: storedSessionId,
@@ -476,9 +478,13 @@ export function useSessionActions({
         try {
           if (prefetchPromise) {
             const storedMessages = await prefetchPromise
+            foldedSnapshot = storedMessages
 
             if (isCurrentResume()) {
-              localSnapshot = preserveLocalAssistantErrors(toChatMessages(storedMessages.messages), $messages.get())
+              localSnapshot = preserveLocalAssistantErrors(
+                toChatMessages(storedMessages.data.filter(message => message.message_kind !== 'compression_summary')),
+                $messages.get()
+              )
 
               if (!chatMessageArraysEquivalent($messages.get(), localSnapshot)) {
                 setMessages(localSnapshot)
@@ -533,6 +539,13 @@ export function useSessionActions({
 
         setActiveSessionId(resumed.session_id)
         activeSessionIdRef.current = resumed.session_id
+        if (foldedSnapshot) {
+          setFoldedTranscript(resumed.session_id, {
+            descriptor: foldedSnapshot.folded,
+            profile: sessionProfile,
+            storedSessionId
+          })
+        }
         const runtimeInfo = applyRuntimeInfo(resumed.info)
 
         patchSessionWorkspace(storedSessionId, runtimeInfo?.cwd)
@@ -566,13 +579,18 @@ export function useSessionActions({
         let fallbackError: unknown = null
 
         try {
-          const fallback = await getSessionMessages(storedSessionId, sessionProfile)
+          const fallback = await getSessionDisplayMessages(storedSessionId, sessionProfile)
 
           if (!isCurrentResume()) {
             return
           }
 
-          setMessages(preserveLocalAssistantErrors(toChatMessages(fallback.messages), $messages.get()))
+          setMessages(
+            preserveLocalAssistantErrors(
+              toChatMessages(fallback.data.filter(message => message.message_kind !== 'compression_summary')),
+              $messages.get()
+            )
+          )
         } catch (e) {
           // Fallback also failed: nothing to paint. Leave whatever messages are
           // already shown and fall through to arm the resume-failure latch so

@@ -1658,7 +1658,7 @@ class APIServerAdapter(BasePlatformAdapter):
         safe_keys = (
             "id", "session_id", "role", "content", "tool_call_id", "tool_calls",
             "tool_name", "timestamp", "token_count", "finish_reason", "reasoning",
-            "reasoning_content",
+            "reasoning_content", "message_kind", "source_message_id",
         )
         return {key: message.get(key) for key in safe_keys if key in message}
 
@@ -1809,7 +1809,7 @@ class APIServerAdapter(BasePlatformAdapter):
         return web.json_response({"object": "hermes.session.deleted", "id": session_id, "deleted": bool(deleted)})
 
     async def _handle_session_messages(self, request: "web.Request") -> "web.Response":
-        """GET /api/sessions/{session_id}/messages."""
+        """GET /api/sessions/{session_id}/messages with optional display views."""
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
@@ -1819,6 +1819,35 @@ class APIServerAdapter(BasePlatformAdapter):
             return err
         db = self._ensure_session_db()
         resolved_id = db.resolve_resume_session_id(session_id)
+        view = str(request.query.get("view") or "active").strip().lower()
+        if view == "display":
+            projection = db.get_display_transcript(resolved_id)
+            projection["object"] = "hermes.session.display"
+            projection["data"] = [self._message_response(m) for m in projection["data"]]
+            return web.json_response(projection)
+        if view == "archive_dialogue":
+            raw_cursor = request.query.get("cursor")
+            try:
+                cursor = int(raw_cursor) if raw_cursor not in (None, "") else None
+                if cursor is not None and cursor < 0:
+                    raise ValueError
+                limit = int(request.query.get("limit") or 50)
+                if limit < 1 or limit > 100:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return web.json_response(
+                    _openai_error("Invalid archive cursor or limit", code="invalid_pagination"),
+                    status=400,
+                )
+            page = db.get_archive_dialogue(resolved_id, cursor=cursor, limit=limit)
+            page["object"] = "hermes.session.archive_dialogue"
+            page["data"] = [self._message_response(m) for m in page["data"]]
+            return web.json_response(page)
+        if view != "active":
+            return web.json_response(
+                _openai_error(f"Unsupported message view: {view}", code="invalid_message_view"),
+                status=400,
+            )
         messages = db.get_messages(resolved_id)
         return web.json_response({
             "object": "list",

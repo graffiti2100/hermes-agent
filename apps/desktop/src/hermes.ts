@@ -42,6 +42,8 @@ import type {
   ProfileSetupCommand,
   ProfileSoul,
   ProfilesResponse,
+  SessionArchiveDialogueResponse,
+  SessionDisplayMessagesResponse,
   SessionInfo,
   SessionMessagesResponse,
   SessionSearchResponse,
@@ -142,7 +144,9 @@ export type {
   ProjectInfo,
   ProjectsPayload,
   RpcEvent,
+  SessionArchiveDialogueResponse,
   SessionCreateResponse,
+  SessionDisplayMessagesResponse,
   SessionInfo,
   SessionMessage,
   SessionMessagesResponse,
@@ -298,6 +302,35 @@ export function getSessionMessages(id: string, profile?: string | null): Promise
   return window.hermesDesktop.api<SessionMessagesResponse>({
     ...(profile ? { profile } : {}),
     path: `/api/sessions/${encodeURIComponent(id)}/messages${suffix}`
+  })
+}
+
+export function getSessionDisplayMessages(
+  id: string,
+  profile?: string | null
+): Promise<SessionDisplayMessagesResponse> {
+  const query = new URLSearchParams({ view: 'display' })
+
+  if (profile) query.set('profile', profile)
+
+  return window.hermesDesktop.api<SessionDisplayMessagesResponse>({
+    ...(profile ? { profile } : {}),
+    path: `/api/sessions/${encodeURIComponent(id)}/messages?${query.toString()}`
+  })
+}
+
+export function getSessionArchiveDialogue(
+  id: string,
+  options: { cursor?: null | number; limit?: number; profile?: null | string } = {}
+): Promise<SessionArchiveDialogueResponse> {
+  const query = new URLSearchParams({ limit: String(options.limit ?? 50), view: 'archive_dialogue' })
+
+  if (options.cursor != null) query.set('cursor', String(options.cursor))
+  if (options.profile) query.set('profile', options.profile)
+
+  return window.hermesDesktop.api<SessionArchiveDialogueResponse>({
+    ...(options.profile ? { profile: options.profile } : {}),
+    path: `/api/sessions/${encodeURIComponent(id)}/messages?${query.toString()}`
   })
 }
 
