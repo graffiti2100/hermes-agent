@@ -199,6 +199,35 @@ function pathWithGlobalRemoteProfile(path, profile, opts = {}) {
   return `${parsed.pathname}${parsed.search}${parsed.hash}`
 }
 
+/**
+ * Preserve a session request's view/pagination query while adapting only the
+ * routing-owned profile parameter for the selected remote topology.
+ *
+ * A per-profile remote already owns a single profile database, so forwarding
+ * `profile` would make it look for a nested profile. A global remote needs the
+ * profile scope, but must keep every query parameter the renderer supplied.
+ */
+function pathForRemoteSessionRequest(path, profile, opts = {}) {
+  const rawPath = String(path || '')
+  if (!rawPath) {
+    return path
+  }
+
+  if (opts.profileRemoteOverride) {
+    let parsed
+    try {
+      parsed = new URL(rawPath, 'http://hermes.local')
+    } catch {
+      return path
+    }
+
+    parsed.searchParams.delete('profile')
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+  }
+
+  return pathWithGlobalRemoteProfile(rawPath, profile, opts)
+}
+
 function tokenPreview(value) {
   const raw = String(value || '')
 
@@ -275,6 +304,7 @@ module.exports = {
   cookiesHaveLiveSession,
   normAuthMode,
   normalizeRemoteBaseUrl,
+  pathForRemoteSessionRequest,
   pathWithGlobalRemoteProfile,
   profileRemoteOverride,
   resolveAuthMode,

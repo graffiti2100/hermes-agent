@@ -12,6 +12,8 @@
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
 
 const {
   AT_COOKIE_VARIANTS,
@@ -24,6 +26,7 @@ const {
   cookiesHaveLiveSession,
   normAuthMode,
   normalizeRemoteBaseUrl,
+  pathForRemoteSessionRequest,
   pathWithGlobalRemoteProfile,
   profileRemoteOverride,
   resolveAuthMode,
@@ -155,6 +158,74 @@ test('pathWithGlobalRemoteProfile skips empty profile/path safely', () => {
     }),
     ''
   )
+})
+
+// --- pathForRemoteSessionRequest ---
+
+test('pathForRemoteSessionRequest removes only profile for a per-profile remote', () => {
+  assert.equal(
+    pathForRemoteSessionRequest(
+      '/api/sessions/session-1/messages?view=archive_dialogue&profile=iris&cursor=12&limit=25',
+      'iris',
+      {
+        globalRemote: false,
+        profileRemoteOverride: true
+      }
+    ),
+    '/api/sessions/session-1/messages?view=archive_dialogue&cursor=12&limit=25'
+  )
+})
+
+test('pathForRemoteSessionRequest preserves display view for a per-profile remote', () => {
+  assert.equal(
+    pathForRemoteSessionRequest('/api/sessions/session-1/messages?view=display&profile=iris', 'iris', {
+      globalRemote: false,
+      profileRemoteOverride: true
+    }),
+    '/api/sessions/session-1/messages?view=display'
+  )
+})
+
+test('pathForRemoteSessionRequest preserves all query params for a global remote', () => {
+  assert.equal(
+    pathForRemoteSessionRequest(
+      '/api/sessions/session-1/messages?view=archive_dialogue&cursor=12&limit=25&profile=iris',
+      'iris',
+      {
+        globalRemote: true,
+        profileRemoteOverride: false
+      }
+    ),
+    '/api/sessions/session-1/messages?view=archive_dialogue&cursor=12&limit=25&profile=iris'
+  )
+})
+
+test('pathForRemoteSessionRequest adds profile without dropping a global remote display view', () => {
+  assert.equal(
+    pathForRemoteSessionRequest('/api/sessions/session-1/messages?view=display', 'iris', {
+      globalRemote: true,
+      profileRemoteOverride: false
+    }),
+    '/api/sessions/session-1/messages?view=display&profile=iris'
+  )
+})
+
+test('remote session interceptor forwards the query-preserving path', () => {
+  const source = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8').replace(/\r\n/g, '\n')
+  const functionStart = source.indexOf('async function interceptSessionRequestForRemote(')
+
+  assert.notEqual(functionStart, -1, 'interceptSessionRequestForRemote function not found')
+
+  const functionBody = source.slice(functionStart, functionStart + 3000)
+  assert.equal(
+    (functionBody.match(/pathForRemoteSessionRequest\(request\.path, profile/g) || []).length,
+    2,
+    'per-profile and global remote branches must both preserve the renderer query'
+  )
+  assert.match(functionBody, /fetchJsonForProfile\(profile, remotePath\)/)
+  assert.match(functionBody, /requestJsonForProfile\(profile, remotePath, method, body\)/)
+  assert.match(functionBody, /fetchJsonForProfile\(null, remotePath\)/)
+  assert.match(functionBody, /requestJsonForProfile\(null, remotePath, method, body\)/)
 })
 
 // --- normalizeRemoteBaseUrl ---

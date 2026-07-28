@@ -116,6 +116,7 @@ const {
   cookiesHaveLiveSession,
   normAuthMode,
   normalizeRemoteBaseUrl,
+  pathForRemoteSessionRequest,
   pathWithGlobalRemoteProfile,
   profileRemoteOverride,
   resolveAuthMode,
@@ -6415,22 +6416,28 @@ async function interceptSessionRequestForRemote(request) {
       return undefined
     }
     if (profileHasRemoteOverride(profile)) {
+      const remotePath = pathForRemoteSessionRequest(request.path, profile, {
+        globalRemote: false,
+        profileRemoteOverride: true
+      })
       if (method === 'GET') {
-        return fetchJsonForProfile(profile, pathname)
+        return fetchJsonForProfile(profile, remotePath)
       }
       const body = request.body && typeof request.body === 'object' ? { ...request.body } : request.body
       if (body) delete body.profile
-      return requestJsonForProfile(profile, pathname, method, body)
+      return requestJsonForProfile(profile, remotePath, method, body)
     }
     if (globalRemoteActive()) {
       // Single global backend: keep ?profile= so it opens the right state.db.
-      const sep = pathname.includes('?') ? '&' : '?'
-      const path = `${pathname}${sep}profile=${encodeURIComponent(profile)}`
+      const remotePath = pathForRemoteSessionRequest(request.path, profile, {
+        globalRemote: true,
+        profileRemoteOverride: false
+      })
       if (method === 'GET') {
-        return fetchJsonForProfile(null, path)
+        return fetchJsonForProfile(null, remotePath)
       }
       const body = request.body && typeof request.body === 'object' ? { ...request.body, profile } : { profile }
-      return requestJsonForProfile(null, path, method, body)
+      return requestJsonForProfile(null, remotePath, method, body)
     }
     return undefined
   }
