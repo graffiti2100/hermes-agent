@@ -138,14 +138,70 @@ describe('Hermes REST session helpers', () => {
   })
 
   it('uses the typed folded display view for Desktop transcript hydration', async () => {
-    api.mockResolvedValue({ data: [], folded: { exists: false }, session_id: 'session-1' })
+    const folded = {
+      dialogue_count: 0,
+      exists: false,
+      last_compacted_at: 0,
+      summary: ''
+    }
 
-    await getSessionDisplayMessages('session-1', 'xiaoxuxu')
+    api.mockResolvedValue({ data: [], folded, session_id: 'session-1' })
+
+    await expect(getSessionDisplayMessages('session-1', 'xiaoxuxu')).resolves.toEqual({
+      data: [],
+      folded,
+      session_id: 'session-1'
+    })
 
     expect(api).toHaveBeenCalledWith({
       path: '/api/sessions/session-1/messages?view=display&profile=xiaoxuxu',
       profile: 'xiaoxuxu'
     })
+  })
+
+  it('normalizes the legacy Desktop sidecar messages response', async () => {
+    const messages = [{ content: 'legacy history', role: 'user' }]
+    api.mockResolvedValue({ messages, session_id: 'session-1' })
+
+    await expect(getSessionDisplayMessages('session-1')).resolves.toEqual({
+      data: messages,
+      folded: {
+        dialogue_count: 0,
+        exists: false,
+        last_compacted_at: 0,
+        summary: ''
+      },
+      session_id: 'session-1'
+    })
+  })
+
+  it('normalizes a legacy API server data response without folded metadata', async () => {
+    const data = [{ content: 'legacy API history', role: 'assistant' }]
+    api.mockResolvedValue({ data, object: 'list', session_id: 'session-1' })
+
+    await expect(getSessionDisplayMessages('session-1')).resolves.toEqual({
+      data,
+      folded: {
+        dialogue_count: 0,
+        exists: false,
+        last_compacted_at: 0,
+        summary: ''
+      },
+      object: 'list',
+      session_id: 'session-1'
+    })
+  })
+
+  it('rejects a malformed folded descriptor with a contract-specific error', async () => {
+    api.mockResolvedValue({
+      data: [],
+      folded: { exists: true },
+      session_id: 'session-1'
+    })
+
+    await expect(getSessionDisplayMessages('session-1')).rejects.toThrow(
+      'Invalid session display response: malformed folded descriptor'
+    )
   })
 
   it('requests lazy archive pages with stable cursor and bounded limit', async () => {

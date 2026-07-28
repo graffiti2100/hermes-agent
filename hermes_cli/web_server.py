@@ -8102,13 +8102,47 @@ async def get_session_latest_descendant(session_id: str):
     }
 
 @app.get("/api/sessions/{session_id}/messages")
-async def get_session_messages(session_id: str, profile: Optional[str] = None):
+async def get_session_messages(
+    session_id: str,
+    profile: Optional[str] = None,
+    view: str = "active",
+    cursor: Optional[str] = None,
+    limit: Optional[str] = None,
+):
     db = _open_session_db_for_profile(profile)
     try:
         sid = db.resolve_session_id(session_id)
         if not sid:
             raise HTTPException(status_code=404, detail="Session not found")
         sid = db.resolve_resume_session_id(sid)
+
+        selected_view = str(view or "active").strip().lower()
+        if selected_view == "display":
+            projection = db.get_display_transcript(sid)
+            projection["object"] = "hermes.session.display"
+            return projection
+
+        if selected_view == "archive_dialogue":
+            try:
+                parsed_cursor = int(cursor) if cursor not in (None, "") else None
+                if parsed_cursor is not None and parsed_cursor < 0:
+                    raise ValueError
+                parsed_limit = int(limit) if limit not in (None, "") else 50
+                if parsed_limit < 1 or parsed_limit > 100:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Invalid archive cursor or limit")
+
+            page = db.get_archive_dialogue(sid, cursor=parsed_cursor, limit=parsed_limit)
+            page["object"] = "hermes.session.archive_dialogue"
+            return page
+
+        if selected_view != "active":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported message view: {selected_view}",
+            )
+
         messages = db.get_messages(sid)
         return {"session_id": sid, "messages": messages}
     finally:

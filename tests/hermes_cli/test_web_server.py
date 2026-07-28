@@ -1016,6 +1016,102 @@ class TestWebServerEndpoints:
         assert payload["session_id"] == "desktop-tip"
         assert [m["content"] for m in payload["messages"]] == ["after compression"]
 
+    def test_session_message_views_match_desktop_contract(self):
+        """The Desktop sidecar must expose the same folded views as api_server."""
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            db.create_session(session_id="desktop-display", source="desktop")
+            db.append_message("desktop-display", role="user", content="archived user")
+            db.append_message(
+                "desktop-display",
+                role="assistant",
+                content="archived answer",
+                finish_reason="stop",
+            )
+            db.archive_and_compact(
+                "desktop-display",
+                [
+                    {
+                        "role": "assistant",
+                        "content": "summary for Desktop",
+                        "_compressed_summary": True,
+                    },
+                    {"role": "user", "content": "recent user"},
+                    {
+                        "role": "assistant",
+                        "content": "recent answer",
+                        "finish_reason": "stop",
+                    },
+                ],
+            )
+        finally:
+            db.close()
+
+        legacy = self.client.get("/api/sessions/desktop-display/messages")
+        assert legacy.status_code == 200
+        assert set(legacy.json()) == {"messages", "session_id"}
+
+        display = self.client.get(
+            "/api/sessions/desktop-display/messages?view=display"
+        )
+        assert display.status_code == 200
+        payload = display.json()
+        assert payload["object"] == "hermes.session.display"
+        assert payload["session_id"] == "desktop-display"
+        assert payload["folded"]["exists"] is True
+        assert payload["folded"]["summary"] == "summary for Desktop"
+        assert payload["folded"]["dialogue_count"] == 2
+        assert [row["content"] for row in payload["data"]] == [
+            "recent user",
+            "recent answer",
+        ]
+
+        archive = self.client.get(
+            "/api/sessions/desktop-display/messages"
+            "?view=archive_dialogue&limit=1"
+        )
+        assert archive.status_code == 200
+        page = archive.json()
+        assert page["object"] == "hermes.session.archive_dialogue"
+        assert [row["content"] for row in page["data"]] == ["archived user"]
+        assert page["next_cursor"] is not None
+
+        page_two = self.client.get(
+            "/api/sessions/desktop-display/messages"
+            f"?view=archive_dialogue&limit=1&cursor={page['next_cursor']}"
+        )
+        assert page_two.status_code == 200
+        assert [row["content"] for row in page_two.json()["data"]] == [
+            "archived answer"
+        ]
+        assert page_two.json()["next_cursor"] is None
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "view=archive_dialogue&cursor=-1",
+            "view=archive_dialogue&cursor=bad",
+            "view=archive_dialogue&limit=0",
+            "view=archive_dialogue&limit=101",
+            "view=unknown",
+        ],
+    )
+    def test_session_message_views_reject_invalid_queries(self, query):
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            db.create_session(session_id="desktop-invalid-view", source="desktop")
+        finally:
+            db.close()
+
+        response = self.client.get(
+            f"/api/sessions/desktop-invalid-view/messages?{query}"
+        )
+        assert response.status_code == 400
+
     def test_get_sessions_archived_is_boolean(self):
         from hermes_state import SessionDB
 

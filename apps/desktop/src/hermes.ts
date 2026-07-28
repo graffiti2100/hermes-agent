@@ -17,6 +17,7 @@ import type {
   DebugShareResponse,
   ElevenLabsVoicesResponse,
   EnvVarInfo,
+  FoldedTranscriptDescriptor,
   HermesConfig,
   HermesConfigRecord,
   LogsResponse,
@@ -45,6 +46,7 @@ import type {
   SessionArchiveDialogueResponse,
   SessionDisplayMessagesResponse,
   SessionInfo,
+  SessionMessage,
   SessionMessagesResponse,
   SessionSearchResponse,
   SkillHubPreview,
@@ -305,18 +307,87 @@ export function getSessionMessages(id: string, profile?: string | null): Promise
   })
 }
 
-export function getSessionDisplayMessages(
+function emptyFoldedTranscriptDescriptor(): FoldedTranscriptDescriptor {
+  return {
+    dialogue_count: 0,
+    exists: false,
+    last_compacted_at: 0,
+    summary: ''
+  }
+}
+
+function isFoldedTranscriptDescriptor(value: unknown): value is FoldedTranscriptDescriptor {
+  if (value == null || typeof value !== 'object') {
+    return false
+  }
+
+  const descriptor = value as Record<string, unknown>
+
+  return (
+    typeof descriptor.dialogue_count === 'number' &&
+    typeof descriptor.exists === 'boolean' &&
+    typeof descriptor.last_compacted_at === 'number' &&
+    typeof descriptor.summary === 'string'
+  )
+}
+
+export function normalizeSessionDisplayMessagesResponse(value: unknown): SessionDisplayMessagesResponse {
+  if (value == null || typeof value !== 'object') {
+    throw new Error('Invalid session display response: expected an object')
+  }
+
+  const response = value as Record<string, unknown>
+
+  if (typeof response.session_id !== 'string') {
+    throw new Error('Invalid session display response: missing session_id')
+  }
+
+  const rows = Array.isArray(response.data)
+    ? response.data
+    : Array.isArray(response.messages)
+      ? response.messages
+      : null
+
+  if (rows == null) {
+    throw new Error('Invalid session display response: missing data or messages')
+  }
+
+  let folded: FoldedTranscriptDescriptor
+
+  if (response.folded == null) {
+    // Older Desktop sidecars and remote gateways ignore `view=display`.
+    // Preserve readable history while folded metadata remains unavailable.
+    folded = emptyFoldedTranscriptDescriptor()
+  } else if (isFoldedTranscriptDescriptor(response.folded)) {
+    folded = response.folded
+  } else {
+    throw new Error('Invalid session display response: malformed folded descriptor')
+  }
+
+  return {
+    ...(typeof response.object === 'string' ? { object: response.object } : {}),
+    data: rows as SessionMessage[],
+    folded,
+    session_id: response.session_id
+  }
+}
+
+export async function getSessionDisplayMessages(
   id: string,
   profile?: string | null
 ): Promise<SessionDisplayMessagesResponse> {
   const query = new URLSearchParams({ view: 'display' })
 
-  if (profile) query.set('profile', profile)
+  if (profile) {
+    query.set('profile', profile)
+  }
 
-  return window.hermesDesktop.api<SessionDisplayMessagesResponse>({
-    ...(profile ? { profile } : {}),
-    path: `/api/sessions/${encodeURIComponent(id)}/messages?${query.toString()}`
-  })
+  return normalizeSessionDisplayMessagesResponse(
+    await window.hermesDesktop.api<unknown>({
+      ...(profile ? { profile } : {}),
+      path: `/api/sessions/${encodeURIComponent(id)}/messages?${query.toString()}`
+    })
+  )
 }
 
 export function getSessionArchiveDialogue(
@@ -325,8 +396,13 @@ export function getSessionArchiveDialogue(
 ): Promise<SessionArchiveDialogueResponse> {
   const query = new URLSearchParams({ limit: String(options.limit ?? 50), view: 'archive_dialogue' })
 
-  if (options.cursor != null) query.set('cursor', String(options.cursor))
-  if (options.profile) query.set('profile', options.profile)
+  if (options.cursor != null) {
+    query.set('cursor', String(options.cursor))
+  }
+
+  if (options.profile) {
+    query.set('profile', options.profile)
+  }
 
   return window.hermesDesktop.api<SessionArchiveDialogueResponse>({
     ...(options.profile ? { profile: options.profile } : {}),
