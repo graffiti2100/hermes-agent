@@ -3,7 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { listPackage } from '@electron/asar'
+import packageValidation from './desktop-package-validation.cjs'
+
+const { DesktopPackageValidationError, validateDesktopPackage } = packageValidation
 
 const DESKTOP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const PACKAGE_JSON = JSON.parse(fs.readFileSync(path.join(DESKTOP_ROOT, 'package.json'), 'utf8'))
@@ -21,30 +23,21 @@ const APP = (() => {
     const appPath = path.join(RELEASE_ROOT, `mac-${ARCH}`, 'Hermes.app')
     return {
       appPath,
-      binary: path.join(appPath, 'Contents', 'MacOS', 'Hermes'),
-      resourcesPath: path.join(appPath, 'Contents', 'Resources'),
-      asarPath: path.join(appPath, 'Contents', 'Resources', 'app.asar'),
-      unpackedDistIndex: path.join(appPath, 'Contents', 'Resources', 'app.asar.unpacked', 'dist', 'index.html')
+      binary: path.join(appPath, 'Contents', 'MacOS', 'Hermes')
     }
   }
   if (PLATFORM === 'win32') {
     const unpacked = path.join(RELEASE_ROOT, 'win-unpacked')
     return {
       appPath: unpacked,
-      binary: path.join(unpacked, 'Hermes.exe'),
-      resourcesPath: path.join(unpacked, 'resources'),
-      asarPath: path.join(unpacked, 'resources', 'app.asar'),
-      unpackedDistIndex: path.join(unpacked, 'resources', 'app.asar.unpacked', 'dist', 'index.html')
+      binary: path.join(unpacked, 'Hermes.exe')
     }
   }
   // linux unpacked layout matches windows but with different binary name
   const unpacked = path.join(RELEASE_ROOT, 'linux-unpacked')
   return {
     appPath: unpacked,
-    binary: path.join(unpacked, 'hermes'),
-    resourcesPath: path.join(unpacked, 'resources'),
-    asarPath: path.join(unpacked, 'resources', 'app.asar'),
-    unpackedDistIndex: path.join(unpacked, 'resources', 'app.asar.unpacked', 'dist', 'index.html')
+    binary: path.join(unpacked, 'hermes')
   }
 })()
 
@@ -81,21 +74,6 @@ function run(command, args, options = {}) {
 
 function exists(target) {
   return fs.existsSync(target)
-}
-
-// Match nodepty native binding location to what main.cjs's resolver fallback
-// expects (apps/desktop/electron/main.cjs, packaged-build branch).  Upstream
-// node-pty 1.x is N-API based and ships per-arch prebuilts under
-// prebuilds/<platform>-<arch>/ instead of build/Release/.  We check the
-// per-arch dir since that's what stage-native-deps actually copies.
-function expectedNativeDepPaths() {
-  const root = path.join(APP.resourcesPath, 'native-deps', 'node-pty')
-  const prebuildsDir = path.join(root, 'prebuilds', `${PLATFORM}-${ARCH}`)
-  return {
-    packageJson: path.join(root, 'package.json'),
-    prebuildsDir,
-    libIndex: path.join(root, 'lib', 'index.js')
-  }
 }
 
 function ensurePlatformBuilds() {
@@ -275,93 +253,20 @@ function launchFresh() {
   return { runtimeRoot: path.join(hermesHome, 'hermes-agent', 'venv') }
 }
 
-// Validate the packaged bundle matches the thin-installer architecture:
-//   - The Hermes Agent Python payload is NOT shipped (it's fetched at first
-//     launch via install.ps1's stage protocol).
-//   - install-stamp.json IS shipped in resources/ with a valid commit + branch.
-//   - native-deps/@homebridge/node-pty-prebuilt-multiarch/ IS shipped with
-//     the package.json + lib/ + at least one .node binary (the renderer's
-//     integrated terminal needs this; see Phase 1F.6).
-//   - The renderer's dist/index.html is reachable (either unpacked or
-//     inside app.asar).
 function validateBundle() {
-  if (!exists(APP.binary)) {
-    die(`Missing packaged app binary: ${APP.binary}`)
-  }
-
-  // Negative assertion: the OLD fat-installer factory payload must NOT be
-  // present anymore. If a stray ship of hermes_cli sneaks back in we want
-  // to fail loudly rather than re-introduce the 400MB delta we just removed.
-  const staleFactoryMarker = path.join(APP.resourcesPath, 'hermes-agent', 'hermes_cli', 'main.py')
-  if (exists(staleFactoryMarker)) {
-    die(
-      `Thin-installer regression: factory-payload file should NOT be in the package: ${staleFactoryMarker}`
-    )
-  }
-
-  // Positive assertion: install-stamp.json carries a sane commit + branch
-  const stampPath = path.join(APP.resourcesPath, 'install-stamp.json')
-  if (!exists(stampPath)) {
-    die(`Missing install-stamp.json (required for first-launch bootstrap pinning): ${stampPath}`)
-  }
-  let stamp
   try {
-    stamp = JSON.parse(fs.readFileSync(stampPath, 'utf8'))
-  } catch (err) {
-    die(`install-stamp.json is not valid JSON: ${err.message}`)
-  }
-  if (!stamp.commit || typeof stamp.commit !== 'string' || stamp.commit.length < 7) {
-    die(`install-stamp.json is missing a usable commit field: ${JSON.stringify(stamp)}`)
-  }
-  if (!stamp.branch || typeof stamp.branch !== 'string') {
-    die(`install-stamp.json is missing the branch field: ${JSON.stringify(stamp)}`)
-  }
-
-  // Positive assertion: node-pty native deps shipped
-  const native = expectedNativeDepPaths()
-  if (!exists(native.packageJson)) {
-    die(`Missing node-pty package.json in resources/native-deps: ${native.packageJson}`)
-  }
-  if (!exists(native.libIndex)) {
-    die(`Missing node-pty lib/index.js in resources/native-deps: ${native.libIndex}`)
-  }
-  if (!exists(native.prebuildsDir)) {
-    die(`Missing node-pty prebuilds dir for ${PLATFORM}-${ARCH}: ${native.prebuildsDir}`)
-  }
-  const nodeBinaries = fs.readdirSync(native.prebuildsDir).filter(name => name.endsWith('.node'))
-  if (nodeBinaries.length === 0) {
-    die(`No .node native binaries found in: ${native.prebuildsDir}`)
-  }
-  // Darwin requires a runtime-execed spawn-helper alongside pty.node; missing
-  // it manifests as "ENOENT: spawn-helper" on first pty.spawn() call.
-  if (PLATFORM === 'darwin') {
-    const spawnHelper = path.join(native.prebuildsDir, 'spawn-helper')
-    if (!exists(spawnHelper)) {
-      die(`Missing node-pty spawn-helper (required on darwin): ${spawnHelper}`)
+    return validateDesktopPackage(APP.appPath, { platform: PLATFORM, arch: ARCH })
+  } catch (error) {
+    if (error instanceof DesktopPackageValidationError) {
+      die(`[${error.code}] ${error.message}`)
     }
+    throw error
   }
-
-  // Renderer payload check (either unpacked or in the asar)
-  if (exists(APP.unpackedDistIndex)) {
-    return { stamp, nodeBinaries }
-  }
-  if (!exists(APP.asarPath)) {
-    die(`Missing renderer payload: neither ${APP.unpackedDistIndex} nor ${APP.asarPath} exists`)
-  }
-  const files = listPackage(APP.asarPath)
-  // Normalize separators because @electron/asar's listPackage returns
-  // backslash-prefixed entries on Windows ('\\dist\\index.html') and
-  // forward-slash on Unix.
-  const normalized = files.map(f => f.replace(/\\/g, '/').replace(/^\/+/, ''))
-  if (!normalized.includes('dist/index.html')) {
-    die(`Missing renderer payload file in app.asar: ${APP.asarPath} (expected dist/index.html)`)
-  }
-  return { stamp, nodeBinaries }
 }
 
 function printArtifacts(options = {}) {
   const runtimeRoot = options.runtimeRoot || VENV_ROOT
-  const stamp = options.stamp
+  const stamp = options.installStamp
 
   console.log('\nDesktop artifacts:')
   console.log(`  app: ${APP.appPath}`)
@@ -375,8 +280,8 @@ function printArtifacts(options = {}) {
   if (stamp) {
     console.log(`  install-stamp: ${stamp.commit.slice(0, 12)} on ${stamp.branch}`)
   }
-  if (options.nodeBinaries && options.nodeBinaries.length > 0) {
-    console.log(`  node-pty binaries: ${options.nodeBinaries.join(', ')}`)
+  if (options.nativeDeps?.binaries.length > 0) {
+    console.log(`  node-pty binaries: ${options.nativeDeps.binaries.join(', ')}`)
   }
 }
 
