@@ -2,9 +2,15 @@ from __future__ import annotations
 
 import threading
 import types
+from unittest.mock import patch
 
 import pytest
 
+from agent.agent_init import _resolve_post_turn_compression_threshold
+from agent.context_compressor import ContextCompressor
+from hermes_cli.config import DEFAULT_CONFIG
+from hermes_state import SessionDB
+from run_agent import AIAgent
 from tui_gateway import server
 
 
@@ -17,7 +23,7 @@ class _TodoStore:
 
 
 class _Compressor:
-    threshold_tokens = 100
+    threshold_tokens = 1
 
     def __init__(self, decision=True):
         self.decision = decision
@@ -26,6 +32,35 @@ class _Compressor:
     def should_compress(self, rough_tokens):
         self.calls.append(rough_tokens)
         return self.decision
+
+
+class _ThresholdAwareCompressor:
+    context_length = 372_000
+    threshold_percent = 0.85
+    threshold_tokens = 316_200
+    max_tokens = None
+
+    def __init__(self, *, blocked: bool = False):
+        self.blocked = blocked
+        self.calls: list[int] = []
+
+    def threshold_tokens_for_percent(self, threshold_percent: float) -> int:
+        return int(self.context_length * threshold_percent)
+
+    def should_compress(self, rough_tokens: int) -> bool:
+        self.calls.append(rough_tokens)
+        return rough_tokens >= self.threshold_tokens and not self.blocked
+
+
+def _threshold_session(*, post_turn_threshold=0.75, blocked=False):
+    session = _session(
+        todos=[{"id": "1", "content": "next", "status": "pending"}],
+    )
+    compressor = _ThresholdAwareCompressor(blocked=blocked)
+    session["agent"].context_compressor = compressor
+    if post_turn_threshold is not None:
+        session["agent"].post_turn_compression_threshold_percent = post_turn_threshold
+    return session
 
 
 def _session(*, todos=(), enabled=True, decision=True, history=None):
@@ -152,6 +187,174 @@ def test_below_threshold_is_ineligible():
     assert eligible is False
     assert reason == "skip_below_threshold"
     assert rough > 0
+
+
+@pytest.mark.parametrize(
+    ("rough_tokens", "expected_eligible"),
+    [
+        (290_968, True),
+        (292_381, True),
+        (296_640, True),
+        (258_524, False),
+    ],
+)
+def test_configured_post_turn_threshold_replays_observed_cases(
+    monkeypatch, rough_tokens, expected_eligible
+):
+    session = _threshold_session(post_turn_threshold=0.75)
+    monkeypatch.setattr(
+        "agent.model_metadata.estimate_request_tokens_rough",
+        lambda *_args, **_kwargs: rough_tokens,
+    )
+
+    eligible, reason, rough = server._should_start_post_turn_compaction(
+        session,
+        result={"status": "complete", "final_response": "report"},
+        goal_followup=None,
+    )
+
+    assert eligible is expected_eligible
+    assert rough == rough_tokens
+    assert session["agent"].context_compressor.threshold_tokens == 316_200
+    if expected_eligible:
+        assert reason == "eligible_active_todo"
+        # The canonical 85% gate is probed at its own threshold so cooldown and
+        # anti-thrashing remain authoritative without lowering Pre-API policy.
+        assert session["agent"].context_compressor.calls == [316_200]
+    else:
+        assert reason == "skip_below_threshold"
+        assert session["agent"].context_compressor.calls == []
+
+
+def test_missing_post_turn_setting_falls_back_to_main_threshold(monkeypatch):
+    session = _threshold_session(post_turn_threshold=None)
+    monkeypatch.setattr(
+        "agent.model_metadata.estimate_request_tokens_rough",
+        lambda *_args, **_kwargs: 290_968,
+    )
+
+    eligible, reason, rough = server._should_start_post_turn_compaction(
+        session,
+        result={"status": "complete", "final_response": "report"},
+        goal_followup=None,
+    )
+
+    assert (eligible, reason, rough) == (False, "skip_below_threshold", 290_968)
+    assert session["agent"].context_compressor.calls == []
+
+
+def test_post_turn_threshold_does_not_bypass_compression_block(monkeypatch):
+    session = _threshold_session(post_turn_threshold=0.75, blocked=True)
+    monkeypatch.setattr(
+        "agent.model_metadata.estimate_request_tokens_rough",
+        lambda *_args, **_kwargs: 290_968,
+    )
+
+    eligible, reason, rough = server._should_start_post_turn_compaction(
+        session,
+        result={"status": "complete", "final_response": "report"},
+        goal_followup=None,
+    )
+
+    assert (eligible, reason, rough) == (False, "skip_below_threshold", 290_968)
+    assert session["agent"].context_compressor.calls == [316_200]
+
+
+@pytest.mark.parametrize(
+    ("compression_config", "expected"),
+    [
+        ({}, 0.85),
+        ({"post_turn_threshold": None}, 0.85),
+        ({"post_turn_threshold": 0.75}, 0.75),
+        ({"post_turn_threshold": 0.90}, 0.85),
+        ({"post_turn_threshold": "invalid"}, 0.85),
+        ({"post_turn_threshold": float("nan")}, 0.85),
+        ({"post_turn_threshold": 0}, 0.85),
+    ],
+)
+def test_post_turn_threshold_resolution(compression_config, expected):
+    assert _resolve_post_turn_compression_threshold(
+        compression_config,
+        pre_api_threshold=0.85,
+    ) == expected
+
+
+def test_default_config_preserves_missing_setting_fallback():
+    assert DEFAULT_CONFIG["compression"]["post_turn_threshold"] is None
+
+
+@pytest.mark.parametrize(
+    ("post_turn_threshold", "expected"),
+    [(None, None), (0.75, 0.75)],
+)
+def test_agent_init_wires_post_turn_threshold(
+    monkeypatch,
+    tmp_path,
+    post_turn_threshold,
+    expected,
+):
+    from hermes_cli import config as config_mod
+
+    compression = {
+        "enabled": True,
+        "threshold": 0.85,
+        "target_ratio": 0.20,
+        "protect_first_n": 3,
+        "protect_last_n": 20,
+    }
+    if post_turn_threshold is not None:
+        compression["post_turn_threshold"] = post_turn_threshold
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda: {
+            "compression": compression,
+            "prompt_caching": {"cache_ttl": "5m"},
+            "sessions": {},
+            "bedrock": {},
+        },
+    )
+
+    agent = AIAgent(
+        base_url="https://chatgpt.com/backend-api/codex",
+        api_key="test-key",
+        provider="openai-codex",
+        model="gpt-5.6-sol",
+        enabled_toolsets=[],
+        disabled_toolsets=[],
+        quiet_mode=True,
+        skip_memory=True,
+        session_db=SessionDB(db_path=tmp_path / "state.db"),
+        session_id="post-turn-threshold-test",
+    )
+
+    assert agent.post_turn_compression_threshold_percent == expected
+    compressor = agent.context_compressor
+    assert compressor.threshold_tokens == int(compressor.context_length * 0.85)
+    effective_post_turn_tokens = server._effective_post_turn_threshold_tokens(
+        agent,
+        compressor,
+    )
+    expected_ratio = 0.85 if expected is None else expected
+    assert effective_post_turn_tokens == int(
+        compressor.context_length * expected_ratio
+    )
+
+
+def test_builtin_compressor_resolves_post_turn_tokens_without_mutating_main():
+    with patch(
+        "agent.context_compressor.get_model_context_length",
+        return_value=372_000,
+    ):
+        compressor = ContextCompressor(
+            model="test/model",
+            threshold_percent=0.85,
+            quiet_mode=True,
+        )
+
+    assert compressor.threshold_tokens == 316_200
+    assert compressor.threshold_tokens_for_percent(0.75) == 279_000
+    assert compressor.threshold_tokens == 316_200
 
 
 def test_estimate_includes_system_prompt_and_tools(monkeypatch):
@@ -299,15 +502,17 @@ def test_final_message_is_emitted_before_post_turn_compaction(monkeypatch):
 
 
 def test_post_turn_compaction_syncs_rotation_and_logs_scalars(monkeypatch):
-    session = _session(
-        todos=[{"id": "1", "content": "next", "status": "pending"}],
-        decision=True,
-    )
+    session = _threshold_session(post_turn_threshold=0.75)
     session["agent"].session_id = "parent"
     session["session_key"] = "parent"
     session["post_turn_compacting"] = True
     events = []
     logs = []
+
+    monkeypatch.setattr(
+        "agent.model_metadata.estimate_request_tokens_rough",
+        lambda *_args, **_kwargs: 290_968,
+    )
 
     def fake_compress(seen_session, *, approx_tokens=None, **_kwargs):
         assert seen_session is session
@@ -335,6 +540,11 @@ def test_post_turn_compaction_syncs_rotation_and_logs_scalars(monkeypatch):
     assert events[-1] == ("status", "ready")
     assert logs
     assert all("report" not in repr(entry) for entry in logs)
+    rendered_logs = " ".join(repr(entry) for entry in logs)
+    assert "post_turn_threshold_tokens=%s" in rendered_logs
+    assert "pre_api_threshold_tokens=%s" in rendered_logs
+    assert "279000" in rendered_logs
+    assert "316200" in rendered_logs
 
 
 def test_post_turn_compaction_failure_keeps_parent_and_does_not_raise(monkeypatch):

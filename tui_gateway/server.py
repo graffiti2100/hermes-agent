@@ -2900,6 +2900,34 @@ def _active_todo_count(agent: Any) -> int:
     )
 
 
+def _effective_post_turn_threshold_tokens(agent: Any, compressor: Any) -> int:
+    """Resolve the post-turn-only threshold without mutating the compressor."""
+    pre_api_threshold_tokens = int(getattr(compressor, "threshold_tokens", 0) or 0)
+    threshold_percent = getattr(
+        agent,
+        "post_turn_compression_threshold_percent",
+        None,
+    )
+    if threshold_percent is None:
+        return pre_api_threshold_tokens
+
+    resolver = getattr(compressor, "threshold_tokens_for_percent", None)
+    try:
+        if callable(resolver):
+            resolved = int(resolver(float(threshold_percent)))
+        else:
+            context_length = int(getattr(compressor, "context_length", 0) or 0)
+            if context_length <= 0:
+                return pre_api_threshold_tokens
+            resolved = int(context_length * float(threshold_percent))
+    except (TypeError, ValueError, OverflowError):
+        return pre_api_threshold_tokens
+
+    if pre_api_threshold_tokens > 0:
+        resolved = min(resolved, pre_api_threshold_tokens)
+    return max(1, resolved)
+
+
 def _should_start_post_turn_compaction(
     session: dict,
     *,
@@ -2908,9 +2936,10 @@ def _should_start_post_turn_compaction(
 ) -> tuple[bool, str, int]:
     """Return whether a delivered Desktop/TUI turn should compact now.
 
-    This gate reuses the canonical rough request estimator and compressor
-    threshold. It reads structured continuation state only; response prose is
-    never parsed for a next-step signal.
+    This gate reuses the canonical rough request estimator and automatic-
+    compression policy, with an optional lower post-turn-only threshold. It
+    reads structured continuation state only; response prose is never parsed
+    for a next-step signal.
     """
     status = str(result.get("status") or "")
     final_response = result.get("final_response")
@@ -2949,7 +2978,21 @@ def _should_start_post_turn_compaction(
             system_prompt=getattr(agent, "_cached_system_prompt", "") or "",
             tools=getattr(agent, "tools", None) or None,
         )
-        if not compressor.should_compress(rough_tokens):
+        post_turn_threshold_tokens = _effective_post_turn_threshold_tokens(
+            agent,
+            compressor,
+        )
+        if rough_tokens < post_turn_threshold_tokens:
+            return False, "skip_below_threshold", rough_tokens
+
+        # ``should_compress`` also carries cooldown and anti-thrashing policy.
+        # Probe at least the unchanged Pre-API threshold so a lower post-turn
+        # threshold never bypasses those canonical automatic-compression blocks.
+        pre_api_threshold_tokens = int(
+            getattr(compressor, "threshold_tokens", 0) or 0
+        )
+        policy_probe_tokens = max(rough_tokens, pre_api_threshold_tokens)
+        if not compressor.should_compress(policy_probe_tokens):
             return False, "skip_below_threshold", rough_tokens
     except Exception:
         return False, "skip_pressure_error", 0
@@ -2973,7 +3016,13 @@ def _run_post_turn_opportunistic_compaction(
     )
     agent = session.get("agent")
     compressor = getattr(agent, "context_compressor", None)
-    threshold_tokens = int(getattr(compressor, "threshold_tokens", 0) or 0)
+    pre_api_threshold_tokens = int(
+        getattr(compressor, "threshold_tokens", 0) or 0
+    )
+    post_turn_threshold_tokens = _effective_post_turn_threshold_tokens(
+        agent,
+        compressor,
+    )
     try:
         active_todos = _active_todo_count(agent) if agent is not None else 0
     except Exception:
@@ -2982,11 +3031,13 @@ def _run_post_turn_opportunistic_compaction(
 
     logger.info(
         "Post-turn compaction decision: sid=%s reason=%s rough_tokens=%s "
-        "threshold_tokens=%s active_todos=%s goal_followup=%s",
+        "post_turn_threshold_tokens=%s pre_api_threshold_tokens=%s "
+        "active_todos=%s goal_followup=%s",
         sid,
         reason,
         rough_tokens,
-        threshold_tokens,
+        post_turn_threshold_tokens,
+        pre_api_threshold_tokens,
         active_todos,
         has_goal_followup,
     )
@@ -3012,12 +3063,14 @@ def _run_post_turn_opportunistic_compaction(
         new_session_key = str(session.get("session_key") or "")
         logger.info(
             "Post-turn compaction complete: sid=%s reason=%s rough_tokens=%s "
-            "threshold_tokens=%s active_todos=%s goal_followup=%s "
-            "queued_prompt=%s removed_messages=%s rotated_session=%s elapsed_seconds=%.3f",
+            "post_turn_threshold_tokens=%s pre_api_threshold_tokens=%s "
+            "active_todos=%s goal_followup=%s queued_prompt=%s "
+            "removed_messages=%s rotated_session=%s elapsed_seconds=%.3f",
             sid,
             reason,
             rough_tokens,
-            threshold_tokens,
+            post_turn_threshold_tokens,
+            pre_api_threshold_tokens,
             active_todos,
             has_goal_followup,
             bool(session.get("queued_prompt")),
@@ -3028,10 +3081,13 @@ def _run_post_turn_opportunistic_compaction(
     except Exception as exc:
         logger.warning(
             "Post-turn compaction failed: sid=%s reason=%s rough_tokens=%s "
+            "post_turn_threshold_tokens=%s pre_api_threshold_tokens=%s "
             "error_type=%s elapsed_seconds=%.3f",
             sid,
             reason,
             rough_tokens,
+            post_turn_threshold_tokens,
+            pre_api_threshold_tokens,
             type(exc).__name__,
             time.perf_counter() - started_at,
         )

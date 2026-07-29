@@ -1269,6 +1269,14 @@ class ContextCompressor(ContextEngine):
         self.last_rough_tokens_when_real_prompt_fit = max(baseline, rough_tokens)
         return True
 
+    def threshold_tokens_for_percent(self, threshold_percent: float) -> int:
+        """Return a token threshold using the canonical input-budget rules."""
+        return self._compute_threshold_tokens(
+            self.context_length,
+            threshold_percent,
+            self.max_tokens,
+        )
+
     def should_compress(self, prompt_tokens: int = None) -> bool:
         """Check if context exceeds the compression threshold."""
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens

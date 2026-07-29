@@ -20,6 +20,7 @@ preserved.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sys
@@ -84,6 +85,46 @@ def _build_codex_gpt55_autoraise_notice(autoraise: Dict[str, float]) -> str:
         f"summarizing.\n"
         f"  Opt back out: hermes config set compression.codex_gpt55_autoraise false"
     )
+
+
+def _resolve_post_turn_compression_threshold(
+    compression_config: Dict[str, Any],
+    *,
+    pre_api_threshold: float,
+) -> float:
+    """Resolve the post-turn ratio, preserving the historical missing-key path."""
+    raw_value = compression_config.get("post_turn_threshold")
+    if raw_value is None:
+        return pre_api_threshold
+
+    try:
+        candidate = float(raw_value)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid compression.post_turn_threshold=%r; using Pre-API threshold %.3f",
+            raw_value,
+            pre_api_threshold,
+        )
+        return pre_api_threshold
+
+    if not math.isfinite(candidate) or candidate <= 0:
+        logger.warning(
+            "Invalid compression.post_turn_threshold=%r; using Pre-API threshold %.3f",
+            raw_value,
+            pre_api_threshold,
+        )
+        return pre_api_threshold
+
+    if candidate > pre_api_threshold:
+        logger.warning(
+            "compression.post_turn_threshold %.3f exceeds effective Pre-API "
+            "threshold %.3f; clamping to %.3f",
+            candidate,
+            pre_api_threshold,
+            pre_api_threshold,
+        )
+        return pre_api_threshold
+    return candidate
 
 
 def _normalized_custom_base_url(value: Any) -> str:
@@ -1450,6 +1491,15 @@ def init_agent(
                 }
     except Exception:
         pass
+    _raw_post_turn_threshold = _compression_cfg.get("post_turn_threshold")
+    agent.post_turn_compression_threshold_percent = (
+        None
+        if _raw_post_turn_threshold is None
+        else _resolve_post_turn_compression_threshold(
+            _compression_cfg,
+            pre_api_threshold=compression_threshold,
+        )
+    )
     compression_enabled = str(_compression_cfg.get("enabled", True)).lower() in {"true", "1", "yes"}
     compression_target_ratio = float(_compression_cfg.get("target_ratio", 0.20))
     compression_protect_last = int(_compression_cfg.get("protect_last_n", 20))
