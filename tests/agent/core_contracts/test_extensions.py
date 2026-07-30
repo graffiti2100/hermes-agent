@@ -29,6 +29,14 @@ class _TCBRecordSubclass(TCBModuleRecord):
     pass
 
 
+class _AdmissionRequestSubclass(ExtensionAdmissionRequest):
+    pass
+
+
+class _TCBManifestSubclass(TCBManifest):
+    pass
+
+
 class _TupleSubclass(tuple):
     pass
 
@@ -159,6 +167,27 @@ def test_tcb_manifest_rejects_record_and_tuple_subclasses():
     records = _TupleSubclass((exact_record,))
     with pytest.raises(ContractError):
         TCBManifest(records, compute_tcb_manifest_digest(records))
+
+
+def test_extension_decision_rejects_request_and_manifest_subclasses():
+    manifest = _manifest()
+    request = _request()
+    request_subclass = _AdmissionRequestSubclass(
+        request.extension_id,
+        request.module_name,
+        request.source_kind,
+        request.requested_mode,
+        request.source_digest,
+        request.reviewed_manifest_revision,
+        request.isolation_attestation,
+    )
+    manifest_subclass = _TCBManifestSubclass(
+        manifest.records,
+        manifest.manifest_digest,
+    )
+
+    assert not decide_extension_admission(request_subclass, manifest).allowed
+    assert not decide_extension_admission(request, manifest_subclass).allowed
 
 
 @pytest.mark.parametrize(

@@ -31,17 +31,21 @@ class TCBModuleRecord(CanonicalContract):
     reviewed_manifest_revision: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.module_name, str) or _MODULE_NAME.fullmatch(
+        if type(self.module_name) is not str or _MODULE_NAME.fullmatch(
             self.module_name
         ) is None:
             raise ContractError("TCB module name is invalid")
         _require_digest(self.source_digest, "TCB source digest")
+        if type(self.reviewed_manifest_revision) is not str:
+            raise ContractError("reviewed manifest revision must be exactly str")
         ContractId(self.reviewed_manifest_revision)
 
 
 def compute_tcb_manifest_digest(records: tuple[TCBModuleRecord, ...]) -> str:
-    if not isinstance(records, tuple):
+    if type(records) is not tuple:
         raise ContractError("TCB records must be an immutable tuple")
+    if any(type(record) is not TCBModuleRecord for record in records):
+        raise ContractError("TCB records must contain exact TCBModuleRecord values")
     return sha256_bytes(canonical_json_bytes(records))
 
 
@@ -51,11 +55,11 @@ class TCBManifest(CanonicalContract):
     manifest_digest: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.records, tuple) or not self.records:
+        if type(self.records) is not tuple or not self.records:
             raise ContractError("TCB manifest requires an immutable non-empty tuple")
         modules: set[str] = set()
         for record in self.records:
-            if not isinstance(record, TCBModuleRecord):
+            if type(record) is not TCBModuleRecord:
                 raise ContractError("TCB manifest contains an invalid record")
             if record.module_name in modules:
                 raise ContractError(f"duplicate TCB module: {record.module_name}")
@@ -91,6 +95,8 @@ class OSIsolationAttestation(CanonicalContract):
     same_user_only: bool
 
     def __post_init__(self) -> None:
+        if type(self.os_identity) is not str:
+            raise ContractError("OS identity must be exactly str")
         ContractId(self.os_identity)
         for field_name in (
             "canonical_db_access",
@@ -99,17 +105,8 @@ class OSIsolationAttestation(CanonicalContract):
             "serialized_only",
             "same_user_only",
         ):
-            if not isinstance(getattr(self, field_name), bool):
+            if type(object.__getattribute__(self, field_name)) is not bool:
                 raise ContractError(f"{field_name} must be boolean")
-
-    def proves_required_isolation(self) -> bool:
-        return (
-            not self.canonical_db_access
-            and not self.vault_acl_access
-            and self.authenticated_rpc
-            and self.serialized_only
-            and not self.same_user_only
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,8 +120,10 @@ class ExtensionAdmissionRequest(CanonicalContract):
     isolation_attestation: OSIsolationAttestation | None = None
 
     def __post_init__(self) -> None:
+        if type(self.extension_id) is not str:
+            raise ContractError("extension ID must be exactly str")
         ContractId(self.extension_id)
-        if not isinstance(self.module_name, str) or _MODULE_NAME.fullmatch(
+        if type(self.module_name) is not str or _MODULE_NAME.fullmatch(
             self.module_name
         ) is None:
             raise ContractError("extension module name is invalid")
@@ -145,13 +144,13 @@ def decide_extension_admission(
     deny = lambda reason: ExtensionAdmissionDecision(
         allowed=False, mode=ExtensionTrustMode.DISABLED, reason=reason
     )
-    if not isinstance(request, ExtensionAdmissionRequest):
+    if type(request) is not ExtensionAdmissionRequest:
         return deny("invalid admission request")
-    if not isinstance(tcb_manifest, TCBManifest):
+    if type(tcb_manifest) is not TCBManifest:
         return deny("invalid TCB manifest")
-    if not isinstance(request.source_kind, ExtensionSourceKind):
+    if type(request.source_kind) is not ExtensionSourceKind:
         return deny("unknown or missing extension source")
-    if not isinstance(request.requested_mode, ExtensionTrustMode):
+    if type(request.requested_mode) is not ExtensionTrustMode:
         return deny("unknown or missing extension trust mode")
     if request.requested_mode is ExtensionTrustMode.DISABLED:
         return deny("extension is disabled")
@@ -159,7 +158,10 @@ def decide_extension_admission(
     if request.requested_mode is ExtensionTrustMode.TRUSTED_FIRST_PARTY:
         if request.source_kind is not ExtensionSourceKind.FIRST_PARTY_TCB:
             return deny("only first-party TCB source may run in-process")
-        if request.source_digest is None or request.reviewed_manifest_revision is None:
+        if (
+            type(request.source_digest) is not str
+            or type(request.reviewed_manifest_revision) is not str
+        ):
             return deny("trusted source digest/review revision is missing")
         for record in tcb_manifest.records:
             if (
@@ -178,16 +180,22 @@ def decide_extension_admission(
     if request.requested_mode is ExtensionTrustMode.OS_ISOLATED_RPC:
         if request.source_kind is ExtensionSourceKind.FIRST_PARTY_TCB:
             return deny("first-party TCB source requested the wrong trust mode")
-        if request.source_digest is None:
+        if type(request.source_digest) is not str:
             return deny("extension source digest is missing")
         try:
             _require_digest(request.source_digest, "extension source digest")
         except ContractError:
             return deny("extension source digest is malformed")
         attestation = request.isolation_attestation
-        if attestation is None or not isinstance(attestation, OSIsolationAttestation):
+        if type(attestation) is not OSIsolationAttestation:
             return deny("OS isolation attestation is missing")
-        if not attestation.proves_required_isolation():
+        if (
+            attestation.canonical_db_access
+            or attestation.vault_acl_access
+            or not attestation.authenticated_rpc
+            or not attestation.serialized_only
+            or attestation.same_user_only
+        ):
             return deny("attestation does not prove required OS isolation")
         return ExtensionAdmissionDecision(
             allowed=True,
@@ -300,5 +308,5 @@ class SerializedRPCEnvelope(CanonicalContract):
 
 
 def _require_digest(value: str, label: str) -> None:
-    if not isinstance(value, str) or _DIGEST.fullmatch(value) is None:
+    if type(value) is not str or _DIGEST.fullmatch(value) is None:
         raise ContractError(f"{label} must be lowercase SHA-256 hex")
