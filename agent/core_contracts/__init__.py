@@ -6,12 +6,15 @@ from .capability import (
     CapabilityName,
     CapabilityScope,
     CapabilityScopeKind,
+    parse_capability_name,
+    parse_capability_scope_kind,
 )
 from .errors import ContractConflict, ContractError, UnknownContractValue
 from .execution import (
     EXECUTION_ENVELOPE_SCHEMA_VERSION,
     ExecutionAdmissionEnvelope,
     ExecutionClass,
+    parse_execution_class,
 )
 from .extensions import (
     RPC_SCHEMA_VERSION,
@@ -23,6 +26,8 @@ from .extensions import (
     SerializedRPCEnvelope,
     TCBManifest,
     TCBModuleRecord,
+    compute_tcb_manifest_digest,
+    decide_extension_admission,
 )
 from .identity import (
     AgentGeneration,
@@ -42,6 +47,10 @@ from .identity import (
     RuntimeEpoch,
     ThreadKey,
     ToolCallId,
+    assert_payload_compatible,
+    canonical_json_bytes,
+    sha256_bytes,
+    sha256_fingerprint,
 )
 from .manifest import (
     REVIEWED_MANIFEST_SCHEMA_VERSION,
@@ -51,6 +60,9 @@ from .manifest import (
     ManifestRowKind,
     RequestedCapability,
     ReviewedManifest,
+    decide_manifest_admission,
+    load_reviewed_manifest_bytes,
+    load_reviewed_manifest_path,
 )
 from .profile import (
     CapabilityManifestRevision,
@@ -111,4 +123,16 @@ __all__ = (
     "ThreadKey",
     "ToolCallId",
     "UnknownContractValue",
+    "assert_payload_compatible",
+    "canonical_json_bytes",
+    "compute_tcb_manifest_digest",
+    "decide_extension_admission",
+    "decide_manifest_admission",
+    "load_reviewed_manifest_bytes",
+    "load_reviewed_manifest_path",
+    "parse_capability_name",
+    "parse_capability_scope_kind",
+    "parse_execution_class",
+    "sha256_bytes",
+    "sha256_fingerprint",
 )

@@ -101,10 +101,20 @@ def test_package_exports_are_explicit_and_exclude_internal_helpers():
     assert isinstance(package.__all__, tuple)
     assert len(package.__all__) == len(set(package.__all__))
     assert all(not name.startswith("_") for name in package.__all__)
-    assert "canonical_json_bytes" not in package.__all__
-    assert "decide_manifest_admission" not in package.__all__
+    assert "canonical_json_bytes" in package.__all__
+    assert "decide_manifest_admission" in package.__all__
+    assert "decide_extension_admission" in package.__all__
     assert "_validate_manifest_data" not in package.__all__
     assert all(hasattr(package, name) for name in package.__all__)
+
+
+def test_validator_owned_policy_registries_are_immutable_tuples():
+    manifest = importlib.import_module("agent.core_contracts.manifest")
+
+    assert isinstance(manifest._EXECUTION_POLICIES, tuple)
+    assert isinstance(manifest._EXTENSION_POLICIES, tuple)
+    assert isinstance(manifest._READ_POLICIES, tuple)
+    assert isinstance(manifest._ALL_POLICIES, tuple)
 
 
 def test_serialization_rejects_live_callable_and_mutable_object():

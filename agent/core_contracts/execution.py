@@ -44,16 +44,20 @@ def parse_execution_class(value: str) -> ExecutionClass:
         raise UnknownContractValue(f"unknown execution class: {value!r}") from exc
 
 
-_DOMAIN_SCOPED_JOBS = {
+_DOMAIN_SCOPED_JOBS = frozenset(
+    {
     ExecutionClass.DETACHED_JOB,
     ExecutionClass.MAINTENANCE_JOB,
-}
-_ISOLATED_CLASSES = {
+    }
+)
+_ISOLATED_CLASSES = frozenset(
+    {
     ExecutionClass.EPHEMERAL_READ_ONLY_PROPOSER,
     ExecutionClass.PREVIEW_SANDBOX,
     ExecutionClass.DIAGNOSTIC,
     ExecutionClass.STANDALONE_ISOLATED,
-}
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

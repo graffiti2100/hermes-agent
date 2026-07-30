@@ -17,7 +17,7 @@ REVIEWED_MANIFEST_SHA256 = (
     "5aad6e830c26054031436e575959b1b69da63898ab2f964915ea4cc42021c84a"
 )
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_ROW_COUNTS = {"execution": 22, "extension": 6, "read": 3}
+_ROW_COUNTS = (("execution", 22), ("extension", 6), ("read", 3))
 _REQUIRED_STAGES = frozenset(f"C{number}" for number in range(1, 10))
 _REQUIRED_CLASSES = frozenset(
     {
@@ -60,7 +60,7 @@ class _Policy:
     target_disposition: str | None = None
 
 
-_EXECUTION_POLICY: dict[str, _Policy] = {
+_EXECUTION_POLICY_BUILD: dict[str, _Policy] = {
     "creator.acp.session": _Policy(ManifestRowKind.EXECUTION, "managed_root", "C7", ("target_behavior", "policy_rejection"), "runtime_client_or_reject_adopted_managed_keys"),
     "creator.background_review": _Policy(ManifestRowKind.EXECUTION, "removed", "C8", ("structural_absence", "reintroduction_rejected"), "remove_not_migrate"),
     "creator.batch": _Policy(ManifestRowKind.EXECUTION, "standalone_isolated", "C7", ("target_behavior", "policy_rejection"), "deny_adopted_managed_keys"),
@@ -84,7 +84,7 @@ _EXECUTION_POLICY: dict[str, _Policy] = {
     "creator.tui_background": _Policy(ManifestRowKind.EXECUTION, "detached_job", "C7", ("target_behavior", "policy_rejection"), "job_manager_or_agent_control_single_terminal_rail"),
     "creator.tui_foreground": _Policy(ManifestRowKind.EXECUTION, "managed_root", "C7", ("target_behavior", "policy_rejection"), "runtime_client_to_core"),
 }
-_EXTENSION_POLICY: dict[str, _Policy] = {
+_EXTENSION_POLICY_BUILD: dict[str, _Policy] = {
     "seam.acp_factory_restore": _Policy(ManifestRowKind.EXTENSION, "factory+restore", "C7", ("extension_contract_behavior", "extension_policy_rejection")),
     "seam.cached_agents": _Policy(ManifestRowKind.EXTENSION, "cache/reuse", "C7", ("extension_contract_behavior", "extension_policy_rejection")),
     "seam.completion_rails": _Policy(ManifestRowKind.EXTENSION, "completion/deserialization", "C4", ("completion_acceptance", "conflicting_completion_rejected")),
@@ -92,12 +92,38 @@ _EXTENSION_POLICY: dict[str, _Policy] = {
     "seam.resume_self_heal": _Policy(ManifestRowKind.EXTENSION, "resume/import/self-heal", "C7", ("extension_contract_behavior", "extension_policy_rejection")),
     "seam.subprocess": _Policy(ManifestRowKind.EXTENSION, "registered/unregistered subprocess", "C3", ("isolated_extension_admission", "unisolated_extension_rejected")),
 }
-_READ_POLICY: dict[str, _Policy] = {
+_READ_POLICY_BUILD: dict[str, _Policy] = {
     "read.legacy_session_api": _Policy(ManifestRowKind.READ, "query_projection", "C6", ("query_projection", "write_side_effect_rejected")),
     "read.pwa_threads": _Policy(ManifestRowKind.READ, "query_projection", "C6", ("query_projection", "write_side_effect_rejected")),
     "startup.pwa": _Policy(ManifestRowKind.READ, "query_projection", "C6", ("query_projection", "write_side_effect_rejected")),
 }
-_ALL_POLICIES = {**_EXECUTION_POLICY, **_EXTENSION_POLICY, **_READ_POLICY}
+_EXECUTION_POLICIES = tuple(_EXECUTION_POLICY_BUILD.items())
+_EXTENSION_POLICIES = tuple(_EXTENSION_POLICY_BUILD.items())
+_READ_POLICIES = tuple(_READ_POLICY_BUILD.items())
+_ALL_POLICIES = _EXECUTION_POLICIES + _EXTENSION_POLICIES + _READ_POLICIES
+del _EXECUTION_POLICY_BUILD
+del _EXTENSION_POLICY_BUILD
+del _READ_POLICY_BUILD
+
+
+def _policy_lookup(
+    policies: tuple[tuple[str, _Policy], ...], row_id: str
+) -> _Policy | None:
+    for candidate_id, policy in policies:
+        if candidate_id == row_id:
+            return policy
+    return None
+
+
+def _policy_ids(policies: tuple[tuple[str, _Policy], ...]) -> set[str]:
+    return {row_id for row_id, _ in policies}
+
+
+def _row_count(kind: ManifestRowKind) -> int:
+    for name, count in _ROW_COUNTS:
+        if name == kind.value:
+            return count
+    raise ContractError(f"unclassified manifest row kind: {kind.value}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +217,7 @@ def load_reviewed_manifest_bytes(
     return ReviewedManifest(
         schema_version=REVIEWED_MANIFEST_SCHEMA_VERSION,
         digest=actual_digest,
-        rows=tuple(sorted(_ALL_POLICIES)),
+        rows=tuple(sorted(row_id for row_id, _ in _ALL_POLICIES)),
     )
 
 
@@ -237,7 +263,7 @@ def decide_manifest_admission(
         return deny("invalid admission request")
     if not isinstance(capability_manifest, CapabilityManifestSnapshot):
         return deny("invalid capability manifest")
-    policy = _ALL_POLICIES.get(request.row_id)
+    policy = _policy_lookup(_ALL_POLICIES, request.row_id)
     if policy is None or request.row_id not in manifest.rows:
         return deny("unknown row")
     if request.row_kind is not policy.kind:
@@ -379,9 +405,9 @@ def _validate_manifest_data(data: dict[str, Any]) -> list[str]:
         visit(stage_id)
 
     groups = (
-        ("execution_paths", ManifestRowKind.EXECUTION, _EXECUTION_POLICY),
-        ("open_ended_extension_seams", ManifestRowKind.EXTENSION, _EXTENSION_POLICY),
-        ("read_and_startup_paths", ManifestRowKind.READ, _READ_POLICY),
+        ("execution_paths", ManifestRowKind.EXECUTION, _EXECUTION_POLICIES),
+        ("open_ended_extension_seams", ManifestRowKind.EXTENSION, _EXTENSION_POLICIES),
+        ("read_and_startup_paths", ManifestRowKind.READ, _READ_POLICIES),
     )
     discovered_rows: set[str] = set()
     tests: dict[str, tuple[str, str]] = {}
@@ -390,7 +416,7 @@ def _validate_manifest_data(data: dict[str, Any]) -> list[str]:
         if not isinstance(rows, list):
             errors.append(f"{group_name} must be a list")
             continue
-        if len(rows) != _ROW_COUNTS[kind.value]:
+        if len(rows) != _row_count(kind):
             errors.append(f"{group_name} cardinality mismatch")
         group_ids: list[str] = []
         for index, row in enumerate(rows):
@@ -405,7 +431,7 @@ def _validate_manifest_data(data: dict[str, Any]) -> list[str]:
             if row_id in discovered_rows:
                 errors.append(f"duplicate row id: {row_id}")
             discovered_rows.add(row_id)
-            policy = policies.get(row_id)
+            policy = _policy_lookup(policies, row_id)
             if policy is None:
                 errors.append(f"unknown {kind.value} row: {row_id}")
                 continue
@@ -447,7 +473,7 @@ def _validate_manifest_data(data: dict[str, Any]) -> list[str]:
                 if test_id in tests:
                     errors.append(f"duplicate test id: {test_id}")
                 tests[test_id] = (row_id, policy.stage)
-        if set(group_ids) != set(policies):
+        if set(group_ids) != _policy_ids(policies):
             errors.append(f"{group_name} row registry mismatch")
 
     contracts = data.get("cross_cutting_contracts")
