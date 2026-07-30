@@ -1759,7 +1759,7 @@ class AIAgent:
         # here would land its harness turn ("Review the conversation above and
         # update the skill library…") inside the user's real session history,
         # where the next live turn re-reads it as an instruction and the agent
-        # "becomes" the curator. Hard-stop before any DB touch.
+        # "becomes" the review fork. Hard-stop before any DB touch.
         if getattr(self, "_persist_disabled", False):
             return
         if not self._session_db:

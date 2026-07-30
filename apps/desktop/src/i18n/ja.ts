@@ -767,7 +767,6 @@ export const ja = defineLocale({
         approval: { label: '承認', hint: 'スマート自動承認' },
         mcp: { label: 'MCP', hint: 'MCP ツールルーティング' },
         title_generation: { label: 'タイトル生成', hint: 'セッションタイトル' },
-        curator: { label: 'キュレーター', hint: 'スキル使用レビュー' }
       }
     },
     providers: {
@@ -900,9 +899,9 @@ export const ja = defineLocale({
     changesApplyNewSessions: '変更は新しいセッションに適用されます。',
     skillUpdated: 'スキルを更新しました',
     edit: '編集',
-    archive: 'アーカイブ',
-    skillArchivedTitle: 'スキルをアーカイブしました',
-    skillArchivedMessage: 'hermes curator restore で復元できます。'
+    deletePermanently: '完全に削除',
+    skillDeletedTitle: 'スキルを削除しました',
+    skillDeletedMessage: 'ローカルスキルを完全に削除しました。'
   },
 
   starmap: {

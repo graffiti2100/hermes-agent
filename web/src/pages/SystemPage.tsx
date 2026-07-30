@@ -20,7 +20,6 @@ import {
   Server,
   Share2,
   ShieldCheck,
-  Sparkles,
   Stethoscope,
   Terminal,
   Trash2,
@@ -54,7 +53,6 @@ import type {
   HookEntry,
   SystemStats,
   UpdateCheckResponse,
-  CuratorStatus,
   PortalStatus,
   DebugShareResponse,
 } from "@/lib/api";
@@ -182,7 +180,6 @@ export default function SystemPage() {
     null,
   );
   const [hooks, setHooks] = useState<HooksResponse | null>(null);
-  const [curator, setCurator] = useState<CuratorStatus | null>(null);
   const [portal, setPortal] = useState<PortalStatus | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -242,20 +239,18 @@ export default function SystemPage() {
       api.getCredentialPool(),
       api.getCheckpoints(),
       api.getHooks(),
-      api.getCurator(),
       api.getPortal(),
       // Cached (non-forced) check so the version row shows update status on
       // load without a separate effect / a forced network round-trip.
       api.checkHermesUpdate(false),
     ])
-      .then(([s, st, m, p, c, h, cur, prt, upd]) => {
+      .then(([s, st, m, p, c, h, prt, upd]) => {
         if (s.status === "fulfilled") setStatus(s.value);
         if (st.status === "fulfilled") setStats(st.value);
         if (m.status === "fulfilled") setMemory(m.value);
         if (p.status === "fulfilled") setPool(p.value.providers);
         if (c.status === "fulfilled") setCheckpoints(c.value);
         if (h.status === "fulfilled") setHooks(h.value);
-        if (cur.status === "fulfilled") setCurator(cur.value);
         if (prt.status === "fulfilled") setPortal(prt.value);
         if (upd.status === "fulfilled") setUpdateInfo(upd.value);
       })
@@ -283,18 +278,6 @@ export default function SystemPage() {
       setTimeout(loadAll, 3000);
     } catch (e) {
       showToast(`Gateway ${verb} failed: ${e}`, "error");
-    }
-  };
-
-  // ── Curator ────────────────────────────────────────────────────────
-  const toggleCuratorPaused = async () => {
-    if (!curator) return;
-    try {
-      await api.setCuratorPaused(!curator.paused);
-      showToast(curator.paused ? "Curator resumed" : "Curator paused", "success");
-      loadAll();
-    } catch (e) {
-      showToast(`Curator toggle failed: ${e}`, "error");
     }
   };
 
@@ -977,39 +960,6 @@ export default function SystemPage() {
                 Log in with <span className="font-mono">hermes portal</span>.
               </p>
             )}
-          </CardContent>
-        </Card>
-      </section>
-
-      {/* ── Curator ───────────────────────────────────────────────── */}
-      <section className="flex flex-col gap-3">
-        <H2 variant="sm" className="flex items-center gap-2 text-muted-foreground">
-          <Sparkles className="h-4 w-4" /> Skill curator
-        </H2>
-        <Card>
-          <CardContent className="flex items-center justify-between py-4">
-            <div className="flex items-center gap-3">
-              <Badge tone={curator?.paused ? "warning" : curator?.enabled ? "success" : "secondary"}>
-                {curator?.paused ? "paused" : curator?.enabled ? "active" : "disabled"}
-              </Badge>
-              <span className="text-sm text-muted-foreground">
-                {curator?.interval_hours ? `every ${curator.interval_hours}h` : ""}
-                {curator?.last_run_at ? ` · last run ${new Date(curator.last_run_at).toLocaleString()}` : " · never run"}
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button size="sm" ghost onClick={toggleCuratorPaused}>
-                {curator?.paused ? "Resume" : "Pause"}
-              </Button>
-              <Button
-                size="sm"
-                ghost
-                prefix={<Play className="h-3.5 w-3.5" />}
-                onClick={() => runOp(api.runCurator, "Curator review")}
-              >
-                Run now
-              </Button>
-            </div>
           </CardContent>
         </Card>
       </section>

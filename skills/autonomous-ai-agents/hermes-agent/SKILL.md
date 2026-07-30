@@ -317,7 +317,7 @@ The registry of record is `hermes_cli/commands.py` — every consumer
 /reload              Reload .env variables into the running session (CLI)
 /reload-mcp          Reload MCP servers
 /cron                Manage cron jobs (CLI)
-/curator [sub]       Background skill maintenance (status, run, pin, archive, …)
+/curator [sub]       Local skill pinning and snapshots (pin, unpin, backup, rollback)
 /kanban [sub]        Multi-profile collaboration board (tasks, links, comments)
 /plugins             List plugins (CLI)
 ```
@@ -396,7 +396,7 @@ Edit with `hermes config edit` or `hermes config set section.key value`.
 | `security` | `tirith_enabled`, `website_blocklist` |
 | `delegation` | `model`, `provider`, `base_url`, `api_key`, `max_iterations` (50), `reasoning_effort` |
 | `checkpoints` | `enabled`, `max_snapshots` (50) |
-| `curator` | `enabled`, `consolidate` (false — opt-in aux-model skill consolidation), `interval_hours`, `stale_after_days` |
+| `curator` | Manual snapshot settings under `backup` |
 
 Full config reference: https://hermes-agent.nousresearch.com/docs/user-guide/configuration
 
@@ -742,30 +742,21 @@ the `cronjob` tool, the `hermes cron` CLI (`list`, `add`, `edit`,
 
 User docs: https://hermes-agent.nousresearch.com/docs/user-guide/features/cron
 
-### Curator (skill lifecycle)
+### Skill pinning and snapshots
 
-Background maintenance for agent-created skills. Tracks usage, marks
-idle skills stale, archives stale ones, keeps a pre-run tar.gz backup
-so nothing is lost.
+The autonomous Curator lifecycle is retired. Skills are not marked stale,
+archived, consolidated, or automatically deleted.
 
-- **CLI:** `hermes curator <verb>` — `status`, `run`, `pause`, `resume`,
-  `pin`, `unpin`, `archive`, `restore`, `prune`, `backup`, `rollback`.
+- **CLI:** `hermes curator <verb>` — `pin`, `unpin`, `backup`, `rollback`.
 - **Slash:** `/curator <subcommand>` mirrors the CLI.
-- **Scope:** only touches skills with `created_by: "agent"` provenance.
-  Bundled + hub-installed skills are off-limits. **Never deletes** —
-  max destructive action is archive. Pinned skills are exempt from
-  every auto-transition and every LLM review pass.
-- **Cost:** the deterministic inactivity/prune sweep runs for free. The
-  aux-model "consolidate overlapping skills into umbrellas" pass is
-  **off by default** — opt in with `curator.consolidate: true` or
-  `hermes curator run --consolidate`. Routine background curation costs
-  zero tokens.
+- **Scope:** pinning and permanent deletion apply only to locally owned
+  skills. Protected built-ins, bundled, hub-installed, and external skills
+  remain off-limits.
 - **Telemetry:** sidecar at `~/.hermes/skills/.usage.json` holds
   per-skill `use_count`, `view_count`, `patch_count`,
   `last_activity_at`, `state`, `pinned`.
 
-Config: `curator.*` (`enabled`, `interval_hours`, `min_idle_hours`,
-`stale_after_days`, `archive_after_days`, `backup.*`).
+Config: `curator.backup.*`.
 User docs: https://hermes-agent.nousresearch.com/docs/user-guide/features/curator
 
 ### Kanban (multi-agent work queue)

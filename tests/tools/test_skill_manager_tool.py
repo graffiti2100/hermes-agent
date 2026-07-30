@@ -879,7 +879,7 @@ class TestExternalSkillMutations:
         assert not (external / "fresh-skill").exists()
 
     def test_background_review_refuses_to_patch_external_skill(self, tmp_path):
-        """Autonomous curator runs treat skills.external_dirs as read-only."""
+        """Autonomous background review treats skills.external_dirs as read-only."""
         from tools.skill_provenance import (
             BACKGROUND_REVIEW,
             reset_current_write_origin,
@@ -1114,7 +1114,10 @@ class TestDeleteSkillRmtreeGuard:
         skills = tmp_path / "skills"
         skills.mkdir()
         evil = skills / "evil-skill"
-        evil.symlink_to(victim, target_is_directory=True)
+        try:
+            evil.symlink_to(victim, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"symlink creation is unavailable: {exc}")
         try:
             with patch("tools.skill_manager_tool.SKILLS_DIR", skills), \
                  patch("agent.skill_utils.get_all_skills_dirs", return_value=[skills]), \
@@ -1185,7 +1188,7 @@ def _curator_pass(tmp_path, *, monkeypatch):
 def _skill_content(name: str) -> str:
     """SKILL.md whose frontmatter ``name:`` matches the directory name.
 
-    ``skill_usage._find_skill_dir`` (used by ``archive_skill``) resolves a
+    ``skill_usage._find_skill_dir`` resolves a
     skill by its frontmatter ``name:`` field, so archive-path tests must keep
     the two in sync.
     """
@@ -1199,32 +1202,24 @@ def _skill_content(name: str) -> str:
     )
 
 
-class TestCuratorConsolidationDeleteGuard:
-    """The curator's LLM consolidation pass must fail CLOSED on unverified
-    deletes — it may only archive a skill it absorbed into an umbrella.
-
-    Reproduces #29912: the pass archived clusters of active skills with zero
-    verified consolidations (``consolidated_this_run == 0``) because a bare
-    prune from the LLM pass was accepted. With the guard, a delete without a
-    valid ``absorbed_into`` is refused and the skill stays active; a verified
-    consolidation is archived RECOVERABLY (not rmtree'd).
-    """
+class TestRetiredAutonomousDeletion:
+    """Background review may patch after reading, but can never delete."""
 
     def test_bare_prune_during_curator_pass_refused(self, tmp_path, monkeypatch):
         with _curator_pass(tmp_path, monkeypatch=monkeypatch) as skills_root:
             _create_skill("active-skill", VALID_SKILL_CONTENT)
             result = _delete_skill("active-skill", absorbed_into="")
         assert result["success"] is False
-        assert result.get("_fail_closed") is True
-        # Skill must remain active on disk — fail closed, no archive.
+        assert "autonomous skill deletion" in result["error"]
         assert (skills_root / "active-skill").exists()
+        assert not (skills_root / ".archive").exists()
 
     def test_omitted_absorbed_into_during_curator_pass_refused(self, tmp_path, monkeypatch):
         with _curator_pass(tmp_path, monkeypatch=monkeypatch) as skills_root:
             _create_skill("active-skill", VALID_SKILL_CONTENT)
             result = _delete_skill("active-skill")  # absorbed_into omitted
         assert result["success"] is False
-        assert result.get("_fail_closed") is True
+        assert "autonomous skill deletion" in result["error"]
         assert (skills_root / "active-skill").exists()
 
     def test_whitespace_absorbed_into_during_curator_pass_refused(self, tmp_path, monkeypatch):
@@ -1232,31 +1227,26 @@ class TestCuratorConsolidationDeleteGuard:
             _create_skill("active-skill", VALID_SKILL_CONTENT)
             result = _delete_skill("active-skill", absorbed_into="   ")
         assert result["success"] is False
-        assert result.get("_fail_closed") is True
+        assert "autonomous skill deletion" in result["error"]
         assert (skills_root / "active-skill").exists()
 
-    def test_verified_consolidation_archives_recoverably(self, tmp_path, monkeypatch):
+    def test_declared_consolidation_is_also_refused(self, tmp_path, monkeypatch):
         with _curator_pass(tmp_path, monkeypatch=monkeypatch) as skills_root:
             _create_skill("umbrella", _skill_content("umbrella"))
             _create_skill("narrow", _skill_content("narrow"))
             result = _delete_skill("narrow", absorbed_into="umbrella")
-        assert result["success"] is True, result
-        assert result.get("_archived") is True
-        assert "absorbed into 'umbrella'" in result["message"]
-        # Recoverable: moved to .archive/, NOT permanently rmtree'd.
-        assert not (skills_root / "narrow").exists()
-        assert (skills_root / ".archive" / "narrow").exists()
-        # Umbrella untouched.
+        assert result["success"] is False
+        assert "autonomous skill deletion" in result["error"]
+        assert (skills_root / "narrow").exists()
+        assert not (skills_root / ".archive").exists()
         assert (skills_root / "umbrella").exists()
 
-    def test_consolidation_into_missing_umbrella_still_rejected(self, tmp_path, monkeypatch):
-        # The pre-existing target-existence check fires before the recoverable
-        # archive — a hallucinated umbrella is refused and the skill stays put.
+    def test_consolidation_into_missing_umbrella_is_refused(self, tmp_path, monkeypatch):
         with _curator_pass(tmp_path, monkeypatch=monkeypatch) as skills_root:
             _create_skill("narrow", VALID_SKILL_CONTENT)
             result = _delete_skill("narrow", absorbed_into="ghost-umbrella")
         assert result["success"] is False
-        assert "does not exist" in result["error"]
+        assert "autonomous skill deletion" in result["error"]
         assert (skills_root / "narrow").exists()
 
     def test_foreground_bare_prune_unaffected(self, tmp_path):
@@ -1270,21 +1260,20 @@ class TestCuratorConsolidationDeleteGuard:
         assert result.get("_archived") is None
         assert not (tmp_path / "user-skill").exists()
 
-    def test_dispatcher_preserves_usage_record_on_curator_archive(self, tmp_path, monkeypatch):
-        # skill_manage(delete) post-action telemetry must NOT forget a
-        # recoverable curator archive — the record persists as archived so
-        # `hermes curator restore` can bring it back.
+    def test_dispatcher_cannot_delete_during_background_review(self, tmp_path, monkeypatch):
         from tools import skill_usage
-        with _curator_pass(tmp_path, monkeypatch=monkeypatch):
+        with _curator_pass(tmp_path, monkeypatch=monkeypatch) as skills_root:
             _create_skill("umbrella", _skill_content("umbrella"))
             _create_skill("narrow", _skill_content("narrow"))
             skill_usage.mark_agent_created("narrow")
             raw = skill_manage("delete", "narrow", absorbed_into="umbrella")
             result = json.loads(raw)
-            assert result["success"] is True, result
+            assert result["success"] is False
+            assert "autonomous skill deletion" in result["error"]
             rec = skill_usage.get_record("narrow")
-        # Record kept (not forgotten) and marked archived.
-        assert rec.get("state") == skill_usage.STATE_ARCHIVED
+        assert rec.get("created_by") == "agent"
+        assert (skills_root / "narrow").exists()
+        assert not (skills_root / ".archive").exists()
 
     def test_background_review_patch_requires_skill_view_first(self, tmp_path, monkeypatch):
         from tools.skills_tool import skill_view

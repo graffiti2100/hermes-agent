@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import type * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { ArchiveSkillConfirmDialog } from '@/app/learning/archive-skill-confirm-dialog'
+import { DeleteSkillConfirmDialog } from '@/app/learning/delete-skill-confirm-dialog'
 import { CodeEditor } from '@/components/chat/code-editor'
 import { PageLoader } from '@/components/page-loader'
 import { Badge } from '@/components/ui/badge'
@@ -445,13 +445,12 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
     )
   }
 
-  // Learned/local skills are editable + archivable, mirroring the memory
-  // graph (same /api/learning/node endpoints — delete archives, restorable
-  // via `hermes curator restore`).
+  // Learned/local skills are editable and explicitly permanently deletable,
+  // mirroring the memory graph through the same /api/learning/node endpoint.
   const [skillEditor, setSkillEditor] = useState<null | { content: string; name: string }>(null)
   const [skillDraft, setSkillDraft] = useState('')
   const [skillSaving, setSkillSaving] = useState(false)
-  const [archiveTarget, setArchiveTarget] = useState<null | string>(null)
+  const [deleteTarget, setDeleteTarget] = useState<null | string>(null)
   // Bumped on profile switch so an in-flight openSkillEditor fetch from profile
   // A can't reopen the editor with A's content after switching to B.
   const skillEditorEpoch = useRef(0)
@@ -463,7 +462,7 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
     skillEditorEpoch.current += 1
     setSkillEditor(null)
     setSkillDraft('')
-    setArchiveTarget(null)
+    setDeleteTarget(null)
   })
 
   const openSkillEditor = async (name: string) => {
@@ -603,7 +602,7 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
             <DetailColumn footer={t.skills.changesApplyNewSessions}>
               {activeSkill && (
                 <SkillDetail
-                  onArchive={() => setArchiveTarget(activeSkill.name)}
+                  onDelete={() => setDeleteTarget(activeSkill.name)}
                   onEdit={() => void openSkillEditor(activeSkill.name)}
                   skill={activeSkill}
                 />
@@ -658,10 +657,10 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
           </DetailColumn>
         </MasterDetail>
       )}
-      {archiveTarget && (
-        <ArchiveSkillConfirmDialog
+      {deleteTarget && (
+        <DeleteSkillConfirmDialog
           onApply={() => {
-            const name = archiveTarget
+            const name = deleteTarget
             const snapshot = skills
 
             setSkills(current => current?.filter(skill => skill.name !== name) ?? current)
@@ -672,11 +671,11 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
 
             return () => setSkills(snapshot)
           }}
-          onClose={() => setArchiveTarget(null)}
+          onClose={() => setDeleteTarget(null)}
           onFailure={(err, name) => notifyError(err, name)}
           open
-          skillId={archiveTarget}
-          skillName={archiveTarget}
+          skillId={deleteTarget}
+          skillName={deleteTarget}
         />
       )}
     </PageSearchShell>
@@ -707,9 +706,9 @@ function DetailHeader({
   )
 }
 
-function SkillDetail({ onArchive, onEdit, skill }: { onArchive: () => void; onEdit: () => void; skill: SkillInfo }) {
+function SkillDetail({ onDelete, onEdit, skill }: { onDelete: () => void; onEdit: () => void; skill: SkillInfo }) {
   const { t } = useI18n()
-  // Only learned/local skills are the user's to rewrite or archive — bundled
+  // Only learned/local skills are the user's to rewrite or delete — bundled
   // and hub skills are managed by their sources.
   const editable = skill.provenance === 'agent'
 
@@ -734,8 +733,8 @@ function SkillDetail({ onArchive, onEdit, skill }: { onArchive: () => void; onEd
           <Button onClick={onEdit} size="xs" variant="text">
             {t.skills.edit}
           </Button>
-          <Button className="text-destructive hover:text-destructive" onClick={onArchive} size="xs" variant="text">
-            {t.skills.archive}
+          <Button className="text-destructive hover:text-destructive" onClick={onDelete} size="xs" variant="text">
+            {t.skills.deletePermanently}
           </Button>
         </div>
       )}

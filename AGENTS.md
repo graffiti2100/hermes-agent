@@ -596,14 +596,13 @@ Reference: #2810 (bounds pass), #9801 (SHA pinning + audit CI).
 `auxiliary`, `curator`, `skills`, `gateway`, `logging`, `cron`, `profiles`,
 `plugins`, `honcho`.
 
-`auxiliary` holds per-task overrides for side-LLM work (curator, vision,
+`auxiliary` holds per-task overrides for side-LLM work (vision,
 embedding, title generation, session_search, etc.) — each task can pin
 its own provider/model/base_url/max_tokens/reasoning_effort. See
 `agent/auxiliary_client.py::_resolve_auto` for resolution order.
 
-`curator` holds the background skill-maintenance config —
-`enabled`, `interval_hours`, `min_idle_hours`, `stale_after_days`,
-`archive_after_days`, `backup` (nested).
+`curator` is retained only for manual skill snapshot settings under
+`backup` (nested).
 
 ### .env variables (SECRETS ONLY — API keys, tokens, passwords):
 1. Add to `OPTIONAL_ENV_VARS` in `hermes_cli/config.py` with metadata:
@@ -1014,35 +1013,23 @@ turn but still process-local. For work that must survive process restart, use
 
 ---
 
-## Curator (skill lifecycle)
+## Skill pinning and snapshots
 
-Background skill-maintenance system that tracks usage on agent-created
-skills and auto-archives stale ones. Users never lose skills; archives
-go to `~/.hermes/skills/.archive/` and are restorable.
+The autonomous Curator lifecycle is retired. Hermes does not mark skills
+stale, archive them, consolidate them, or write new entries under
+`~/.hermes/skills/.archive/`.
 
-- **Core:** `agent/curator.py` (review loop, auto-transitions, LLM review
-  prompt) + `agent/curator_backup.py` (pre-run tar.gz snapshots).
-- **CLI:** `hermes_cli/curator.py` wires `hermes curator <verb>` where
-  verbs are: `status`, `run`, `pause`, `resume`, `pin`, `unpin`,
-  `archive`, `restore`, `prune`, `backup`, `rollback`.
-- **Telemetry:** `tools/skill_usage.py` owns the sidecar
-  `~/.hermes/skills/.usage.json` — per-skill `use_count`, `view_count`,
-  `patch_count`, `last_activity_at`, `state` (active / stale /
-  archived), `pinned`.
+- **CLI:** `hermes_cli/curator.py` retains `pin`, `unpin`, `backup`, and
+  `rollback`.
+- **Snapshots:** `agent/curator_backup.py` owns explicit tar.gz snapshots.
+- **Telemetry:** `tools/skill_usage.py` retains usage/provenance data and the
+  `pinned` deletion-protection flag.
 
-Invariants:
-- Curator only touches skills with `created_by: "agent"` provenance —
-  bundled + hub-installed skills are off-limits.
-- Never deletes; max destructive action is archive.
-- Pinned skills are exempt from every auto-transition and from the
-  LLM review pass.
-- `skill_manage(action="delete")` refuses pinned skills; patch/edit/
-  write_file/remove_file go through so the agent can keep improving
-  pinned skills.
+Deleting a locally owned skill from Desktop Skills or Journey is permanent and
+explicit. Protected built-ins, bundled skills, hub-installed skills, external
+skills, and pinned skills remain protected.
 
-Config section (`curator:` in `config.yaml`):
-`enabled`, `interval_hours`, `min_idle_hours`, `stale_after_days`,
-`archive_after_days`, `backup.*`.
+Config section (`curator:` in `config.yaml`): `backup.*`.
 
 Full user-facing docs: `website/docs/user-guide/features/curator.md`.
 

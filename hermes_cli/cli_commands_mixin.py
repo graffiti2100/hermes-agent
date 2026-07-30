@@ -1480,9 +1480,6 @@ class CLICommandsMixin:
         import shlex
 
         tokens = shlex.split(cmd)[1:] if cmd else []
-        if not tokens:
-            tokens = ["status"]
-
         try:
             from hermes_cli.curator import cli_main
             cli_main(tokens)

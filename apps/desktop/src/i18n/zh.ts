@@ -862,7 +862,6 @@ export const zh: Translations = {
         approval: { label: '审批', hint: '智能自动批准' },
         mcp: { label: 'MCP', hint: 'MCP 工具路由' },
         title_generation: { label: '标题生成', hint: '会话标题' },
-        curator: { label: '维护器', hint: '技能使用审查' }
       }
     },
     providers: {
@@ -1005,9 +1004,9 @@ export const zh: Translations = {
     changesApplyNewSessions: '更改将应用于新会话。',
     skillUpdated: '技能已更新',
     edit: '编辑',
-    archive: '归档',
-    skillArchivedTitle: '技能已归档',
-    skillArchivedMessage: '可通过 hermes curator restore 恢复。',
+    deletePermanently: '永久删除',
+    skillDeletedTitle: '技能已删除',
+    skillDeletedMessage: '本地技能已永久删除。',
     hub: {
       searchPlaceholder: '搜索技能中心',
       search: '搜索',
@@ -1265,16 +1264,6 @@ export const zh: Translations = {
       debugShareFailed: '调试分享失败',
       copyLink: '复制链接',
       linkCopied: '链接已复制',
-      curator: '技能维护器',
-      curatorDesc: '后台审查并归档过期的智能体自建技能',
-      curatorPaused: '已暂停',
-      curatorActive: '运行中',
-      curatorDisabled: '已禁用',
-      curatorLastRun: when => `上次运行 ${when}`,
-      curatorNeverRan: '从未运行',
-      pause: '暂停',
-      resume: '恢复',
-      runNow: '立即运行',
       memoryData: '记忆数据',
       memoryDataDesc: '注入每个会话的内置记忆文件',
       memoryProvider: name => `当前提供方：${name}`,

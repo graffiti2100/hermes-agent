@@ -118,8 +118,7 @@ const AUX_TASKS: readonly AuxTaskMeta[] = [
   { key: 'skills_hub' },
   { key: 'approval' },
   { key: 'mcp' },
-  { key: 'title_generation' },
-  { key: 'curator' }
+  { key: 'title_generation' }
 ]
 
 const NO_PROVIDERS: readonly ModelOptionProvider[] = [{ name: '—', slug: '', models: [] }]

@@ -13,7 +13,6 @@ import type {
   CronJob,
   CronJobCreatePayload,
   CronJobUpdates,
-  CuratorStatusResponse,
   DebugShareResponse,
   ElevenLabsVoicesResponse,
   EnvVarInfo,
@@ -107,7 +106,6 @@ export type {
   CronJobCreatePayload,
   CronJobSchedule,
   CronJobUpdates,
-  CuratorStatusResponse,
   DebugShareResponse,
   ElevenLabsVoice,
   ElevenLabsVoicesResponse,
@@ -1221,7 +1219,7 @@ export function installMcpCatalogEntry(
 }
 
 // ---------------------------------------------------------------------------
-// Memory data + curator (parity with `hermes memory` / `hermes curator`).
+// Memory data.
 // ---------------------------------------------------------------------------
 
 export function getMemoryStatus(): Promise<MemoryStatusResponse> {
@@ -1237,31 +1235,6 @@ export function resetMemory(target: 'all' | 'memory' | 'user'): Promise<{ ok: bo
     path: '/api/memory/reset',
     method: 'POST',
     body: { target }
-  })
-}
-
-export function getCuratorStatus(): Promise<CuratorStatusResponse> {
-  return window.hermesDesktop.api<CuratorStatusResponse>({
-    ...profileScoped(),
-    path: '/api/curator'
-  })
-}
-
-export function setCuratorPaused(paused: boolean): Promise<{ ok: boolean; paused: boolean }> {
-  return window.hermesDesktop.api<{ ok: boolean; paused: boolean }>({
-    ...profileScoped(),
-    path: '/api/curator/paused',
-    method: 'PUT',
-    body: { paused }
-  })
-}
-
-export function runCurator(): Promise<ActionResponse> {
-  return window.hermesDesktop.api<ActionResponse>({
-    ...profileScoped(),
-    path: '/api/curator/run',
-    method: 'POST',
-    body: {}
   })
 }
 

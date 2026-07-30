@@ -64,7 +64,7 @@ hermes [global-options] <command> [subcommand/options]
 | `hermes pairing` | 审批或撤销消息配对码。 |
 | `hermes skills` | 浏览、安装、发布、审计和配置 skill。 |
 | `hermes bundles` | 将多个 skill 归组到单个 `/<name>` 斜杠命令下。参见 [Skill Bundles](../user-guide/features/skills.md#skill-bundles)。 |
-| `hermes curator` | 后台 skill 维护——状态、运行、暂停、固定。参见 [Curator](../user-guide/features/curator.md)。 |
+| `hermes curator` | 本地 skill 固定与手动快照。参见 [技能固定与快照](../user-guide/features/curator.md)。 |
 | `hermes memory` | 配置外部 memory provider。当对应 provider 激活时，特定于 plugin 的子命令（如 `hermes honcho`）会自动注册。 |
 | `hermes acp` | 将 Hermes 作为 ACP 服务器运行，用于编辑器集成。 |
 | `hermes mcp` | 管理 MCP 服务器配置，并将 Hermes 作为 MCP 服务器运行。 |
@@ -876,31 +876,19 @@ hermes bundles delete backend-dev
 hermes curator <subcommand>
 ```
 
-Curator 是一个辅助模型后台任务，定期审查 agent 创建的 skill，修剪过期的，合并重叠的，并归档过时的。捆绑和通过 hub 安装的 skill 不会被触及。归档可恢复；不会发生自动删除。
+自动 Curator 生命周期已停用。此兼容命名空间只保留本地 skill 的删除保护与手动快照。
 
 | 子命令 | 说明 |
 |------------|-------------|
-| `status` | 显示 curator 状态和 skill 统计 |
-| `run` | 立即触发 curator 审查（阻塞直到 LLM 处理完成） |
-| `run --background` | 在后台线程中启动 LLM 处理并立即返回 |
-| `run --dry-run` | 仅预览——生成审查报告但不进行任何修改 |
-| `backup` | 手动对 `~/.hermes/skills/` 进行 tar.gz 快照（curator 在每次真实运行前也会自动快照） |
+| `backup` | 手动对 `~/.hermes/skills/` 进行 tar.gz 快照 |
 | `rollback` | 从快照恢复 `~/.hermes/skills/`（默认使用最新快照） |
 | `rollback --list` | 列出可用快照 |
 | `rollback --id <ts>` | 按 id 恢复特定快照 |
 | `rollback -y` | 跳过确认提示 |
-| `pause` | 暂停 curator 直到恢复 |
-| `resume` | 恢复已暂停的 curator |
-| `pin <skill>` | 固定 skill，使 curator 永不自动转换其状态 |
+| `pin <skill>` | 保护本地自有 skill，防止删除 |
 | `unpin <skill>` | 取消固定 skill |
-| `restore <skill>` | 恢复已归档的 skill |
-| `archive <skill>` | 手动归档 skill |
-| `prune` | 手动修剪 curator 通常会清理的 skill |
-| `list-archived` | 列出已归档的 skill（可通过 `restore` 恢复） |
 
-在全新安装时，第一次计划运行会延迟一个完整的 `interval_hours`（默认 7 天）——gateway 不会在 `hermes update` 后的第一次 tick 时立即执行 curator。使用 `hermes curator run --dry-run` 在此之前预览。
-
-行为和配置请参阅 [Curator](../user-guide/features/curator.md)。
+行为和配置请参阅 [技能固定与快照](../user-guide/features/curator.md)。
 
 ## `hermes fallback`
 

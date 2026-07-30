@@ -198,7 +198,7 @@ describe('ModelSettings', () => {
   it('shows a persistent banner when a loaded aux slot mismatches the main provider', async () => {
     getAuxiliaryModels.mockResolvedValueOnce({
       main: { provider: 'nous', model: 'hermes-4' },
-      tasks: [{ task: 'curator', provider: 'openrouter', model: 'anthropic/claude-opus-4.7', base_url: '' }]
+      tasks: [{ task: 'compression', provider: 'openrouter', model: 'anthropic/claude-opus-4.7', base_url: '' }]
     })
 
     await renderModelSettings()

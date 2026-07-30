@@ -673,7 +673,6 @@ export const en: Translations = {
         approval: { label: 'Approval', hint: 'Smart auto-approve' },
         mcp: { label: 'MCP', hint: 'MCP tool routing' },
         title_generation: { label: 'Title gen', hint: 'Session titles' },
-        curator: { label: 'Curator', hint: 'Skill-usage review' }
       }
     },
     providers: {
@@ -821,9 +820,9 @@ export const en: Translations = {
     changesApplyNewSessions: 'Changes apply to new sessions.',
     skillUpdated: 'Skill updated',
     edit: 'Edit',
-    archive: 'Archive',
-    skillArchivedTitle: 'Skill archived',
-    skillArchivedMessage: 'Restorable via hermes curator restore.',
+    deletePermanently: 'Delete permanently',
+    skillDeletedTitle: 'Skill deleted',
+    skillDeletedMessage: 'The local skill was permanently deleted.',
     hub: {
       searchPlaceholder: 'Search the skill hub',
       search: 'Search',
@@ -1008,7 +1007,7 @@ export const en: Translations = {
     archivedChats: 'Archived chats',
     sections: { maintenance: 'Maintenance', sessions: 'Sessions', system: 'System', usage: 'Usage' },
     sectionDescriptions: {
-      maintenance: 'Diagnostics, backups, curator, and memory data',
+      maintenance: 'Diagnostics, backups, and memory data',
       sessions: 'Search and manage sessions',
       system: 'Status, logs, and system actions',
       usage: 'Token, cost, and skill activity over time'
@@ -1084,16 +1083,6 @@ export const en: Translations = {
       debugShareFailed: 'Debug share failed',
       copyLink: 'Copy link',
       linkCopied: 'Link copied',
-      curator: 'Skill curator',
-      curatorDesc: 'Background review that archives stale agent-created skills',
-      curatorPaused: 'Paused',
-      curatorActive: 'Active',
-      curatorDisabled: 'Disabled',
-      curatorLastRun: when => `Last run ${when}`,
-      curatorNeverRan: 'Never ran',
-      pause: 'Pause',
-      resume: 'Resume',
-      runNow: 'Run now',
       memoryData: 'Memory data',
       memoryDataDesc: 'Built-in memory files injected into every session',
       memoryProvider: name => `Active provider: ${name}`,

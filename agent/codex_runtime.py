@@ -357,7 +357,7 @@ def run_codex_app_server_turn(
 
     # Splice projected messages into the conversation. The projector emits
     # standard {role, content, tool_calls, tool_call_id} entries, which
-    # is exactly what curator.py / sessions DB expect.
+    # is exactly what the review pipeline / sessions DB expect.
     if turn.projected_messages:
         messages.extend(turn.projected_messages)
 

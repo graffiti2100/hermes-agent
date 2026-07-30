@@ -85,11 +85,13 @@ def test_skill_detail_returns_skill_md(home):
     assert "name: my-skill" in d["content"]
 
 
-def test_delete_skill_archives_recoverably(home):
+def test_delete_skill_is_permanent_and_does_not_create_archive(home):
     res = lm.delete_node("my-skill")
     assert res["ok"]
     assert not (home / "skills" / "my-skill").exists()
-    assert (home / "skills" / ".archive" / "my-skill" / "SKILL.md").exists()
+    assert not (home / "skills" / ".archive").exists()
+    assert "deleted" in res["message"]
+    assert "restore" not in res["message"]
 
 
 def test_delete_pinned_skill_refused(home):
@@ -100,6 +102,27 @@ def test_delete_pinned_skill_refused(home):
     assert not res["ok"]
     assert "pinned" in res["message"]
     assert (home / "skills" / "my-skill").exists()
+
+
+@pytest.mark.parametrize(
+    ("guard_name", "expected"),
+    [
+        ("is_protected_builtin", "protected"),
+        ("is_hub_installed", "hub-installed"),
+        ("is_bundled", "bundled"),
+    ],
+)
+def test_delete_owned_skill_protections_remain_intact(home, monkeypatch, guard_name, expected):
+    from tools import skill_usage
+
+    monkeypatch.setattr(skill_usage, guard_name, lambda name: name == "my-skill")
+
+    res = lm.delete_node("my-skill")
+
+    assert not res["ok"]
+    assert expected in res["message"]
+    assert (home / "skills" / "my-skill").exists()
+    assert not (home / "skills" / ".archive").exists()
 
 
 def test_edit_skill_rewrites_and_validates(home):

@@ -1456,7 +1456,10 @@ class TestMigrationWriteInvariant:
                 f"version bump — the default-dump regression returned"
             )
         # Defaults still take effect transparently via the read-time merge.
-        assert loaded["curator"]["enabled"] == DEFAULT_CONFIG["curator"]["enabled"]
+        assert (
+            loaded["curator"]["backup"]["enabled"]
+            == DEFAULT_CONFIG["curator"]["backup"]["enabled"]
+        )
         assert loaded["display"]["compact"] == DEFAULT_CONFIG["display"]["compact"]
 
 

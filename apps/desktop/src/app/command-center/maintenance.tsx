@@ -1,27 +1,21 @@
 import { useCallback, useEffect, useState } from 'react'
 
 import { PageLoader } from '@/components/page-loader'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   type ActionResponse,
-  type CuratorStatusResponse,
   type DebugShareResponse,
   getActionStatus,
-  getCuratorStatus,
   getMemoryStatus,
   type MemoryStatusResponse,
   resetMemory,
   runBackup,
-  runCurator,
   runDebugShare,
   runDoctor,
-  runSecurityAudit,
-  setCuratorPaused
+  runSecurityAudit
 } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { AlertCircle } from '@/lib/icons'
-import { cn } from '@/lib/utils'
 import { upsertDesktopActionTask } from '@/store/activity'
 import { notify, notifyError } from '@/store/notifications'
 import type { ActionStatusResponse } from '@/types/hermes'
@@ -46,7 +40,7 @@ function formatBytes(size: number): string {
 }
 
 /** Maintenance panel — desktop parity for `hermes doctor` / `security audit` /
- *  `backup` / `debug share` / `curator` / `memory` (the dashboard System page's
+ *  `backup` / `debug share` / `memory` (the dashboard System page's
  *  ops section). Spawn-based actions tail their logs inline via the shared
  *  /api/actions status endpoint. */
 export function MaintenancePanel() {
@@ -55,8 +49,6 @@ export function MaintenancePanel() {
 
   const [actionName, setActionName] = useState<null | string>(null)
   const [actionStatus, setActionStatus] = useState<ActionStatusResponse | null>(null)
-  const [curator, setCurator] = useState<CuratorStatusResponse | null>(null)
-  const [curatorBusy, setCuratorBusy] = useState(false)
   const [memory, setMemory] = useState<MemoryStatusResponse | null>(null)
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [share, setShare] = useState<DebugShareResponse | null>(null)
@@ -66,9 +58,6 @@ export function MaintenancePanel() {
   useEffect(() => {
     let cancelled = false
 
-    getCuratorStatus()
-      .then(next => !cancelled && setCurator(next))
-      .catch(() => {})
     getMemoryStatus()
       .then(next => !cancelled && setMemory(next))
       .catch(() => {})
@@ -148,24 +137,6 @@ export function MaintenancePanel() {
       setSharing(false)
     }
   }, [mm])
-
-  const toggleCurator = useCallback(async () => {
-    if (!curator) {
-      return
-    }
-
-    setCuratorBusy(true)
-
-    try {
-      const next = !curator.paused
-      await setCuratorPaused(next)
-      setCurator({ ...curator, paused: next })
-    } catch (err) {
-      notifyError(err, mm.actionFailed(mm.curator))
-    } finally {
-      setCuratorBusy(false)
-    }
-  }, [curator, mm])
 
   const doResetMemory = useCallback(
     async (target: 'all' | 'memory' | 'user', label: string) => {
@@ -261,52 +232,6 @@ export function MaintenancePanel() {
             >
               {actionStatus.lines.join('\n')}
             </pre>
-          </div>
-        )}
-      </section>
-
-      <section>
-        <SectionLabel>{mm.curator}</SectionLabel>
-        {!curator ? (
-          <PageLoader className="min-h-16" label={mm.curator} />
-        ) : (
-          <div className="flex items-center justify-between gap-3 py-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-[length:var(--conversation-text-font-size)] font-medium">{mm.curator}</span>
-                <Badge
-                  className={cn(
-                    !curator.enabled
-                      ? 'bg-(--ui-bg-quinary) text-(--ui-text-tertiary)'
-                      : curator.paused
-                        ? 'bg-amber-500/15 text-amber-400'
-                        : 'bg-emerald-500/15 text-emerald-400'
-                  )}
-                >
-                  {!curator.enabled ? mm.curatorDisabled : curator.paused ? mm.curatorPaused : mm.curatorActive}
-                </Badge>
-              </div>
-              <div className="mt-0.5 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-                {mm.curatorDesc}
-                {' · '}
-                {curator.last_run_at ? mm.curatorLastRun(curator.last_run_at) : mm.curatorNeverRan}
-              </div>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {curator.enabled && (
-                <Button disabled={curatorBusy} onClick={() => void toggleCurator()} size="xs" variant="text">
-                  {curator.paused ? mm.resume : mm.pause}
-                </Button>
-              )}
-              <Button
-                disabled={actionStatus?.running === true}
-                onClick={() => void launch(mm.curator, runCurator)}
-                size="xs"
-                variant="textStrong"
-              >
-                {mm.runNow}
-              </Button>
-            </div>
           </div>
         )}
       </section>

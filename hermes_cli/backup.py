@@ -44,8 +44,8 @@ logger = logging.getLogger(__name__)
 # "regeneratable dir" set); ``.cache`` is an additional backup-only entry, as
 # it names a broad regeneratable cache convention (pip/uv/etc.) that the skill
 # scanner doesn't need to prune but a backup walk does. We deliberately do NOT
-# exclude ``.archive`` here because the curator's ``skills/.archive/`` holds
-# restorable user skills that must survive a backup.
+# exclude legacy ``.archive`` directories here: older profiles may still hold
+# user data there, and a whole-profile backup must preserve it.
 _EXCLUDED_DIRS = {
     "hermes-agent",     # the codebase repo — re-clone instead
     "__pycache__",      # bytecode caches — regenerated on import

@@ -10,9 +10,9 @@ The journey graph (``agent.learning_graph``) gives every node a stable id:
 
 This module maps a node id back to its on-disk home and performs the mutation,
 shared by the CLI (``hermes journey delete|edit``), the TUI ``/journey`` overlay
-(gateway RPCs), and the desktop GUI (REST). Deleting a skill *archives* it
-(recoverable via ``hermes curator restore``); deleting a memory rewrites its
-file. Pure stdlib + existing skill/memory helpers.
+(gateway RPCs), and the desktop GUI (REST). Deleting a local skill permanently
+removes its directory; deleting a memory rewrites its file. Pure stdlib +
+existing skill/memory helpers.
 """
 
 from __future__ import annotations
@@ -129,16 +129,17 @@ def delete_node(node_id: str) -> dict[str, Any]:
 
 
 def _delete_skill(name: str) -> dict[str, Any]:
-    from tools import skill_usage
+    from tools.skill_manager_tool import delete_local_skill
 
-    if skill_usage.get_record(name).get("pinned"):
-        return {"ok": False, "message": f"'{name}' is pinned — unpin it first (hermes curator unpin {name})"}
-
-    ok, message = skill_usage.archive_skill(name)
+    result = delete_local_skill(name)
+    ok = bool(result.get("success"))
     if ok:
         _clear_skill_cache()
 
-    return {"ok": ok, "message": f"archived '{name}' — restore with: hermes curator restore {name}" if ok else message}
+    return {
+        "ok": ok,
+        "message": result.get("message") if ok else result.get("error", "delete failed"),
+    }
 
 
 def _delete_memory(node_id: str) -> dict[str, Any]:

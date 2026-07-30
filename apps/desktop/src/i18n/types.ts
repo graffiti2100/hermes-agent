@@ -713,9 +713,9 @@ export interface Translations {
     changesApplyNewSessions: string
     skillUpdated: string
     edit: string
-    archive: string
-    skillArchivedTitle: string
-    skillArchivedMessage: string
+    deletePermanently: string
+    skillDeletedTitle: string
+    skillDeletedMessage: string
     hub: {
       searchPlaceholder: string
       search: string
@@ -954,16 +954,6 @@ export interface Translations {
       debugShareFailed: string
       copyLink: string
       linkCopied: string
-      curator: string
-      curatorDesc: string
-      curatorPaused: string
-      curatorActive: string
-      curatorDisabled: string
-      curatorLastRun: (when: string) => string
-      curatorNeverRan: string
-      pause: string
-      resume: string
-      runNow: string
       memoryData: string
       memoryDataDesc: string
       memoryProvider: (name: string) => string

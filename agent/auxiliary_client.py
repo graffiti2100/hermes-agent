@@ -4469,7 +4469,7 @@ def resolve_provider_client(
     # Without this branch, an xai-oauth main provider falls through to the
     # generic ``oauth_external`` arm below and returns ``(None, None)``,
     # silently re-routing every auxiliary task (compression, web extract,
-    # session search, curator, etc.) to whatever Step-2 fallback the user
+    # session search, background review, etc.) to whatever Step-2 fallback the user
     # has configured.  Users on xAI Grok OAuth would then see surprise
     # OpenRouter / Nous bills for side tasks they thought were running on
     # their xAI subscription.

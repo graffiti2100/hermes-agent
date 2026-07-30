@@ -363,10 +363,10 @@ TIPS = [
     'Hook events include gateway:startup, session:start, agent:step, and command:* wildcard subscriptions.',
     'Drop a ~/.hermes/BOOT.md checklist and a gateway:startup hook runs it as a one-shot agent every boot.',
 
-    # --- Curator ---
-    'hermes curator run --dry-run previews what the curator would archive or consolidate without mutating anything.',
-    "hermes curator pin <skill> hard-fences a skill against both auto-archival and the agent's skill_manage tool.",
-    'hermes curator rollback restores skills from a pre-run snapshot — backups live under skills/.curator_backups/.',
+    # --- Skill snapshots and deletion protection ---
+    "hermes curator pin <skill> protects a locally owned skill from deletion.",
+    'hermes curator backup creates an explicit snapshot under skills/.curator_backups/.',
+    'hermes curator rollback restores skills from an explicit snapshot.',
 
     # --- Credential Pools & Routing ---
     'hermes auth reset <provider> clears all cooldowns and exhaustion flags on a credential pool.',

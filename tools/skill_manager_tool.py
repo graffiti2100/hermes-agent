@@ -402,56 +402,6 @@ def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, A
     return _background_review_write_guard(name, existing["path"], action)
 
 
-def _curator_consolidation_delete_guard(
-    name: str, absorbed_into: Optional[str]
-) -> Optional[Dict[str, Any]]:
-    """Fail closed on unverified deletes during the curator consolidation pass.
-
-    The curator's forked review agent (``is_background_review()``) runs the
-    LLM umbrella-building pass. Its only legitimate ``skill_manage(delete)`` is
-    a *verified consolidation*: the skill's content was absorbed into an
-    umbrella, declared via ``absorbed_into=<umbrella>`` where the umbrella
-    exists on disk (validated separately in ``_delete_skill``).
-
-    A delete with no forwarding target — ``absorbed_into`` omitted (``None``)
-    or empty (``""``) — is the fail-open behavior reported in #29912: the
-    consolidation pass archived whole clusters of active skills with zero
-    verified consolidations (``consolidated_this_run == 0``), leaving active
-    automations pointing at names that no longer resolve. The deterministic
-    inactivity prune is the only legitimate prune path, and it archives via
-    ``skill_usage.archive_skill()`` directly without ever calling
-    ``skill_manage`` — so a bare prune reaching here can only be the LLM pass
-    pruning without consolidation evidence. Refuse it; keep the skill active.
-
-    Returns an error dict to abort the delete, or ``None`` when the delete is
-    allowed to proceed (not the curator pass, or a declared consolidation).
-    """
-    try:
-        from tools.skill_provenance import is_background_review
-        if not is_background_review():
-            return None
-    except Exception:
-        return None
-
-    declared = isinstance(absorbed_into, str) and absorbed_into.strip()
-    if declared:
-        return None
-
-    return {
-        "success": False,
-        "error": (
-            f"Refusing background curator delete of skill '{name}': the "
-            "consolidation pass may only archive a skill it has absorbed into "
-            "an umbrella. Pass absorbed_into=<umbrella> (the umbrella must "
-            "already exist) to record a verified consolidation. Pruning a "
-            "skill with no forwarding target is not permitted here — the "
-            "deterministic inactivity prune handles staleness archival "
-            "separately. Keeping '{name}' active.".format(name=name)
-        ),
-        "_fail_closed": True,
-    }
-
-
 MAX_SKILL_CONTENT_CHARS = 100_000   # ~36k tokens at 2.75 chars/token
 MAX_SKILL_FILE_BYTES = 1_048_576    # 1 MiB per supporting file
 
@@ -1026,12 +976,52 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     if guard:
         return guard
 
-    # Fail closed on unverified deletes during the curator consolidation pass.
-    # A bare prune (no absorbed_into) from the LLM umbrella pass is the
-    # fail-open behavior reported in #29912 — refuse it; keep the skill active.
-    fail_closed = _curator_consolidation_delete_guard(name, absorbed_into)
-    if fail_closed:
-        return fail_closed
+    # Autonomous background review may improve skill content, but deletion is
+    # now exclusively an explicit foreground action. The retired Curator must
+    # never archive, consolidate, or permanently delete a skill.
+    try:
+        from tools.skill_provenance import is_background_review
+        if is_background_review():
+            return {
+                "success": False,
+                "error": (
+                    f"Refusing background delete of skill '{name}': autonomous "
+                    "skill deletion and consolidation are retired."
+                ),
+            }
+    except Exception:
+        pass
+
+    # Source ownership is invariant across every foreground delete surface.
+    # Locally owned agent/manual skills may be deleted; upstream-owned,
+    # protected, and externally mounted skills may not.
+    from tools import skill_usage
+
+    if skill_usage.is_protected_builtin(name):
+        return {
+            "success": False,
+            "error": f"Skill '{name}' is protected and cannot be deleted.",
+        }
+    if skill_usage.is_hub_installed(name):
+        return {
+            "success": False,
+            "error": f"Skill '{name}' is hub-installed and cannot be deleted.",
+        }
+    if skill_usage.is_bundled(name):
+        return {
+            "success": False,
+            "error": f"Skill '{name}' is bundled and cannot be deleted.",
+        }
+    try:
+        from agent.skill_utils import is_external_skill_path
+
+        if is_external_skill_path(existing["path"]):
+            return {
+                "success": False,
+                "error": f"Skill '{name}' is external and cannot be deleted.",
+            }
+    except Exception:
+        logger.debug("external skill guard lookup failed for %s", name, exc_info=True)
 
     pinned_err = _pinned_guard(name)
     if pinned_err:
@@ -1069,32 +1059,6 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     if unsafe:
         return {"success": False, "error": unsafe}
 
-    # During the curator consolidation pass, a verified consolidation must be
-    # RECOVERABLE: archival into ~/.hermes/skills/.archive/ is documented as
-    # the maximum destructive action the curator may take, and
-    # `hermes curator restore` promises the skill can be brought back. Route
-    # through the recoverable archive primitive instead of permanent rmtree so
-    # a misjudged consolidation can be undone (#29912). Foreground,
-    # user-directed deletes keep their existing hard-delete semantics.
-    try:
-        from tools.skill_provenance import is_background_review
-        curator_pass = is_background_review()
-    except Exception:
-        curator_pass = False
-
-    if curator_pass:
-        try:
-            from tools.skill_usage import archive_skill
-            ok, archive_msg = archive_skill(name)
-        except Exception as e:
-            return {"success": False, "error": f"failed to archive '{name}': {e}"}
-        if not ok:
-            return {"success": False, "error": archive_msg}
-        message = f"Skill '{name}' archived ({archive_msg})."
-        if is_consolidation:
-            message += f" Content absorbed into '{absorbed_target}'."
-        return {"success": True, "message": message, "_archived": True}
-
     shutil.rmtree(skill_dir)
 
     # Clean up empty category directories (don't remove the skills root itself)
@@ -1110,6 +1074,53 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
         "success": True,
         "message": message,
     }
+
+
+def delete_local_skill(name: str) -> Dict[str, Any]:
+    """Permanently delete an explicitly selected, locally owned skill.
+
+    Journey and Desktop use this narrow entrypoint instead of the generic
+    agent tool. It preserves source ownership boundaries before delegating the
+    filesystem mutation to the existing validated hard-delete primitive.
+    """
+    existing = _find_skill(name)
+    if not existing:
+        return {"success": False, "error": _skill_not_found_error(name)}
+
+    skill_dir = existing["path"]
+    from hermes_constants import get_hermes_home
+
+    local_skills_dir = get_hermes_home() / "skills"
+    try:
+        skill_dir.resolve().relative_to(local_skills_dir.resolve())
+    except (OSError, ValueError):
+        return {
+            "success": False,
+            "error": f"Skill '{name}' is external and cannot be deleted here.",
+        }
+
+    from tools import skill_usage
+
+    if skill_usage.is_protected_builtin(name):
+        return {
+            "success": False,
+            "error": f"Skill '{name}' is protected and cannot be deleted.",
+        }
+    if skill_usage.is_hub_installed(name):
+        return {
+            "success": False,
+            "error": f"Skill '{name}' is hub-installed and cannot be deleted here.",
+        }
+    if skill_usage.is_bundled(name):
+        return {
+            "success": False,
+            "error": f"Skill '{name}' is bundled and cannot be deleted here.",
+        }
+
+    result = _delete_skill(name)
+    if result.get("success"):
+        skill_usage.forget(name)
+    return result
 
 
 def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
@@ -1390,11 +1401,7 @@ def skill_manage(
             elif action in {"patch", "edit", "write_file", "remove_file"}:
                 bump_patch(name)
             elif action == "delete":
-                # A recoverable curator archive (routed through archive_skill)
-                # keeps its usage record as STATE_ARCHIVED so `hermes curator
-                # status`/`restore` still see it. Only a hard delete forgets.
-                if not result.get("_archived"):
-                    forget(name)
+                forget(name)
         except Exception:
             pass
 

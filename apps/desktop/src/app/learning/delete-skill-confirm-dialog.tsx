@@ -3,17 +3,17 @@ import { deleteLearningNode } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
 import { notify } from '@/store/notifications'
 
-export const ARCHIVE_SKILL_DESCRIPTION = 'The skill is archived and can be restored with `hermes curator restore`.'
+export const DELETE_SKILL_DESCRIPTION = 'This permanently deletes the local skill and it cannot be restored.'
 
-export function notifySkillArchived(t: Translations): void {
-  notify({ kind: 'success', message: t.skills.skillArchivedMessage, title: t.skills.skillArchivedTitle })
+export function notifySkillDeleted(t: Translations): void {
+  notify({ kind: 'success', message: t.skills.skillDeletedMessage, title: t.skills.skillDeletedTitle })
 }
 
-export async function archiveLearningSkill(id: string): Promise<void> {
+export async function deleteLearningSkill(id: string): Promise<void> {
   const res = await deleteLearningNode(id)
 
   if (!res.ok) {
-    throw new Error(res.message || 'Archive failed')
+    throw new Error(res.message || 'Delete failed')
   }
 }
 
@@ -25,8 +25,8 @@ export function fireOptimistic(action: Promise<void>, rollback: () => void, onFa
   })
 }
 
-interface ArchiveSkillConfirmDialogProps {
-  /** Apply optimistic UI updates; return rollback if the background archive fails. */
+interface DeleteSkillConfirmDialogProps {
+  /** Apply optimistic UI updates; return rollback if permanent deletion fails. */
   onApply: () => () => void
   onClose: () => void
   onFailure?: (err: unknown, skillName: string) => void
@@ -36,8 +36,8 @@ interface ArchiveSkillConfirmDialogProps {
   skillName: string
 }
 
-/** Shared archive confirm for learned skills (capabilities page + memory graph). */
-export function ArchiveSkillConfirmDialog({
+/** Shared permanent-delete confirmation for locally owned learned skills. */
+export function DeleteSkillConfirmDialog({
   onApply,
   onClose,
   onFailure,
@@ -45,13 +45,13 @@ export function ArchiveSkillConfirmDialog({
   open,
   skillId,
   skillName
-}: ArchiveSkillConfirmDialogProps) {
+}: DeleteSkillConfirmDialogProps) {
   const { t } = useI18n()
 
   return (
     <ConfirmDialog
-      confirmLabel="Archive"
-      description={ARCHIVE_SKILL_DESCRIPTION}
+      confirmLabel="Delete permanently"
+      description={DELETE_SKILL_DESCRIPTION}
       destructive
       dismissOnConfirm
       onClose={onClose}
@@ -59,8 +59,8 @@ export function ArchiveSkillConfirmDialog({
         const rollback = onApply()
 
         fireOptimistic(
-          archiveLearningSkill(skillId).then(() => {
-            notifySkillArchived(t)
+          deleteLearningSkill(skillId).then(() => {
+            notifySkillDeleted(t)
             onSuccess?.()
           }),
           rollback,
@@ -68,7 +68,7 @@ export function ArchiveSkillConfirmDialog({
         )
       }}
       open={open}
-      title={`Archive ${skillName}?`}
+      title={`Delete ${skillName}?`}
     />
   )
 }

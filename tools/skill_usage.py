@@ -1,9 +1,8 @@
-"""Skill usage telemetry + provenance tracking for the Curator feature.
+"""Skill usage telemetry, provenance, and local deletion protection.
 
 Tracks per-skill usage metadata in a sidecar JSON file (~/.hermes/skills/.usage.json)
-keyed by skill name. Counters are bumped by the existing skill tools (skill_view,
-skill_manage); the curator orchestrator reads the derived activity timestamp to
-decide lifecycle transitions.
+keyed by skill name. Counters are bumped by the existing skill tools
+(``skill_view``, ``skill_manage``).
 
 Design notes:
   - Sidecar, not frontmatter. Keeps operational telemetry out of user-authored
@@ -11,15 +10,9 @@ Design notes:
   - Atomic writes via tempfile + os.replace (same pattern as .bundled_manifest).
   - All counter bumps are best-effort: failures log at DEBUG and return silently.
     A broken sidecar never breaks the underlying tool call.
-  - Provenance filter: curator-managed skills are explicitly marked when
-    created through skill_manage. Bundled / hub-installed skills stay
-    off-limits, and manually authored skills are not inferred from location.
-
-Lifecycle states:
-    active    -> default
-    stale     -> unused > stale_after_days (config)
-    archived  -> unused > archive_after_days (config); moved to .archive/
-    pinned    -> opt-out from auto transitions (boolean flag, orthogonal to state)
+  - Provenance filter: agent-created skills are explicitly marked when created
+    through ``skill_manage``. Bundled / hub-installed skills stay off-limits.
+  - ``pinned`` is an orthogonal flag that blocks permanent deletion.
 """
 
 from __future__ import annotations
@@ -31,7 +24,7 @@ import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set
 
 from hermes_constants import get_hermes_home
 from agent.skill_utils import is_excluded_skill_path, is_external_skill_path
@@ -52,29 +45,22 @@ except ImportError:  # pragma: no cover - platform-specific fallback
 
 STATE_ACTIVE = "active"
 STATE_STALE = "stale"
-STATE_ARCHIVED = "archived"
-_VALID_STATES = {STATE_ACTIVE, STATE_STALE, STATE_ARCHIVED}
+_VALID_STATES = {STATE_ACTIVE, STATE_STALE}
 
-# Load-bearing bundled built-ins the curator must NEVER archive or consolidate,
-# regardless of ``curator.prune_builtins``, pin state, or LLM judgment. These
+# Load-bearing bundled built-ins that local deletion must NEVER remove. These
 # back advertised UX paths (e.g. ``plan`` powers the ``/plan`` slash-command
 # flow and is referenced in tips/docs/fresh-profile seeding); silently archiving
 # one turns its slash command into "Unknown command" with no signal to the user.
 # Protection is by skill ``name`` (frontmatter ``name:``), matching the keys used
 # throughout this module. Keep this list tiny and intentional — it is not a
-# substitute for ``curator.prune_builtins: false``, which exempts ALL built-ins.
+# substitute for the broader bundled/hub ownership checks.
 PROTECTED_BUILTIN_SKILLS: Set[str] = {
     "plan",
 }
 
 
 def is_protected_builtin(skill_name: str) -> bool:
-    """Whether *skill_name* is a load-bearing built-in the curator never touches.
-
-    Protected built-ins are exempt from archival and consolidation on every
-    path: the automatic state-transition walk, the LLM consolidation pass (they
-    are dropped from the candidate list), and direct ``archive_skill`` calls.
-    """
+    """Whether *skill_name* is a load-bearing built-in deletion never removes."""
     return skill_name in PROTECTED_BUILTIN_SKILLS
 
 
@@ -120,10 +106,6 @@ def _usage_file_lock():
             except (OSError, IOError):
                 pass
         fd.close()
-
-
-def _archive_dir() -> Path:
-    return _skills_dir() / ".archive"
 
 
 def _now_iso() -> str:
@@ -239,37 +221,15 @@ def _read_hub_installed_names() -> Set[str]:
     return set()
 
 
-def _prune_builtins_enabled() -> bool:
-    """Whether bundled built-in skills are eligible for curator pruning.
-
-    Reads ``curator.prune_builtins`` from config (default True). Lazy import
-    keeps this module importable without the CLI config layer (e.g. in the
-    update/sync context); on any failure we fall back to the default. The real
-    safety against a mass-prune is the curator's seed-on-first-sight, not this
-    flag — built-ins only archive after a fresh inactivity window.
-    """
-    try:
-        from hermes_cli.config import load_config
-
-        cfg = load_config()
-        cur = cfg.get("curator") if isinstance(cfg, dict) else None
-        if isinstance(cur, dict):
-            return bool(cur.get("prune_builtins", True))
-    except Exception as e:  # pragma: no cover — best-effort config read
-        logger.debug("Failed to read curator.prune_builtins: %s", e)
-    return True
-
-
 def _suppressed_file() -> Path:
     return _skills_dir() / ".curator_suppressed"
 
 
 def read_suppressed_names() -> Set[str]:
-    """Built-in skills the curator pruned — the re-seeder must leave archived.
+    """Read the legacy built-in suppression list.
 
-    One skill name per line in ``~/.hermes/skills/.curator_suppressed``. This is
-    what makes pruning a built-in durable: without it, ``hermes update`` would
-    re-copy the bundled skill on the next sync.
+    This is read-only compatibility for profiles created before autonomous
+    skill archival was retired.
     """
     path = _suppressed_file()
     if not path.exists():
@@ -285,65 +245,18 @@ def read_suppressed_names() -> Set[str]:
     return names
 
 
-def _write_suppressed_names(names: Set[str]) -> None:
-    path = _suppressed_file()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = "\n".join(sorted(names)) + ("\n" if names else "")
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".curator_suppressed_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except Exception as e:
-        logger.debug("Failed to write curator suppression list: %s", e, exc_info=True)
-
-
-def add_suppressed_name(skill_name: str) -> None:
-    """Record that a built-in skill was pruned, so sync won't restore it."""
-    if not skill_name:
-        return
-    names = read_suppressed_names()
-    if skill_name not in names:
-        names.add(skill_name)
-        _write_suppressed_names(names)
-
-
-def remove_suppressed_name(skill_name: str) -> None:
-    """Clear a built-in's suppression entry (e.g. on restore)."""
-    if not skill_name:
-        return
-    names = read_suppressed_names()
-    if skill_name in names:
-        names.discard(skill_name)
-        _write_suppressed_names(names)
-
-
 def list_agent_created_skill_names() -> List[str]:
-    """Enumerate skills the curator may manage.
+    """Enumerate explicitly marked agent-created local skills.
 
     Always includes agent-authored skills (those marked in ``.usage.json`` via
-    ``skill_manage(action="create")``). When ``curator.prune_builtins`` is
-    enabled, bundled built-in skills are ALSO included even though they have no
-    agent-created usage record — their inactivity clock is anchored on first
-    sight (see ``apply_automatic_transitions``). Hub-installed skills are never
-    included; manually authored skills are not inferred from filesystem
-    location.
+    ``skill_manage(action="create")``). Bundled, hub-installed, protected, and
+    external skills are excluded.
     """
     base = _skills_dir()
     if not base.exists():
         return []
     hub = _read_hub_installed_names()
     bundled = _read_bundled_manifest_names()
-    prune_builtins = _prune_builtins_enabled()
     usage = load_usage()
 
     names: List[str] = []
@@ -369,30 +282,12 @@ def list_agent_created_skill_names() -> List[str]:
         if is_protected_builtin(name):
             continue
         if name in bundled:
-            # Built-ins are only candidates when pruning is enabled. They never
-            # carry a curator-managed record, so the record gate is skipped.
-            if not prune_builtins:
-                continue
-            names.append(name)
             continue
         # Agent-authored (or local-manual) skills must opt in via their record.
         if not _is_curator_managed_record(usage.get(name)):
             continue
         names.append(name)
     return sorted(set(names))
-
-
-def list_archived_skill_names() -> List[str]:
-    """Enumerate skills in ``~/.hermes/skills/.archive/``.
-
-    Archive layout is flat (``.archive/<skill>/``) as set by ``archive_skill``,
-    so the directory name is the skill name. Used by ``hermes curator
-    list-archived`` to help users pass a name to ``hermes curator restore``.
-    """
-    archive_root = _archive_dir()
-    if not archive_root.exists():
-        return []
-    return sorted({p.name for p in archive_root.iterdir() if p.is_dir()})
 
 
 def _read_skill_name(skill_md: Path, fallback: str) -> str:
@@ -445,15 +340,7 @@ def _external_read_only_message(skill_name: str) -> str:
 
 
 def is_curation_eligible(skill_name: str, skill_path: Optional[Path] = None) -> bool:
-    """Whether the curator may track/archive *skill_name*.
-
-    Agent-created skills are always eligible. Bundled built-ins become eligible
-    only when ``curator.prune_builtins`` is enabled. Hub-installed and external
-    skill-dir skills are NEVER eligible — they have an external upstream owner.
-    Protected built-ins (``PROTECTED_BUILTIN_SKILLS``) are NEVER eligible
-    regardless of any flag — they back load-bearing UX and must never be
-    archived or consolidated.
-    """
+    """Whether local mutation metadata may be attached to *skill_name*."""
     if skill_path is not None and is_external_skill_path(skill_path):
         return False
     if is_protected_builtin(skill_name):
@@ -461,7 +348,7 @@ def is_curation_eligible(skill_name: str, skill_path: Optional[Path] = None) -> 
     if is_hub_installed(skill_name):
         return False
     if is_bundled(skill_name):
-        return _prune_builtins_enabled()
+        return False
     local_dir = _find_skill_dir(skill_name)
     if local_dir is not None:
         return not is_external_skill_path(local_dir)
@@ -662,9 +549,7 @@ def set_state(skill_name: str, state: str) -> None:
         return
     def _apply(rec: Dict[str, Any]) -> None:
         rec["state"] = state
-        if state == STATE_ARCHIVED:
-            rec["archived_at"] = _now_iso()
-        elif state == STATE_ACTIVE:
+        if state == STATE_ACTIVE:
             rec["archived_at"] = None
     _mutate(skill_name, _apply, require_curation_eligible=True)
 
@@ -687,146 +572,6 @@ def forget(skill_name: str) -> None:
                 save_usage(data)
     except Exception as e:
         logger.debug("skill_usage.forget(%s) failed: %s", skill_name, e, exc_info=True)
-
-
-# ---------------------------------------------------------------------------
-# Archive / restore
-# ---------------------------------------------------------------------------
-
-def archive_skill(skill_name: str) -> Tuple[bool, str]:
-    """Move a curator-eligible skill directory to ~/.hermes/skills/.archive/.
-
-    Returns (ok, message). Never archives hub-installed skills. Bundled
-    built-ins are only archivable when ``curator.prune_builtins`` is enabled;
-    when one is archived, its name is added to the suppression list so the
-    update-time re-seeder leaves it archived instead of restoring it.
-    """
-    local_skill_dir = _find_skill_dir(skill_name)
-    if local_skill_dir is None and _find_external_skill_dir(skill_name) is not None:
-        return False, _external_read_only_message(skill_name)
-
-    if not is_curation_eligible(skill_name, local_skill_dir):
-        if is_protected_builtin(skill_name):
-            return False, (
-                f"skill '{skill_name}' is a protected built-in; it backs "
-                "load-bearing UX and is never archived or consolidated"
-            )
-        if is_hub_installed(skill_name):
-            return False, f"skill '{skill_name}' is hub-installed; never archive"
-        return False, (
-            f"skill '{skill_name}' is a bundled built-in; enable "
-            "curator.prune_builtins to allow pruning it"
-        )
-
-    skill_dir = local_skill_dir
-    if skill_dir is None:
-        return False, f"skill '{skill_name}' not found"
-    if is_external_skill_path(skill_dir):
-        return False, _external_read_only_message(skill_name)
-
-    archive_root = _archive_dir()
-    try:
-        archive_root.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        return False, f"failed to create archive dir: {e}"
-
-    # Flatten any category nesting into a single ".archive/<skill>/" so restores
-    # are simple. If a collision exists, append a timestamp.
-    dest = archive_root / skill_dir.name
-    if dest.exists():
-        dest = archive_root / f"{skill_dir.name}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-
-    try:
-        skill_dir.rename(dest)
-    except OSError as e:
-        # Cross-device — fall back to shutil.move
-        import shutil
-        try:
-            shutil.move(str(skill_dir), str(dest))
-        except Exception as e2:
-            return False, f"failed to archive: {e2}"
-
-    # Pruning a built-in only sticks if the re-seeder is told to leave it alone.
-    if is_bundled(skill_name):
-        add_suppressed_name(skill_name)
-
-    set_state(skill_name, STATE_ARCHIVED)
-    return True, f"archived to {dest}"
-
-
-def restore_skill(skill_name: str) -> Tuple[bool, str]:
-    """Move an archived skill back to ~/.hermes/skills/. Restores to the flat
-    top-level layout; original category nesting is NOT reconstructed.
-
-    Refuses to restore under a name that now collides with a hub-installed
-    skill — that would shadow the upstream version. Also refuses to restore
-    over a bundled built-in UNLESS ``curator.prune_builtins`` is enabled (in
-    which case built-ins are curator-managed and restoring is the documented
-    way to lift a prune). Restoring clears any suppression entry so future
-    updates may re-seed the built-in again.
-    """
-    # Hub skills always have an external upstream owner — never shadow them.
-    if is_hub_installed(skill_name):
-        return False, (
-            f"skill '{skill_name}' is now hub-installed; "
-            "restore would shadow the upstream version"
-        )
-    # A bundled built-in is upstream-owned UNLESS prune_builtins is on. With the
-    # flag off, restoring over it would shadow the bundled version.
-    if is_bundled(skill_name) and not _prune_builtins_enabled():
-        return False, (
-            f"skill '{skill_name}' is now bundled; "
-            "restore would shadow the upstream version"
-        )
-    archive_root = _archive_dir()
-    if not archive_root.exists():
-        return False, "no archive directory"
-
-    # Try exact name match first, then the timestamped-duplicate fallback.
-    # Recursive walk handles nested archive layouts (e.g. .archive/<category>/<skill>/)
-    # left behind by older archive paths or external imports.
-    candidates = [p for p in archive_root.rglob("*") if p.is_dir() and p.name == skill_name]
-    if not candidates:
-        # A name collision makes archive_skill() disambiguate by appending its
-        # UTC timestamp ("<skill>-YYYYMMDDHHMMSS", a 14-digit suffix), so only
-        # that exact shape is another copy of THIS skill. A bare
-        # startswith(f"{skill_name}-") also swallows unrelated sibling skills —
-        # restoring "git" would otherwise pull an archived "git-helpers" out of
-        # the archive and rename it to "git", destroying the sibling's only
-        # copy. Require the suffix to be the timestamp archive_skill writes.
-        prefix = f"{skill_name}-"
-        candidates = sorted(
-            [
-                p for p in archive_root.rglob("*")
-                if p.is_dir()
-                and p.name.startswith(prefix)
-                and len(p.name) - len(prefix) == 14
-                and p.name[len(prefix):].isdigit()
-            ],
-            reverse=True,
-        )
-    if not candidates:
-        return False, f"skill '{skill_name}' not found in archive"
-
-    src = candidates[0]
-    dest = _skills_dir() / skill_name
-    if dest.exists():
-        return False, f"destination already exists: {dest}"
-
-    try:
-        src.rename(dest)
-    except OSError:
-        import shutil
-        try:
-            shutil.move(str(src), str(dest))
-        except Exception as e:
-            return False, f"failed to restore: {e}"
-
-    # Restoring a pruned built-in lifts its suppression so updates can manage it.
-    remove_suppressed_name(skill_name)
-
-    set_state(skill_name, STATE_ACTIVE)
-    return True, f"restored to {dest}"
 
 
 def _find_skill_dir(skill_name: str) -> Optional[Path]:

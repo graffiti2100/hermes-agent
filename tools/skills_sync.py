@@ -122,11 +122,12 @@ def _read_manifest() -> Dict[str, str]:
 
 
 def _read_suppressed_names() -> set:
-    """Built-in skills the curator pruned — must NOT be re-seeded on sync.
+    """Read the legacy built-in suppression list.
 
     Delegates to ``tools.skill_usage`` (single source of truth) and falls back
     to reading ``~/.hermes/skills/.curator_suppressed`` directly if that import
-    is unavailable in a packaged/update context.
+    is unavailable in a packaged/update context. New code never writes this
+    file; the read preserves pre-retirement user choices.
     """
     try:
         from tools.skill_usage import read_suppressed_names
@@ -526,11 +527,8 @@ def sync_skills(quiet: bool = False) -> dict:
     skipped = 0
 
     for skill_name, skill_src in bundled_skills:
-        # Curator-pruned built-ins: do not re-seed. The suppression list
-        # (~/.hermes/skills/.curator_suppressed) is written when the curator
-        # archives a bundled skill with curator.prune_builtins enabled. Without
-        # this skip, every `hermes update` would resurrect a skill the user
-        # deliberately pruned. Restoring the skill clears its suppression entry.
+        # Preserve pre-retirement suppression choices without creating new
+        # suppression entries.
         if skill_name in suppressed:
             suppressed_skipped.append(skill_name)
             continue

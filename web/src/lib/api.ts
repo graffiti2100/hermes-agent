@@ -1119,17 +1119,6 @@ export const api = {
     }),
   getSystemStats: () => fetchJSON<SystemStats>("/api/system/stats"),
 
-  // ── Admin: Curator ──────────────────────────────────────────────────
-  getCurator: () => fetchJSON<CuratorStatus>("/api/curator"),
-  setCuratorPaused: (paused: boolean) =>
-    fetchJSON<{ ok: boolean; paused: boolean }>("/api/curator/paused", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ paused }),
-    }),
-  runCurator: () =>
-    fetchJSON<ActionResponse>("/api/curator/run", { method: "POST" }),
-
   // ── Admin: Portal ───────────────────────────────────────────────────
   getPortal: () => fetchJSON<PortalStatus>("/api/portal"),
 
@@ -1568,16 +1557,6 @@ export interface SystemStats {
   memory?: { total: number; available: number; used: number; percent: number };
   disk?: { total: number; used: number; free: number; percent: number };
   process?: { pid: number; rss: number; create_time: number; num_threads: number };
-}
-
-export interface CuratorStatus {
-  enabled: boolean;
-  paused: boolean;
-  interval_hours: number | null;
-  last_run_at: string | null;
-  min_idle_hours: number | null;
-  stale_after_days: number | null;
-  archive_after_days: number | null;
 }
 
 export interface PortalFeature {

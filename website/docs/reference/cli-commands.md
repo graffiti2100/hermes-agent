@@ -72,7 +72,7 @@ hermes [global-options] <command> [subcommand/options]
 | `hermes pairing` | Approve or revoke messaging pairing codes. |
 | `hermes skills` | Browse, install, publish, audit, and configure skills. |
 | `hermes bundles` | Group several skills under a single `/<name>` slash command. See [Skill Bundles](../user-guide/features/skills.md#skill-bundles). |
-| `hermes curator` | Background skill maintenance — status, run, pause, pin. See [Curator](../user-guide/features/curator.md). |
+| `hermes curator` | Local skill pinning and manual snapshots. See [Skill pinning and snapshots](../user-guide/features/curator.md). |
 | `hermes memory` | Configure external memory provider. Plugin-specific subcommands (e.g. `hermes honcho`) register automatically when their provider is active. |
 | `hermes acp` | Run Hermes as an ACP server for editor integration. |
 | `hermes mcp` | Manage MCP server configurations and run Hermes as an MCP server. |
@@ -1124,31 +1124,20 @@ In a chat session, `/bundles` lists installed bundles and `/<bundle-name>` loads
 hermes curator <subcommand>
 ```
 
-The curator is an auxiliary-model background task that periodically reviews agent-created skills, prunes stale ones, consolidates overlaps, and archives obsolete skills. Bundled and hub-installed skills are never touched. Archives are recoverable; auto-deletion never happens.
+The autonomous Curator lifecycle is retired. This compatibility namespace keeps
+only explicit local-skill deletion protection and manual snapshots.
 
 | Subcommand | Description |
 |------------|-------------|
-| `status` | Show curator status and skill stats |
-| `run` | Trigger a curator review now (blocks until the LLM pass finishes) |
-| `run --background` | Start the LLM pass in a background thread and return immediately |
-| `run --dry-run` | Preview only — produce the review report with no mutations |
-| `backup` | Take a manual tar.gz snapshot of `~/.hermes/skills/` (curator also snapshots automatically before every real run) |
+| `backup` | Take a manual tar.gz snapshot of `~/.hermes/skills/` |
 | `rollback` | Restore `~/.hermes/skills/` from a snapshot (defaults to newest) |
 | `rollback --list` | List available snapshots |
 | `rollback --id <ts>` | Restore a specific snapshot by id |
 | `rollback -y` | Skip the confirmation prompt |
-| `pause` | Pause the curator until resumed |
-| `resume` | Resume a paused curator |
-| `pin <skill>` | Pin a skill so the curator never auto-transitions it |
+| `pin <skill>` | Protect a locally owned skill from deletion |
 | `unpin <skill>` | Unpin a skill |
-| `restore <skill>` | Restore an archived skill |
-| `archive <skill>` | Archive a skill manually |
-| `prune` | Manually prune skills the curator would normally clean up |
-| `list-archived` | List archived skills (recoverable via `restore`) |
 
-On a fresh install the first scheduled pass is deferred by one full `interval_hours` (7 days by default) — the gateway will not curate immediately on the first tick after `hermes update`. Use `hermes curator run --dry-run` to preview before that happens.
-
-See [Curator](../user-guide/features/curator.md) for behavior and config.
+See [Skill pinning and snapshots](../user-guide/features/curator.md) for behavior and config.
 
 ## `hermes moa`
 

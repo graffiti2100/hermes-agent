@@ -386,22 +386,23 @@ class TestSystemStatsEndpoint:
         assert "psutil" in s
 
 
-class TestCuratorEndpoints:
+class TestRetiredCuratorEndpoints:
     @pytest.fixture(autouse=True)
     def _setup(self, _isolate_hermes_home):
         self.client, _ = _client()
 
-    def test_status_and_pause_toggle(self):
-        r = self.client.get("/api/curator")
-        assert r.status_code == 200
-        body = r.json()
-        assert {"enabled", "paused", "interval_hours"} <= set(body)
-        # Pause then resume; the read reflects the write.
-        r = self.client.put("/api/curator/paused", json={"paused": True})
-        assert r.status_code == 200 and r.json()["paused"] is True
-        assert self.client.get("/api/curator").json()["paused"] is True
-        r = self.client.put("/api/curator/paused", json={"paused": False})
-        assert r.status_code == 200 and r.json()["paused"] is False
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("get", "/api/curator"),
+            ("put", "/api/curator/paused"),
+            ("post", "/api/curator/run"),
+        ],
+    )
+    def test_control_surface_is_not_registered(self, method, path):
+        request = getattr(self.client, method)
+        response = request(path) if method == "get" else request(path, json={})
+        assert response.status_code in {404, 405}
 
 
 class TestPortalEndpoint:
@@ -719,7 +720,6 @@ class TestAdminEndpointsAuthGate:
             "/api/memory",
             "/api/ops/hooks",
             "/api/ops/checkpoints",
-            "/api/curator",
             "/api/portal",
             "/api/system/stats",
             "/api/hermes/update/check",

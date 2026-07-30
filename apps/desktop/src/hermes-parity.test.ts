@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getCuratorStatus,
   getMcpCatalog,
   getMemoryStatus,
   getSkillHubSources,
@@ -11,7 +10,6 @@ import {
   runDebugShare,
   searchSkillsHub,
   selectToolsetModel,
-  setCuratorPaused,
   setMcpServerEnabled,
   testMcpServer
 } from './hermes'
@@ -96,17 +94,6 @@ describe('Hermes REST parity helpers (hub / mcp / maintenance)', () => {
     expect(api).toHaveBeenNthCalledWith(
       2,
       expect.objectContaining({ path: '/api/memory/reset', method: 'POST', body: { target: 'user' } })
-    )
-  })
-
-  it('manages the curator', async () => {
-    await getCuratorStatus()
-    await setCuratorPaused(true)
-
-    expect(api).toHaveBeenNthCalledWith(1, expect.objectContaining({ path: '/api/curator' }))
-    expect(api).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({ path: '/api/curator/paused', method: 'PUT', body: { paused: true } })
     )
   })
 

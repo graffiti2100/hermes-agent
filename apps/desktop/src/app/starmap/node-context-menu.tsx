@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 
-import { ArchiveSkillConfirmDialog, fireOptimistic } from '@/app/learning/archive-skill-confirm-dialog'
+import { DeleteSkillConfirmDialog, fireOptimistic } from '@/app/learning/delete-skill-confirm-dialog'
 import { CodeEditor } from '@/components/chat/code-editor'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -172,7 +172,7 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
       </Dialog>
 
       {deleting?.kind === 'skill' ? (
-        <ArchiveSkillConfirmDialog
+        <DeleteSkillConfirmDialog
           onApply={() => {
             onNodeRemoved()
 

@@ -3,7 +3,7 @@
 The translator that lets Hermes' memory/skill review keep working under the
 Codex runtime: it converts Codex `item/*` notifications into the standard
 OpenAI-shaped `{role, content, tool_calls, tool_call_id}` entries that
-`agent/curator.py` already knows how to read.
+the background review pipeline already knows how to read.
 
 Codex emits items with a discriminator field `type`:
   - userMessage         → {role: "user", content}

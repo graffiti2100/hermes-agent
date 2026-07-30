@@ -16,7 +16,7 @@ It DOES include:
   - all SKILL.md files + their directories (``scripts/``, ``references/``,
     ``templates/``, ``assets/``)
   - ``.usage.json`` (usage telemetry — needed to rehydrate state cleanly)
-  - ``.archive/`` (so rollback restores previously-archived skills too)
+  - legacy ``.archive/`` content (whole-tree snapshots preserve existing data)
   - ``.curator_state`` (so rolling back also restores the last-run-at
     pointer — otherwise the curator would immediately re-fire on the next
     tick)
@@ -237,7 +237,7 @@ def snapshot_skills(reason: str = "manual", *, protect_ids: Optional[Set[str]] =
         return None
 
     # Uniquify: if a snapshot with the same second already exists (can
-    # happen if two curator runs fire in the same second), append a short
+    # happen if two manual snapshots occur in the same second), append a short
     # counter. Avoids clobbering and avoids timestamp collisions.
     base_id = _utc_id()
     snap_id = base_id

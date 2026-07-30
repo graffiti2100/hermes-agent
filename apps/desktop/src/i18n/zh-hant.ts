@@ -744,7 +744,6 @@ export const zhHant = defineLocale({
         approval: { label: '核准', hint: '智慧自動核准' },
         mcp: { label: 'MCP', hint: 'MCP 工具路由' },
         title_generation: { label: '標題生成', hint: '工作階段標題' },
-        curator: { label: '策展器', hint: '技能使用審查' }
       }
     },
     providers: {
@@ -872,9 +871,9 @@ export const zhHant = defineLocale({
     changesApplyNewSessions: '變更將套用至新工作階段。',
     skillUpdated: '技能已更新',
     edit: '編輯',
-    archive: '封存',
-    skillArchivedTitle: '技能已封存',
-    skillArchivedMessage: '可透過 hermes curator restore 還原。'
+    deletePermanently: '永久刪除',
+    skillDeletedTitle: '技能已刪除',
+    skillDeletedMessage: '本機技能已永久刪除。'
   },
 
   starmap: {

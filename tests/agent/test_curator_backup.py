@@ -260,63 +260,6 @@ def test_rollback_rejects_unsafe_tarball(backup_env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Integration with run_curator_review
-# ---------------------------------------------------------------------------
-
-def test_real_run_takes_pre_snapshot(backup_env, monkeypatch):
-    """A real (non-dry) curator pass must snapshot the tree before calling
-    apply_automatic_transitions. This is the safety net #18373 asked for."""
-    cb = backup_env["cb"]
-    skills = backup_env["skills"]
-    _write_skill(skills, "alpha")
-
-    # Reload curator module against the freshly-env'd hermes_constants
-    from agent import curator
-    importlib.reload(curator)
-
-    # Stub out LLM review and auto transitions — we only care about the
-    # snapshot side-effect.
-    monkeypatch.setattr(
-        curator, "_run_llm_review",
-        lambda p: {"final": "", "summary": "s", "model": "", "provider": "",
-                   "tool_calls": [], "error": None},
-    )
-    monkeypatch.setattr(
-        curator, "apply_automatic_transitions",
-        lambda now=None: {"checked": 1, "marked_stale": 0, "archived": 0, "reactivated": 0},
-    )
-
-    curator.run_curator_review(synchronous=True)
-    # Pre-run snapshot should exist
-    rows = cb.list_backups()
-    assert any(r.get("reason") == "pre-curator-run" for r in rows), (
-        f"expected a pre-curator-run snapshot, got {[r.get('reason') for r in rows]}"
-    )
-
-
-def test_dry_run_skips_snapshot(backup_env, monkeypatch):
-    """Dry-run previews must not spend disk on a snapshot — they don't
-    mutate anything, so there's nothing to back up."""
-    cb = backup_env["cb"]
-    skills = backup_env["skills"]
-    _write_skill(skills, "alpha")
-
-    from agent import curator
-    importlib.reload(curator)
-    monkeypatch.setattr(
-        curator, "_run_llm_review",
-        lambda p: {"final": "", "summary": "s", "model": "", "provider": "",
-                   "tool_calls": [], "error": None},
-    )
-
-    curator.run_curator_review(synchronous=True, dry_run=True)
-    rows = cb.list_backups()
-    assert not any(r.get("reason") == "pre-curator-run" for r in rows), (
-        "dry-run must not create a pre-run snapshot"
-    )
-
-
-# ---------------------------------------------------------------------------
 # cron-jobs backup + rollback (the part issue #18671's follow-up adds)
 # ---------------------------------------------------------------------------
 
