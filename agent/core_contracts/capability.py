@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .errors import ContractError, UnknownContractValue
-from .identity import ContractId
+from .identity import CanonicalContract, ContractId
 from .profile import (
     CapabilityManifestRevision,
     CredentialGrantRevision,
@@ -47,7 +47,7 @@ def parse_capability_scope_kind(value: str) -> CapabilityScopeKind:
 
 
 @dataclass(frozen=True, slots=True)
-class CapabilityScope:
+class CapabilityScope(CanonicalContract):
     kind: CapabilityScopeKind
     scope_id: str
 
@@ -60,7 +60,7 @@ class CapabilityScope:
 
 
 @dataclass(frozen=True, slots=True)
-class CapabilityGrantSnapshot:
+class CapabilityGrantSnapshot(CanonicalContract):
     grant_id: str
     capability_name: CapabilityName
     scope: CapabilityScope
@@ -94,6 +94,12 @@ class CapabilityGrantSnapshot:
                 "credential revision and grant fence must be present together"
             )
         if self.credential_revision is not None and self.grant_fence is not None:
+            if type(self.credential_revision) is not CredentialGrantRevision:
+                raise ContractError(
+                    "credential revision must be exactly CredentialGrantRevision"
+                )
+            if type(self.grant_fence) is not GrantFence:
+                raise ContractError("grant fence must be exactly GrantFence")
             if (
                 self.credential_revision.credential_grant_id
                 != self.grant_fence.credential_grant_id
@@ -104,7 +110,7 @@ class CapabilityGrantSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
-class CapabilityManifestSnapshot:
+class CapabilityManifestSnapshot(CanonicalContract):
     revision: CapabilityManifestRevision
     grants: tuple[CapabilityGrantSnapshot, ...]
 

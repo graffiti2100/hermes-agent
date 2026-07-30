@@ -3,7 +3,11 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from agent.core_contracts.errors import ContractError
-from agent.core_contracts.identity import CredentialGrantId, canonical_json_bytes
+from agent.core_contracts.identity import (
+    CredentialGrantId,
+    RequestId,
+    canonical_json_bytes,
+)
 from agent.core_contracts.profile import (
     CapabilityManifestRevision,
     CredentialGrantRevision,
@@ -79,3 +83,17 @@ def test_revoke_or_replace_is_a_new_revision_and_fence_not_silent_rebinding():
 def test_grant_fence_rejects_non_monotonic_values():
     with pytest.raises(ContractError):
         GrantFence(CredentialGrantId("grant-1"), 1, 0, DIGEST)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: CredentialGrantRevision("grant-1", 1, DIGEST),
+        lambda: CredentialGrantRevision(RequestId("not-a-grant"), 1, DIGEST),
+        lambda: GrantFence("grant-1", 1, 1, DIGEST),
+        lambda: GrantFence(RequestId("not-a-grant"), 1, 1, DIGEST),
+    ],
+)
+def test_credential_revisions_and_fences_require_exact_grant_identity(factory):
+    with pytest.raises(ContractError):
+        factory()

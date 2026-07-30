@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError, dataclass
+from dataclasses import FrozenInstanceError, dataclass, make_dataclass
 
 import pytest
 
@@ -132,6 +132,15 @@ class _SecretFieldContract:
     raw_token: str
 
 
+@dataclass(frozen=True)
+class _UnapprovedContract:
+    label: str
+
+
+class _DerivedRuntimeDomainId(RuntimeDomainId):
+    pass
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -147,3 +156,69 @@ class _SecretFieldContract:
 def test_canonical_encoding_rejects_mutable_secret_live_or_float_values(value):
     with pytest.raises(ContractError):
         canonical_json_bytes(value)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: ExecutionFence("attempt", 1, 1, 1),
+        lambda: ExecutionFence(
+            RequestId("attempt"),
+            RuntimeEpoch(1),
+            OwnerGeneration(1),
+            AgentGeneration(1),
+        ),
+        lambda: CommandKey("domain", "request"),
+        lambda: CommandKey(RequestId("request"), RuntimeDomainId("domain")),
+        lambda: CommandKey(
+            _DerivedRuntimeDomainId("domain"), RequestId("request")
+        ),
+        lambda: ChildTerminalKey("parent", "child"),
+        lambda: ChildTerminalKey(
+            ChildInvocationId("child"), ExecutionId("parent")
+        ),
+        lambda: ContinuationKey(
+            ExecutionId("parent"),
+            ChildInvocationId("child"),
+            "child_terminal",
+        ),
+    ],
+)
+def test_composite_identities_and_fences_require_exact_nested_types(factory):
+    with pytest.raises(ContractError):
+        factory()
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "access_token",
+        "refresh_token",
+        "bearer_token",
+        "auth_token",
+        "client_secret",
+        "secret_key",
+        "credential_value",
+        "raw_credential",
+        "private_key",
+        "api_key",
+    ],
+)
+def test_canonical_encoding_rejects_delimited_secret_field_names(field_name):
+    contract_type = make_dataclass(
+        "SecretProbe",
+        [(field_name, str)],
+        frozen=True,
+    )
+    with pytest.raises(ContractError, match="secret-like field"):
+        canonical_json_bytes(contract_type("SECRET"))
+
+
+def test_canonical_encoding_rejects_unapproved_frozen_dataclass():
+    with pytest.raises(ContractError, match="approved canonical contract"):
+        canonical_json_bytes(_UnapprovedContract("not-approved"))
+
+
+def test_payload_compatibility_requires_a_typed_logical_key():
+    with pytest.raises(ContractError):
+        assert_payload_compatible("raw-key", "a" * 64, "a" * 64)

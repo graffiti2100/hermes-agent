@@ -7,6 +7,7 @@ import re
 from .errors import ContractError, UnknownContractValue
 from .identity import (
     ChildInvocationId,
+    CanonicalContract,
     ExecutionFence,
     ExecutionId,
     RequestId,
@@ -61,7 +62,7 @@ _ISOLATED_CLASSES = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class ExecutionAdmissionEnvelope:
+class ExecutionAdmissionEnvelope(CanonicalContract):
     schema_version: int
     execution_class: ExecutionClass
     runtime_domain_id: RuntimeDomainId | None

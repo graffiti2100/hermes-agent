@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import re
 
 from .errors import ContractError
-from .identity import ContractId, CredentialGrantId
+from .identity import CanonicalContract, ContractId, CredentialGrantId
 
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -19,16 +19,20 @@ BoundedMetadata = tuple[tuple[str, str], ...]
 
 
 def _validate_revision(
-    identity: str | ContractId,
+    identity: object,
+    expected_identity_type: type,
     revision: int,
     digest: str,
     metadata: BoundedMetadata,
     label: str,
 ) -> None:
-    if isinstance(identity, str):
+    if type(identity) is not expected_identity_type:
+        raise ContractError(
+            f"{label} identity must be exactly {expected_identity_type.__name__}"
+        )
+    if expected_identity_type is str:
+        assert isinstance(identity, str)
         ContractId(identity)
-    elif not isinstance(identity, ContractId):
-        raise ContractError(f"{label} identity is invalid")
     if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
         raise ContractError(f"{label} revision must be a positive integer")
     if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
@@ -62,7 +66,7 @@ def _validate_metadata(metadata: BoundedMetadata) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class ExecutionProfileRevision:
+class ExecutionProfileRevision(CanonicalContract):
     profile_id: str
     revision: int
     digest: str
@@ -70,12 +74,17 @@ class ExecutionProfileRevision:
 
     def __post_init__(self) -> None:
         _validate_revision(
-            self.profile_id, self.revision, self.digest, self.metadata, "profile"
+            self.profile_id,
+            str,
+            self.revision,
+            self.digest,
+            self.metadata,
+            "profile",
         )
 
 
 @dataclass(frozen=True, slots=True)
-class ResourceBindingRevision:
+class ResourceBindingRevision(CanonicalContract):
     resource_binding_id: str
     revision: int
     digest: str
@@ -84,6 +93,7 @@ class ResourceBindingRevision:
     def __post_init__(self) -> None:
         _validate_revision(
             self.resource_binding_id,
+            str,
             self.revision,
             self.digest,
             self.metadata,
@@ -92,7 +102,7 @@ class ResourceBindingRevision:
 
 
 @dataclass(frozen=True, slots=True)
-class CapabilityManifestRevision:
+class CapabilityManifestRevision(CanonicalContract):
     capability_manifest_id: str
     revision: int
     digest: str
@@ -101,6 +111,7 @@ class CapabilityManifestRevision:
     def __post_init__(self) -> None:
         _validate_revision(
             self.capability_manifest_id,
+            str,
             self.revision,
             self.digest,
             self.metadata,
@@ -109,7 +120,7 @@ class CapabilityManifestRevision:
 
 
 @dataclass(frozen=True, slots=True)
-class CredentialGrantRevision:
+class CredentialGrantRevision(CanonicalContract):
     credential_grant_id: CredentialGrantId
     revision: int
     digest: str
@@ -118,6 +129,7 @@ class CredentialGrantRevision:
     def __post_init__(self) -> None:
         _validate_revision(
             self.credential_grant_id,
+            CredentialGrantId,
             self.revision,
             self.digest,
             self.metadata,
@@ -126,7 +138,7 @@ class CredentialGrantRevision:
 
 
 @dataclass(frozen=True, slots=True)
-class GrantFence:
+class GrantFence(CanonicalContract):
     """Monotonic grant acceptance fence; replacement creates a new value."""
 
     credential_grant_id: CredentialGrantId
@@ -137,6 +149,7 @@ class GrantFence:
     def __post_init__(self) -> None:
         _validate_revision(
             self.credential_grant_id,
+            CredentialGrantId,
             self.credential_revision,
             self.digest,
             (),

@@ -12,14 +12,21 @@ from .errors import ContractConflict, ContractError
 
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 _SECRET_FIELD = re.compile(
-    r"^(?:secret|secret_value|token|raw_token|password|api_key|private_key|"
-    r"credential_value|raw_credential)$",
+    r"(?:^|_)(?:access_token|refresh_token|bearer_token|auth_token|"
+    r"client_secret|secret_key|credential_value|raw_credential|private_key|"
+    r"api_key|raw_token|password|secret_value|secret|token)(?:$|_)",
     re.IGNORECASE,
 )
 
 
+class CanonicalContract:
+    """Marker for reviewed dataclasses admitted to canonical serialization."""
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True, slots=True)
-class ContractId:
+class ContractId(CanonicalContract):
     """A bounded, already-normalized opaque identifier."""
 
     value: str
@@ -77,7 +84,7 @@ class CredentialGrantId(ContractId):
 
 
 @dataclass(frozen=True, slots=True)
-class RuntimeEpoch:
+class RuntimeEpoch(CanonicalContract):
     value: int
 
     def __post_init__(self) -> None:
@@ -85,7 +92,7 @@ class RuntimeEpoch:
 
 
 @dataclass(frozen=True, slots=True)
-class OwnerGeneration:
+class OwnerGeneration(CanonicalContract):
     value: int
 
     def __post_init__(self) -> None:
@@ -93,7 +100,7 @@ class OwnerGeneration:
 
 
 @dataclass(frozen=True, slots=True)
-class AgentGeneration:
+class AgentGeneration(CanonicalContract):
     value: int
 
     def __post_init__(self) -> None:
@@ -105,8 +112,13 @@ def _require_positive_integer(value: int, label: str) -> None:
         raise ContractError(f"{label} must be a positive integer")
 
 
+def _require_exact_type(value: object, expected: type, label: str) -> None:
+    if type(value) is not expected:
+        raise ContractError(f"{label} must be exactly {expected.__name__}")
+
+
 @dataclass(frozen=True, slots=True)
-class ExecutionFence:
+class ExecutionFence(CanonicalContract):
     """Attempt/epoch/generation acceptance fences kept out of logical keys."""
 
     execution_attempt_id: ExecutionAttemptId
@@ -114,20 +126,48 @@ class ExecutionFence:
     owner_generation: OwnerGeneration
     agent_generation: AgentGeneration
 
+    def __post_init__(self) -> None:
+        _require_exact_type(
+            self.execution_attempt_id,
+            ExecutionAttemptId,
+            "execution_attempt_id",
+        )
+        _require_exact_type(self.runtime_epoch, RuntimeEpoch, "runtime_epoch")
+        _require_exact_type(
+            self.owner_generation, OwnerGeneration, "owner_generation"
+        )
+        _require_exact_type(
+            self.agent_generation, AgentGeneration, "agent_generation"
+        )
+
 
 @dataclass(frozen=True, slots=True)
-class CommandKey:
+class CommandKey(CanonicalContract):
     runtime_domain_id: RuntimeDomainId
     request_id: RequestId
+
+    def __post_init__(self) -> None:
+        _require_exact_type(
+            self.runtime_domain_id, RuntimeDomainId, "runtime_domain_id"
+        )
+        _require_exact_type(self.request_id, RequestId, "request_id")
 
     def components(self) -> tuple[ContractId, ContractId]:
         return (self.runtime_domain_id, self.request_id)
 
 
 @dataclass(frozen=True, slots=True)
-class ChildTerminalKey:
+class ChildTerminalKey(CanonicalContract):
     parent_execution_id: ExecutionId
     child_invocation_id: ChildInvocationId
+
+    def __post_init__(self) -> None:
+        _require_exact_type(
+            self.parent_execution_id, ExecutionId, "parent_execution_id"
+        )
+        _require_exact_type(
+            self.child_invocation_id, ChildInvocationId, "child_invocation_id"
+        )
 
     def components(self) -> tuple[ContractId, ContractId]:
         return (self.parent_execution_id, self.child_invocation_id)
@@ -138,10 +178,21 @@ class ContinuationKind(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class ContinuationKey:
+class ContinuationKey(CanonicalContract):
     parent_execution_id: ExecutionId
     child_invocation_id: ChildInvocationId
     continuation_kind: ContinuationKind
+
+    def __post_init__(self) -> None:
+        _require_exact_type(
+            self.parent_execution_id, ExecutionId, "parent_execution_id"
+        )
+        _require_exact_type(
+            self.child_invocation_id, ChildInvocationId, "child_invocation_id"
+        )
+        _require_exact_type(
+            self.continuation_kind, ContinuationKind, "continuation_kind"
+        )
 
     def components(self) -> tuple[ContractId, ContractId, ContinuationKind]:
         return (
@@ -162,6 +213,8 @@ def assert_payload_compatible(
 ) -> PayloadDisposition:
     """Return duplicate disposition or reject conflicting data for one key."""
 
+    if type(logical_key) not in (CommandKey, ChildTerminalKey, ContinuationKey):
+        raise ContractError("logical_key must be an exact supported logical key")
     _require_sha256(existing_fingerprint, "existing_fingerprint")
     _require_sha256(candidate_fingerprint, "candidate_fingerprint")
     if existing_fingerprint != candidate_fingerprint:
@@ -217,10 +270,15 @@ def _to_json_value(value: Any) -> Any:
         parameters = getattr(type(value), "__dataclass_params__", None)
         if parameters is None or not parameters.frozen:
             raise ContractError("only frozen dataclasses are serializable")
+        for field in fields(value):
+            if _SECRET_FIELD.search(field.name):
+                raise ContractError(f"secret-like field is forbidden: {field.name}")
+        if not isinstance(value, CanonicalContract):
+            raise ContractError(
+                "dataclass is not an approved canonical contract"
+            )
         result: dict[str, Any] = {}
         for field in fields(value):
-            if _SECRET_FIELD.match(field.name):
-                raise ContractError(f"secret-like field is forbidden: {field.name}")
             result[field.name] = _to_json_value(getattr(value, field.name))
         return result
     if isinstance(value, (dict, list, set, bytearray)):

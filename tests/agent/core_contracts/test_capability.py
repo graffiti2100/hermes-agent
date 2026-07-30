@@ -10,7 +10,12 @@ from agent.core_contracts.capability import (
     parse_capability_scope_kind,
 )
 from agent.core_contracts.errors import ContractError, UnknownContractValue
-from agent.core_contracts.profile import CapabilityManifestRevision
+from agent.core_contracts.identity import CredentialGrantId
+from agent.core_contracts.profile import (
+    CapabilityManifestRevision,
+    CredentialGrantRevision,
+    GrantFence,
+)
 
 
 DIGEST = "a" * 64
@@ -100,3 +105,46 @@ def test_missing_or_malformed_grant_revision_and_digest_reject():
         CapabilityGrantSnapshot("grant-1", CapabilityName.RESOURCE_READ, scope, 0, DIGEST)
     with pytest.raises(ContractError):
         CapabilityGrantSnapshot("grant-1", CapabilityName.RESOURCE_READ, scope, 1, "")
+
+
+def test_malformed_nested_credential_values_raise_contract_error():
+    scope = CapabilityScope(CapabilityScopeKind.RESOURCE, "resource-1")
+    with pytest.raises(ContractError):
+        CapabilityGrantSnapshot(
+            "grant-1",
+            CapabilityName.RESOURCE_READ,
+            scope,
+            1,
+            DIGEST,
+            credential_revision="bad",
+            grant_fence="bad",
+        )
+
+
+def test_nested_credential_revision_and_fence_must_match():
+    scope = CapabilityScope(CapabilityScopeKind.RESOURCE, "resource-1")
+    grant_id = CredentialGrantId("credential-1")
+    revision = CredentialGrantRevision(grant_id, 2, DIGEST)
+
+    with pytest.raises(ContractError):
+        CapabilityGrantSnapshot(
+            "grant-1",
+            CapabilityName.RESOURCE_READ,
+            scope,
+            1,
+            DIGEST,
+            credential_revision=revision,
+            grant_fence=GrantFence(
+                CredentialGrantId("credential-2"), 2, 1, DIGEST
+            ),
+        )
+    with pytest.raises(ContractError):
+        CapabilityGrantSnapshot(
+            "grant-1",
+            CapabilityName.RESOURCE_READ,
+            scope,
+            1,
+            DIGEST,
+            credential_revision=revision,
+            grant_fence=GrantFence(grant_id, 3, 1, DIGEST),
+        )
