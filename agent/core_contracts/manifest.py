@@ -168,9 +168,9 @@ class RequestedCapability(CanonicalContract):
     scope: CapabilityScope
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, CapabilityName):
+        if type(self.name) is not CapabilityName:
             raise UnknownContractValue(f"unknown capability name: {self.name!r}")
-        if not isinstance(self.scope, CapabilityScope):
+        if type(self.scope) is not CapabilityScope:
             raise UnknownContractValue(f"unknown capability scope: {self.scope!r}")
 
 
@@ -194,15 +194,19 @@ class ManifestAdmissionRequest(CanonicalContract):
             raise UnknownContractValue(
                 f"unknown implementation stage: {self.implementation_stage!r}"
             )
-        if not isinstance(self.requested_capabilities, tuple):
+        if type(self.requested_capabilities) is not tuple:
             raise ContractError("requested capabilities must be an immutable tuple")
         if any(
-            not isinstance(capability, RequestedCapability)
+            type(capability) is not RequestedCapability
             for capability in self.requested_capabilities
         ):
             raise ContractError("requested capability is malformed")
         keys = tuple(
-            (capability.name, capability.scope)
+            (
+                capability.name.value,
+                capability.scope.kind.value,
+                capability.scope.scope_id,
+            )
             for capability in self.requested_capabilities
         )
         if len(keys) != len(set(keys)):
@@ -285,8 +289,8 @@ def decide_manifest_admission(
         return ManifestAdmissionDecision(
             False,
             reason,
-            manifest.digest if isinstance(manifest, ReviewedManifest) else "",
-            request.row_id if isinstance(request, ManifestAdmissionRequest) else "",
+            manifest.digest if type(manifest) is _LoadedReviewedManifest else "",
+            request.row_id if type(request) is ManifestAdmissionRequest else "",
             empty_fingerprint,
         )
 
@@ -298,9 +302,9 @@ def decide_manifest_admission(
         or manifest.rows != _EXPECTED_ROWS
     ):
         return deny("unreviewed manifest digest")
-    if not isinstance(request, ManifestAdmissionRequest):
+    if type(request) is not ManifestAdmissionRequest:
         return deny("invalid admission request")
-    if not isinstance(capability_manifest, CapabilityManifestSnapshot):
+    if type(capability_manifest) is not CapabilityManifestSnapshot:
         return deny("invalid capability manifest")
     policy = _policy_lookup(_ALL_POLICIES, request.row_id)
     if policy is None or request.row_id not in manifest.rows:

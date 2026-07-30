@@ -46,14 +46,27 @@ def parse_capability_scope_kind(value: str) -> CapabilityScopeKind:
         raise UnknownContractValue(f"unknown capability scope: {value!r}") from exc
 
 
+def _authority_key(
+    capability_name: CapabilityName,
+    scope: "CapabilityScope",
+) -> tuple[str, str, str]:
+    return (
+        capability_name.value,
+        scope.kind.value,
+        scope.scope_id,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CapabilityScope(CanonicalContract):
     kind: CapabilityScopeKind
     scope_id: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, CapabilityScopeKind):
+        if type(self.kind) is not CapabilityScopeKind:
             raise UnknownContractValue(f"unknown capability scope: {self.kind!r}")
+        if type(self.scope_id) is not str:
+            raise ContractError("capability scope ID must be exactly str")
         ContractId(self.scope_id)
         if self.scope_id == "*":
             raise ContractError("wildcard capability scope is forbidden")
@@ -70,21 +83,19 @@ class CapabilityGrantSnapshot(CanonicalContract):
     grant_fence: GrantFence | None = None
 
     def __post_init__(self) -> None:
+        if type(self.grant_id) is not str:
+            raise ContractError("capability grant ID must be exactly str")
         ContractId(self.grant_id)
-        if not isinstance(self.capability_name, CapabilityName):
+        if type(self.capability_name) is not CapabilityName:
             raise UnknownContractValue(
                 f"unknown capability name: {self.capability_name!r}"
             )
-        if not isinstance(self.scope, CapabilityScope):
-            raise ContractError("capability scope must be typed")
-        if (
-            isinstance(self.grant_revision, bool)
-            or not isinstance(self.grant_revision, int)
-            or self.grant_revision < 1
-        ):
+        if type(self.scope) is not CapabilityScope:
+            raise ContractError("capability scope must be exactly CapabilityScope")
+        if type(self.grant_revision) is not int or self.grant_revision < 1:
             raise ContractError("capability grant revision must be positive")
         if (
-            not isinstance(self.grant_digest, str)
+            type(self.grant_digest) is not str
             or len(self.grant_digest) != 64
             or any(character not in "0123456789abcdef" for character in self.grant_digest)
         ):
@@ -101,8 +112,8 @@ class CapabilityGrantSnapshot(CanonicalContract):
             if type(self.grant_fence) is not GrantFence:
                 raise ContractError("grant fence must be exactly GrantFence")
             if (
-                self.credential_revision.credential_grant_id
-                != self.grant_fence.credential_grant_id
+                self.credential_revision.credential_grant_id.value
+                != self.grant_fence.credential_grant_id.value
                 or self.credential_revision.revision
                 != self.grant_fence.credential_revision
             ):
@@ -115,16 +126,18 @@ class CapabilityManifestSnapshot(CanonicalContract):
     grants: tuple[CapabilityGrantSnapshot, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.revision, CapabilityManifestRevision):
-            raise ContractError("capability manifest revision must be typed")
-        if not isinstance(self.grants, tuple):
+        if type(self.revision) is not CapabilityManifestRevision:
+            raise ContractError(
+                "capability manifest revision must be exactly CapabilityManifestRevision"
+            )
+        if type(self.grants) is not tuple:
             raise ContractError("capability grants must be an immutable tuple")
-        seen: set[tuple[CapabilityName, CapabilityScope]] = set()
+        seen: set[tuple[str, str, str]] = set()
         grant_ids: set[str] = set()
         for grant in self.grants:
-            if not isinstance(grant, CapabilityGrantSnapshot):
+            if type(grant) is not CapabilityGrantSnapshot:
                 raise ContractError("capability manifest contains an invalid grant")
-            key = (grant.capability_name, grant.scope)
+            key = _authority_key(grant.capability_name, grant.scope)
             if key in seen:
                 raise ContractError("duplicate capability name/scope grant")
             if grant.grant_id in grant_ids:
@@ -137,12 +150,13 @@ class CapabilityManifestSnapshot(CanonicalContract):
     ) -> CapabilityGrantSnapshot:
         """Return only an exact grant; never broaden or inherit scope."""
 
-        if not isinstance(capability_name, CapabilityName):
+        if type(capability_name) is not CapabilityName:
             raise UnknownContractValue(f"unknown capability name: {capability_name!r}")
-        if not isinstance(scope, CapabilityScope):
+        if type(scope) is not CapabilityScope:
             raise UnknownContractValue(f"unknown capability scope: {scope!r}")
+        requested_key = _authority_key(capability_name, scope)
         for grant in self.grants:
-            if grant.capability_name is capability_name and grant.scope == scope:
+            if _authority_key(grant.capability_name, grant.scope) == requested_key:
                 return grant
         raise UnknownContractValue(
             f"capability is not granted for exact scope: {capability_name.value}"
