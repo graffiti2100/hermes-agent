@@ -174,4 +174,8 @@ def test_schema_and_snapshot_types_fail_closed():
     with pytest.raises(ContractError):
         _envelope(schema_version=2)
     with pytest.raises(ContractError):
+        _envelope(schema_version=True)
+    with pytest.raises(ContractError):
+        _envelope(schema_version=1.0)
+    with pytest.raises(ContractError):
         _envelope(execution_profile_revision="profile-1")

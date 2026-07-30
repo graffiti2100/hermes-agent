@@ -20,6 +20,19 @@ DIGEST = "e" * 64
 REVISION = "reviewed-schema-v6"
 
 
+class _ForgedIsolationAttestation(OSIsolationAttestation):
+    def proves_required_isolation(self):
+        return True
+
+
+class _TCBRecordSubclass(TCBModuleRecord):
+    pass
+
+
+class _TupleSubclass(tuple):
+    pass
+
+
 def _manifest():
     records = (TCBModuleRecord("agent.safe_extension", DIGEST, REVISION),)
     return TCBManifest(records, compute_tcb_manifest_digest(records))
@@ -114,6 +127,40 @@ def test_untrusted_extension_requires_complete_os_isolation_attestation():
         ).allowed
 
 
+def test_isolation_attestation_method_override_cannot_forge_admission():
+    forged = _ForgedIsolationAttestation(
+        os_identity="same-user",
+        canonical_db_access=True,
+        vault_acl_access=True,
+        authenticated_rpc=False,
+        serialized_only=False,
+        same_user_only=True,
+    )
+    decision = decide_extension_admission(
+        _request(
+            module_name="third_party.extension",
+            source_kind=ExtensionSourceKind.PIP,
+            requested_mode=ExtensionTrustMode.OS_ISOLATED_RPC,
+            reviewed_manifest_revision=None,
+            isolation_attestation=forged,
+        ),
+        _manifest(),
+    )
+
+    assert not decision.allowed
+
+
+def test_tcb_manifest_rejects_record_and_tuple_subclasses():
+    record = _TCBRecordSubclass("agent.safe_extension", DIGEST, REVISION)
+    with pytest.raises(ContractError):
+        TCBManifest((record,), compute_tcb_manifest_digest((record,)))
+
+    exact_record = TCBModuleRecord("agent.safe_extension", DIGEST, REVISION)
+    records = _TupleSubclass((exact_record,))
+    with pytest.raises(ContractError):
+        TCBManifest(records, compute_tcb_manifest_digest(records))
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -195,6 +242,53 @@ def test_rpc_envelope_cannot_accept_live_objects_or_db_handles():
 )
 def test_rpc_envelope_rejects_non_finite_json_constants(payload):
     with pytest.raises(ContractError, match="non-finite JSON constant"):
+        SerializedRPCEnvelope(
+            RPC_SCHEMA_VERSION,
+            "extension-1",
+            RequestId("request-1"),
+            "resource.read",
+            payload,
+            sha256_bytes(payload.encode()),
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "1e999",
+        "-1e999",
+        '{"value":{"nested":1e999}}',
+    ],
+)
+def test_rpc_envelope_rejects_floating_point_and_exponent_overflow(payload):
+    with pytest.raises(ContractError):
+        SerializedRPCEnvelope(
+            RPC_SCHEMA_VERSION,
+            "extension-1",
+            RequestId("request-1"),
+            "resource.read",
+            payload,
+            sha256_bytes(payload.encode()),
+        )
+
+
+@pytest.mark.parametrize("schema_version", [True, 1.0])
+def test_rpc_schema_requires_exact_integer(schema_version):
+    payload = "{}"
+    with pytest.raises(ContractError):
+        SerializedRPCEnvelope(
+            schema_version,
+            "extension-1",
+            RequestId("request-1"),
+            "resource.read",
+            payload,
+            sha256_bytes(payload.encode()),
+        )
+
+
+def test_rpc_huge_integer_is_normalized_to_contract_error():
+    payload = "9" * 5000
+    with pytest.raises(ContractError):
         SerializedRPCEnvelope(
             RPC_SCHEMA_VERSION,
             "extension-1",

@@ -20,6 +20,10 @@ from agent.core_contracts.profile import (
 DIGEST = "b" * 64
 
 
+class _TupleSubclass(tuple):
+    pass
+
+
 @pytest.mark.parametrize(
     "factory",
     [
@@ -51,6 +55,7 @@ def test_snapshots_are_immutable_and_deterministic():
         (("password", "secret"),),
         (("owner", "one"), ("owner", "two")),
         [("owner", "operator")],
+        _TupleSubclass((("owner", "operator"),)),
     ],
 )
 def test_secret_duplicate_or_mutable_metadata_rejects(metadata):

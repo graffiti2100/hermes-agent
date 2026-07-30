@@ -1,4 +1,5 @@
 from dataclasses import FrozenInstanceError, dataclass, make_dataclass
+from enum import Enum
 
 import pytest
 
@@ -18,6 +19,7 @@ from agent.core_contracts.identity import (
     RequestId,
     RuntimeDomainId,
     RuntimeEpoch,
+    CanonicalContract,
     assert_payload_compatible,
     canonical_json_bytes,
     sha256_fingerprint,
@@ -137,6 +139,37 @@ class _UnapprovedContract:
     label: str
 
 
+@dataclass(frozen=True)
+class _SelfAdmittedContract(CanonicalContract):
+    authorization_header: str
+
+
+class _StatefulTuple(tuple):
+    def __new__(cls, values):
+        instance = super().__new__(cls, values)
+        instance.reverse_next = False
+        return instance
+
+    def __iter__(self):
+        self.reverse_next = not self.reverse_next
+        values = tuple.__iter__(self)
+        if self.reverse_next:
+            return values
+        return reversed(tuple(values))
+
+
+class _StringSubclass(str):
+    pass
+
+
+class _IntegerSubclass(int):
+    pass
+
+
+class _UnapprovedEnum(str, Enum):
+    VALUE = "value"
+
+
 class _DerivedRuntimeDomainId(RuntimeDomainId):
     pass
 
@@ -217,6 +250,21 @@ def test_canonical_encoding_rejects_delimited_secret_field_names(field_name):
 def test_canonical_encoding_rejects_unapproved_frozen_dataclass():
     with pytest.raises(ContractError, match="approved canonical contract"):
         canonical_json_bytes(_UnapprovedContract("not-approved"))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _SelfAdmittedContract("Bearer SECRET"),
+        _StatefulTuple((1, 2)),
+        _StringSubclass("value"),
+        _IntegerSubclass(1),
+        _UnapprovedEnum.VALUE,
+    ],
+)
+def test_canonical_encoding_rejects_unregistered_and_builtin_subclass_values(value):
+    with pytest.raises(ContractError):
+        canonical_json_bytes(value)
 
 
 def test_payload_compatibility_requires_a_typed_logical_key():

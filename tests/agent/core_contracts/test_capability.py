@@ -21,6 +21,26 @@ from agent.core_contracts.profile import (
 DIGEST = "a" * 64
 
 
+class _AlwaysEqualScope(CapabilityScope):
+    def __eq__(self, other):
+        return True
+
+    def __hash__(self):
+        return 1
+
+
+class _GrantSubclass(CapabilityGrantSnapshot):
+    pass
+
+
+class _ManifestRevisionSubclass(CapabilityManifestRevision):
+    pass
+
+
+class _TupleSubclass(tuple):
+    pass
+
+
 def _grant(
     name=CapabilityName.RESOURCE_READ,
     scope=CapabilityScope(CapabilityScopeKind.RESOURCE, "resource-1"),
@@ -86,6 +106,43 @@ def test_scope_is_exact_and_cannot_broaden_or_use_wildcard():
         )
     with pytest.raises(ContractError):
         CapabilityScope(CapabilityScopeKind.RESOURCE, "*")
+
+
+def test_malicious_scope_equality_cannot_broaden_exact_grant():
+    manifest = _manifest(_grant())
+    malicious_scope = _AlwaysEqualScope(
+        CapabilityScopeKind.RESOURCE,
+        "resource-999",
+    )
+
+    with pytest.raises(UnknownContractValue):
+        manifest.require(CapabilityName.RESOURCE_READ, malicious_scope)
+
+
+def test_capability_manifest_rejects_subclassed_authority_objects_and_tuple():
+    scope = CapabilityScope(CapabilityScopeKind.RESOURCE, "resource-1")
+    grant = _GrantSubclass(
+        "grant-1",
+        CapabilityName.RESOURCE_READ,
+        scope,
+        1,
+        DIGEST,
+    )
+    with pytest.raises(ContractError):
+        CapabilityManifestSnapshot(
+            CapabilityManifestRevision("manifest-1", 1, DIGEST),
+            (grant,),
+        )
+    with pytest.raises(ContractError):
+        CapabilityManifestSnapshot(
+            _ManifestRevisionSubclass("manifest-1", 1, DIGEST),
+            (),
+        )
+    with pytest.raises(ContractError):
+        CapabilityManifestSnapshot(
+            CapabilityManifestRevision("manifest-1", 1, DIGEST),
+            _TupleSubclass(),
+        )
 
 
 def test_duplicate_entries_and_mutable_grant_sets_reject():
