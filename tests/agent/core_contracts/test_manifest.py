@@ -83,11 +83,8 @@ def _request(**overrides):
 
 
 def test_exact_reviewed_manifest_admits_known_row_and_exact_capability_scope():
-    manifest = load_reviewed_manifest_bytes(
-        _reviewed_bytes(), REVIEWED_MANIFEST_SHA256
-    )
     decision = decide_manifest_admission(
-        manifest, _request(), _capability_manifest()
+        _reviewed_bytes(), _request(), _capability_manifest()
     )
 
     assert decision.allowed
@@ -117,11 +114,8 @@ def test_manifest_decision_accepts_exact_reviewed_bytes_not_loader_bearer():
     ],
 )
 def test_unknown_creator_kind_class_or_stage_denies(overrides):
-    manifest = load_reviewed_manifest_bytes(
-        _reviewed_bytes(), REVIEWED_MANIFEST_SHA256
-    )
     decision = decide_manifest_admission(
-        manifest, _request(**overrides), _capability_manifest()
+        _reviewed_bytes(), _request(**overrides), _capability_manifest()
     )
     assert not decision.allowed
 
@@ -134,11 +128,8 @@ def test_unknown_stage_and_kind_fail_during_request_construction():
 
 
 def test_scope_broadening_denies():
-    manifest = load_reviewed_manifest_bytes(
-        _reviewed_bytes(), REVIEWED_MANIFEST_SHA256
-    )
     assert not decide_manifest_admission(
-        manifest, _request(), _capability_manifest("all-threads")
+        _reviewed_bytes(), _request(), _capability_manifest("all-threads")
     ).allowed
 
 
@@ -297,10 +288,7 @@ def test_manifest_admission_rejects_overridden_capability_authority_methods():
     )
 
     assert not decide_manifest_admission(
-        load_reviewed_manifest_bytes(
-            _reviewed_bytes(),
-            REVIEWED_MANIFEST_SHA256,
-        ),
+        _reviewed_bytes(),
         _request(),
         forged_manifest,
     ).allowed
@@ -324,6 +312,18 @@ def test_manifest_request_rejects_scope_subclass_with_malicious_equality():
 def test_malformed_manifest_huge_integer_is_normalized_to_contract_error():
     raw = b'{"schema_version":' + (b"9" * 5000) + b"}"
     with pytest.raises(ContractError):
+        load_reviewed_manifest_bytes(raw, REVIEWED_MANIFEST_SHA256)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"\xff",
+        (b"[" * 2000) + b"0" + (b"]" * 2000),
+    ],
+)
+def test_manifest_rejects_malformed_bytes_before_decode_or_deep_parse(raw):
+    with pytest.raises(ContractError, match="digest mismatch"):
         load_reviewed_manifest_bytes(raw, REVIEWED_MANIFEST_SHA256)
 
 

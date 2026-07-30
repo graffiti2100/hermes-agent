@@ -134,6 +134,8 @@ def _row_count(kind: ManifestRowKind) -> int:
 
 @dataclass(frozen=True, slots=True)
 class ReviewedManifest(CanonicalContract):
+    """Validated manifest report; never bearer evidence for admission."""
+
     schema_version: int
     digest: str
     rows: tuple[str, ...]
@@ -155,11 +157,6 @@ class ReviewedManifest(CanonicalContract):
             raise ContractError(
                 "reviewed manifest loader requires the exact row registry"
             )
-
-
-@dataclass(frozen=True, slots=True)
-class _LoadedReviewedManifest(ReviewedManifest):
-    """Private validated type produced only after exact-byte loading."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,9 +224,14 @@ def load_reviewed_manifest_bytes(
 ) -> ReviewedManifest:
     """Load only explicit bytes bound to the one independently reviewed digest."""
 
-    if not isinstance(raw_bytes, bytes):
+    if type(raw_bytes) is not bytes:
         raise ContractError("manifest input must be bytes")
     _require_reviewed_digest(expected_digest)
+    actual_digest = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_digest != expected_digest:
+        raise ContractError(
+            f"reviewed manifest digest mismatch: expected={expected_digest} actual={actual_digest}"
+        )
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -238,13 +240,13 @@ def load_reviewed_manifest_bytes(
         data = json.loads(text, object_pairs_hook=_reject_duplicate_object)
     except ContractError:
         raise
-    except json.JSONDecodeError as exc:
+    except (
+        json.JSONDecodeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
         raise ContractError("manifest is malformed JSON") from exc
-    actual_digest = hashlib.sha256(raw_bytes).hexdigest()
-    if actual_digest != expected_digest:
-        raise ContractError(
-            f"reviewed manifest digest mismatch: expected={expected_digest} actual={actual_digest}"
-        )
     if not isinstance(data, dict):
         raise ContractError("manifest root must be an object")
     try:
@@ -253,7 +255,7 @@ def load_reviewed_manifest_bytes(
         raise ContractError("manifest contains malformed nested data") from exc
     if errors:
         raise ContractError("reviewed manifest validation failed: " + "; ".join(errors))
-    return _LoadedReviewedManifest(
+    return ReviewedManifest(
         schema_version=REVIEWED_MANIFEST_SCHEMA_VERSION,
         digest=actual_digest,
         rows=_EXPECTED_ROWS,
@@ -265,7 +267,7 @@ def load_reviewed_manifest_path(
 ) -> ReviewedManifest:
     """Load one caller-selected path; there is no default or environment lookup."""
 
-    if not isinstance(path, str):
+    if type(path) is not str:
         raise ContractError("manifest path must be an explicit string")
     ContractId(path)
     try:
@@ -277,49 +279,62 @@ def load_reviewed_manifest_path(
 
 
 def decide_manifest_admission(
-    manifest: ReviewedManifest,
+    reviewed_manifest_bytes: bytes,
     request: ManifestAdmissionRequest,
     capability_manifest: CapabilityManifestSnapshot,
 ) -> ManifestAdmissionDecision:
-    """Admit exact reviewed row policy and exact-scope capability grants only."""
+    """Derive admission from exact reviewed bytes, never a bearer DTO."""
 
     empty_fingerprint = sha256_bytes(canonical_json_bytes(()))
 
-    def deny(reason: str) -> ManifestAdmissionDecision:
+    def deny(
+        reason: str,
+        reviewed_manifest_digest: str = "",
+        row_id: str = "",
+    ) -> ManifestAdmissionDecision:
         return ManifestAdmissionDecision(
             False,
             reason,
-            manifest.digest if type(manifest) is _LoadedReviewedManifest else "",
-            request.row_id if type(request) is ManifestAdmissionRequest else "",
+            reviewed_manifest_digest,
+            row_id,
             empty_fingerprint,
         )
 
-    if type(manifest) is not _LoadedReviewedManifest:
-        return deny("invalid reviewed manifest")
-    if (
-        manifest.schema_version != REVIEWED_MANIFEST_SCHEMA_VERSION
-        or manifest.digest != REVIEWED_MANIFEST_SHA256
-        or manifest.rows != _EXPECTED_ROWS
-    ):
-        return deny("unreviewed manifest digest")
     if type(request) is not ManifestAdmissionRequest:
         return deny("invalid admission request")
     if type(capability_manifest) is not CapabilityManifestSnapshot:
-        return deny("invalid capability manifest")
+        return deny("invalid capability manifest", row_id=request.row_id)
+    if type(reviewed_manifest_bytes) is not bytes:
+        return deny("invalid reviewed manifest", row_id=request.row_id)
+    try:
+        manifest = load_reviewed_manifest_bytes(
+            reviewed_manifest_bytes,
+            REVIEWED_MANIFEST_SHA256,
+        )
+    except ContractError:
+        return deny("invalid reviewed manifest", row_id=request.row_id)
     policy = _policy_lookup(_ALL_POLICIES, request.row_id)
     if policy is None or request.row_id not in manifest.rows:
-        return deny("unknown row")
+        return deny("unknown row", manifest.digest, request.row_id)
     if request.row_kind is not policy.kind:
-        return deny("row kind mismatch")
+        return deny("row kind mismatch", manifest.digest, request.row_id)
     if request.classification != policy.classification:
-        return deny("row classification mismatch")
+        return deny(
+            "row classification mismatch",
+            manifest.digest,
+            request.row_id,
+        )
     if request.implementation_stage != policy.stage:
-        return deny("row stage mismatch")
+        return deny("row stage mismatch", manifest.digest, request.row_id)
     for requested in request.requested_capabilities:
         try:
             capability_manifest.require(requested.name, requested.scope)
         except UnknownContractValue:
-            return deny("requested capability is not granted for exact scope")
+            return deny(
+                "requested capability is not granted for exact scope",
+                manifest.digest,
+                request.row_id,
+            )
     fingerprint = sha256_bytes(canonical_json_bytes(request.requested_capabilities))
     return ManifestAdmissionDecision(
         True,
@@ -341,7 +356,7 @@ def _reject_duplicate_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _require_reviewed_digest(expected_digest: str) -> None:
     if (
-        not isinstance(expected_digest, str)
+        type(expected_digest) is not str
         or _DIGEST.fullmatch(expected_digest) is None
     ):
         raise ContractError("expected digest must be lowercase SHA-256 hex")
