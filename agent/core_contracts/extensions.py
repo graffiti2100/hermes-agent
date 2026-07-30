@@ -6,7 +6,13 @@ import json
 import re
 
 from .errors import ContractError
-from .identity import ContractId, RequestId, canonical_json_bytes, sha256_bytes
+from .identity import (
+    CanonicalContract,
+    ContractId,
+    RequestId,
+    canonical_json_bytes,
+    sha256_bytes,
+)
 
 
 RPC_SCHEMA_VERSION = 1
@@ -16,7 +22,7 @@ _METHOD_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,127}")
 
 
 @dataclass(frozen=True, slots=True)
-class TCBModuleRecord:
+class TCBModuleRecord(CanonicalContract):
     module_name: str
     source_digest: str
     reviewed_manifest_revision: str
@@ -37,7 +43,7 @@ def compute_tcb_manifest_digest(records: tuple[TCBModuleRecord, ...]) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class TCBManifest:
+class TCBManifest(CanonicalContract):
     records: tuple[TCBModuleRecord, ...]
     manifest_digest: str
 
@@ -73,7 +79,7 @@ class ExtensionSourceKind(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class OSIsolationAttestation:
+class OSIsolationAttestation(CanonicalContract):
     os_identity: str
     canonical_db_access: bool
     vault_acl_access: bool
@@ -104,7 +110,7 @@ class OSIsolationAttestation:
 
 
 @dataclass(frozen=True, slots=True)
-class ExtensionAdmissionRequest:
+class ExtensionAdmissionRequest(CanonicalContract):
     extension_id: str
     module_name: str
     source_kind: ExtensionSourceKind | str | None
@@ -122,7 +128,7 @@ class ExtensionAdmissionRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class ExtensionAdmissionDecision:
+class ExtensionAdmissionDecision(CanonicalContract):
     allowed: bool
     mode: ExtensionTrustMode
     reason: str
@@ -198,8 +204,12 @@ def _reject_duplicate_object(pairs: list[tuple[str, object]]) -> dict[str, objec
     return result
 
 
+def _reject_non_finite_constant(value: str) -> None:
+    raise ContractError(f"non-finite JSON constant is forbidden: {value}")
+
+
 @dataclass(frozen=True, slots=True)
-class SerializedRPCEnvelope:
+class SerializedRPCEnvelope(CanonicalContract):
     schema_version: int
     extension_id: str
     request_id: RequestId
@@ -219,7 +229,11 @@ class SerializedRPCEnvelope:
             raise ContractError("RPC payload must already be serialized JSON text")
         try:
             self.payload_json.encode("utf-8")
-            json.loads(self.payload_json, object_pairs_hook=_reject_duplicate_object)
+            json.loads(
+                self.payload_json,
+                object_pairs_hook=_reject_duplicate_object,
+                parse_constant=_reject_non_finite_constant,
+            )
         except ContractError:
             raise
         except (UnicodeError, json.JSONDecodeError) as exc:

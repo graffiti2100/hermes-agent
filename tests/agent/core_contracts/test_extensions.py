@@ -180,3 +180,26 @@ def test_rpc_envelope_cannot_accept_live_objects_or_db_handles():
             lambda: None,
             DIGEST,
         )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        '{"value":NaN}',
+        '{"value":{"nested":Infinity}}',
+        "[1,-Infinity]",
+    ],
+)
+def test_rpc_envelope_rejects_non_finite_json_constants(payload):
+    with pytest.raises(ContractError, match="non-finite JSON constant"):
+        SerializedRPCEnvelope(
+            RPC_SCHEMA_VERSION,
+            "extension-1",
+            RequestId("request-1"),
+            "resource.read",
+            payload,
+            sha256_bytes(payload.encode()),
+        )
