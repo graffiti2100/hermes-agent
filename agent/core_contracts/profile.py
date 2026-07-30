@@ -33,24 +33,24 @@ def _validate_revision(
     if expected_identity_type is str:
         assert isinstance(identity, str)
         ContractId(identity)
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+    if type(revision) is not int or revision < 1:
         raise ContractError(f"{label} revision must be a positive integer")
-    if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
+    if type(digest) is not str or _DIGEST.fullmatch(digest) is None:
         raise ContractError(f"{label} digest must be lowercase SHA-256 hex")
     _validate_metadata(metadata)
 
 
 def _validate_metadata(metadata: BoundedMetadata) -> None:
-    if not isinstance(metadata, tuple):
+    if type(metadata) is not tuple:
         raise ContractError("metadata must be an immutable tuple")
     if len(metadata) > 16:
         raise ContractError("metadata exceeds 16 entries")
     seen: set[str] = set()
     for entry in metadata:
         if (
-            not isinstance(entry, tuple)
+            type(entry) is not tuple
             or len(entry) != 2
-            or not all(isinstance(part, str) for part in entry)
+            or not all(type(part) is str for part in entry)
         ):
             raise ContractError("metadata entries must be string pairs")
         key, value = entry
@@ -156,8 +156,7 @@ class GrantFence(CanonicalContract):
             "grant fence",
         )
         if (
-            isinstance(self.grant_generation, bool)
-            or not isinstance(self.grant_generation, int)
+            type(self.grant_generation) is not int
             or self.grant_generation < 1
         ):
             raise ContractError("grant generation must be a positive integer")

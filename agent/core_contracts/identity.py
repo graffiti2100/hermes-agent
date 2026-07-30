@@ -1,6 +1,6 @@
 """Stable logical identities, acceptance fences, and canonical encoding."""
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass
 from enum import Enum
 import hashlib
 import json
@@ -20,7 +20,7 @@ _SECRET_FIELD = re.compile(
 
 
 class CanonicalContract:
-    """Marker for reviewed dataclasses admitted to canonical serialization."""
+    """Non-authoritative common base for reviewed contract dataclasses."""
 
     __slots__ = ()
 
@@ -32,7 +32,7 @@ class ContractId(CanonicalContract):
     value: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.value, str):
+        if type(self.value) is not str:
             raise ContractError(f"{type(self).__name__} must be a string")
         if not self.value or self.value != self.value.strip():
             raise ContractError(
@@ -108,7 +108,7 @@ class AgentGeneration(CanonicalContract):
 
 
 def _require_positive_integer(value: int, label: str) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    if type(value) is not int or value < 1:
         raise ContractError(f"{label} must be a positive integer")
 
 
@@ -227,7 +227,17 @@ def assert_payload_compatible(
 def canonical_json_bytes(value: Any) -> bytes:
     """Encode a supported immutable contract as deterministic UTF-8 JSON."""
 
-    encoded = _to_json_value(value)
+    (
+        dataclass_registry,
+        enum_registry,
+        scalar_contract_registry,
+    ) = _canonical_type_registries()
+    encoded = _to_json_value(
+        value,
+        dataclass_registry,
+        enum_registry,
+        scalar_contract_registry,
+    )
     try:
         text = json.dumps(
             encoded,
@@ -250,38 +260,277 @@ def sha256_fingerprint(value: Any) -> str:
 def sha256_bytes(payload: bytes) -> str:
     """Hash caller-supplied immutable bytes without interpreting them."""
 
-    if not isinstance(payload, bytes):
+    if type(payload) is not bytes:
         raise ContractError("payload must be bytes")
     return hashlib.sha256(payload).hexdigest()
 
 
-def _to_json_value(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
+def _canonical_type_registries() -> tuple[
+    tuple[tuple[type, tuple[str, ...]], ...],
+    tuple[type, ...],
+    tuple[type, ...],
+]:
+    """Return immutable exact-type registries owned by the C1 codec."""
+
+    from .capability import (
+        CapabilityGrantSnapshot,
+        CapabilityManifestSnapshot,
+        CapabilityName,
+        CapabilityScope,
+        CapabilityScopeKind,
+    )
+    from .execution import ExecutionAdmissionEnvelope, ExecutionClass
+    from .extensions import (
+        ExtensionAdmissionDecision,
+        ExtensionAdmissionRequest,
+        ExtensionSourceKind,
+        ExtensionTrustMode,
+        OSIsolationAttestation,
+        SerializedRPCEnvelope,
+        TCBManifest,
+        TCBModuleRecord,
+    )
+    from .manifest import (
+        ManifestAdmissionDecision,
+        ManifestAdmissionRequest,
+        ManifestRowKind,
+        RequestedCapability,
+        ReviewedManifest,
+    )
+    from .profile import (
+        CapabilityManifestRevision,
+        CredentialGrantRevision,
+        ExecutionProfileRevision,
+        GrantFence,
+        ResourceBindingRevision,
+    )
+
+    dataclass_fields = (
+        (RuntimeEpoch, ("value",)),
+        (OwnerGeneration, ("value",)),
+        (AgentGeneration, ("value",)),
+        (
+            ExecutionFence,
+            (
+                "execution_attempt_id",
+                "runtime_epoch",
+                "owner_generation",
+                "agent_generation",
+            ),
+        ),
+        (CommandKey, ("runtime_domain_id", "request_id")),
+        (ChildTerminalKey, ("parent_execution_id", "child_invocation_id")),
+        (
+            ContinuationKey,
+            (
+                "parent_execution_id",
+                "child_invocation_id",
+                "continuation_kind",
+            ),
+        ),
+        (
+            ExecutionProfileRevision,
+            ("profile_id", "revision", "digest", "metadata"),
+        ),
+        (
+            ResourceBindingRevision,
+            ("resource_binding_id", "revision", "digest", "metadata"),
+        ),
+        (
+            CapabilityManifestRevision,
+            ("capability_manifest_id", "revision", "digest", "metadata"),
+        ),
+        (
+            CredentialGrantRevision,
+            ("credential_grant_id", "revision", "digest", "metadata"),
+        ),
+        (
+            GrantFence,
+            (
+                "credential_grant_id",
+                "credential_revision",
+                "grant_generation",
+                "digest",
+            ),
+        ),
+        (CapabilityScope, ("kind", "scope_id")),
+        (
+            CapabilityGrantSnapshot,
+            (
+                "grant_id",
+                "capability_name",
+                "scope",
+                "grant_revision",
+                "grant_digest",
+                "credential_revision",
+                "grant_fence",
+            ),
+        ),
+        (CapabilityManifestSnapshot, ("revision", "grants")),
+        (
+            ExecutionAdmissionEnvelope,
+            (
+                "schema_version",
+                "execution_class",
+                "runtime_domain_id",
+                "execution_id",
+                "request_id",
+                "thread_key",
+                "parent_execution_id",
+                "child_invocation_id",
+                "execution_fence",
+                "execution_profile_revision",
+                "resource_binding_revision",
+                "capability_manifest_revision",
+                "credential_grant_revision",
+                "payload_fingerprint",
+            ),
+        ),
+        (
+            TCBModuleRecord,
+            ("module_name", "source_digest", "reviewed_manifest_revision"),
+        ),
+        (TCBManifest, ("records", "manifest_digest")),
+        (
+            OSIsolationAttestation,
+            (
+                "os_identity",
+                "canonical_db_access",
+                "vault_acl_access",
+                "authenticated_rpc",
+                "serialized_only",
+                "same_user_only",
+            ),
+        ),
+        (
+            ExtensionAdmissionRequest,
+            (
+                "extension_id",
+                "module_name",
+                "source_kind",
+                "requested_mode",
+                "source_digest",
+                "reviewed_manifest_revision",
+                "isolation_attestation",
+            ),
+        ),
+        (ExtensionAdmissionDecision, ("allowed", "mode", "reason")),
+        (
+            SerializedRPCEnvelope,
+            (
+                "schema_version",
+                "extension_id",
+                "request_id",
+                "method",
+                "payload_json",
+                "payload_fingerprint",
+            ),
+        ),
+        (ReviewedManifest, ("schema_version", "digest", "rows")),
+        (RequestedCapability, ("name", "scope")),
+        (
+            ManifestAdmissionRequest,
+            (
+                "row_id",
+                "row_kind",
+                "classification",
+                "implementation_stage",
+                "requested_capabilities",
+            ),
+        ),
+        (
+            ManifestAdmissionDecision,
+            (
+                "allowed",
+                "reason",
+                "reviewed_manifest_digest",
+                "row_id",
+                "requested_capabilities_fingerprint",
+            ),
+        ),
+    )
+    enum_types = (
+        ContinuationKind,
+        PayloadDisposition,
+        CapabilityName,
+        CapabilityScopeKind,
+        ExecutionClass,
+        ExtensionTrustMode,
+        ExtensionSourceKind,
+        ManifestRowKind,
+    )
+    scalar_contract_types = (
+        ContractId,
+        RuntimeDomainId,
+        ThreadKey,
+        RequestId,
+        ExecutionId,
+        ExecutionAttemptId,
+        ChildInvocationId,
+        ApprovalId,
+        ToolCallId,
+        CredentialGrantId,
+    )
+    return dataclass_fields, enum_types, scalar_contract_types
+
+
+def _to_json_value(
+    value: Any,
+    dataclass_registry: tuple[tuple[type, tuple[str, ...]], ...],
+    enum_registry: tuple[type, ...],
+    scalar_contract_registry: tuple[type, ...],
+) -> Any:
+    value_type = type(value)
+    if value is None or value_type in (bool, int, str):
         return value
-    if isinstance(value, float):
+    if value_type is float:
         raise ContractError("floating-point values are not supported")
-    if isinstance(value, Enum):
-        return _to_json_value(value.value)
-    if isinstance(value, ContractId):
-        return value.value
-    if isinstance(value, tuple):
-        return [_to_json_value(item) for item in value]
-    if is_dataclass(value) and not isinstance(value, type):
-        parameters = getattr(type(value), "__dataclass_params__", None)
-        if parameters is None or not parameters.frozen:
-            raise ContractError("only frozen dataclasses are serializable")
-        for field in fields(value):
-            if _SECRET_FIELD.search(field.name):
-                raise ContractError(f"secret-like field is forbidden: {field.name}")
-        if not isinstance(value, CanonicalContract):
-            raise ContractError(
-                "dataclass is not an approved canonical contract"
+    if value_type is tuple:
+        return [
+            _to_json_value(
+                item,
+                dataclass_registry,
+                enum_registry,
+                scalar_contract_registry,
             )
+            for item in value
+        ]
+    if any(value_type is enum_type for enum_type in enum_registry):
+        enum_value = object.__getattribute__(value, "_value_")
+        return _to_json_value(
+            enum_value,
+            dataclass_registry,
+            enum_registry,
+            scalar_contract_registry,
+        )
+    if any(
+        value_type is contract_type
+        for contract_type in scalar_contract_registry
+    ):
+        scalar_value = object.__getattribute__(value, "value")
+        return _to_json_value(
+            scalar_value,
+            dataclass_registry,
+            enum_registry,
+            scalar_contract_registry,
+        )
+    for contract_type, field_names in dataclass_registry:
+        if value_type is not contract_type:
+            continue
+        for field_name in field_names:
+            if _SECRET_FIELD.search(field_name):
+                raise ContractError(f"secret-like field is forbidden: {field_name}")
         result: dict[str, Any] = {}
-        for field in fields(value):
-            result[field.name] = _to_json_value(getattr(value, field.name))
+        for field_name in field_names:
+            field_value = object.__getattribute__(value, field_name)
+            result[field_name] = _to_json_value(
+                field_value,
+                dataclass_registry,
+                enum_registry,
+                scalar_contract_registry,
+            )
         return result
-    if isinstance(value, (dict, list, set, bytearray)):
+    if value_type in (dict, list, set, bytearray):
         raise ContractError("mutable containers are not supported")
     if callable(value):
         raise ContractError("live callables are not supported")
@@ -289,5 +538,5 @@ def _to_json_value(value: Any) -> Any:
 
 
 def _require_sha256(value: str, label: str) -> None:
-    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+    if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
         raise ContractError(f"{label} must be a lowercase SHA-256 hex digest")
