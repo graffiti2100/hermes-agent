@@ -9,7 +9,12 @@ from typing import Any
 
 from .capability import CapabilityManifestSnapshot, CapabilityName, CapabilityScope
 from .errors import ContractError, UnknownContractValue
-from .identity import ContractId, canonical_json_bytes, sha256_bytes
+from .identity import (
+    CanonicalContract,
+    ContractId,
+    canonical_json_bytes,
+    sha256_bytes,
+)
 
 
 REVIEWED_MANIFEST_SCHEMA_VERSION = 6
@@ -52,7 +57,7 @@ class ManifestRowKind(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class _Policy:
+class _Policy(CanonicalContract):
     kind: ManifestRowKind
     classification: str
     stage: str
@@ -101,6 +106,7 @@ _EXECUTION_POLICIES = tuple(_EXECUTION_POLICY_BUILD.items())
 _EXTENSION_POLICIES = tuple(_EXTENSION_POLICY_BUILD.items())
 _READ_POLICIES = tuple(_READ_POLICY_BUILD.items())
 _ALL_POLICIES = _EXECUTION_POLICIES + _EXTENSION_POLICIES + _READ_POLICIES
+_EXPECTED_ROWS = tuple(sorted(row_id for row_id, _ in _ALL_POLICIES))
 del _EXECUTION_POLICY_BUILD
 del _EXTENSION_POLICY_BUILD
 del _READ_POLICY_BUILD
@@ -127,14 +133,37 @@ def _row_count(kind: ManifestRowKind) -> int:
 
 
 @dataclass(frozen=True, slots=True)
-class ReviewedManifest:
+class ReviewedManifest(CanonicalContract):
     schema_version: int
     digest: str
     rows: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != REVIEWED_MANIFEST_SCHEMA_VERSION
+        ):
+            raise ContractError(
+                "reviewed manifest loader requires schema exactly 6"
+            )
+        if (
+            type(self.digest) is not str
+            or self.digest != REVIEWED_MANIFEST_SHA256
+        ):
+            raise ContractError("reviewed manifest loader requires exact digest")
+        if type(self.rows) is not tuple or self.rows != _EXPECTED_ROWS:
+            raise ContractError(
+                "reviewed manifest loader requires the exact row registry"
+            )
+
 
 @dataclass(frozen=True, slots=True)
-class RequestedCapability:
+class _LoadedReviewedManifest(ReviewedManifest):
+    """Private validated type produced only after exact-byte loading."""
+
+
+@dataclass(frozen=True, slots=True)
+class RequestedCapability(CanonicalContract):
     name: CapabilityName
     scope: CapabilityScope
 
@@ -146,7 +175,7 @@ class RequestedCapability:
 
 
 @dataclass(frozen=True, slots=True)
-class ManifestAdmissionRequest:
+class ManifestAdmissionRequest(CanonicalContract):
     row_id: str
     row_kind: ManifestRowKind
     classification: str
@@ -155,10 +184,13 @@ class ManifestAdmissionRequest:
 
     def __post_init__(self) -> None:
         ContractId(self.row_id)
-        if not isinstance(self.row_kind, ManifestRowKind):
+        if type(self.row_kind) is not ManifestRowKind:
             raise UnknownContractValue(f"unknown manifest row kind: {self.row_kind!r}")
         ContractId(self.classification)
-        if self.implementation_stage not in _REQUIRED_STAGES:
+        if (
+            type(self.implementation_stage) is not str
+            or self.implementation_stage not in _REQUIRED_STAGES
+        ):
             raise UnknownContractValue(
                 f"unknown implementation stage: {self.implementation_stage!r}"
             )
@@ -178,7 +210,7 @@ class ManifestAdmissionRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class ManifestAdmissionDecision:
+class ManifestAdmissionDecision(CanonicalContract):
     allowed: bool
     reason: str
     reviewed_manifest_digest: str
@@ -211,13 +243,16 @@ def load_reviewed_manifest_bytes(
         )
     if not isinstance(data, dict):
         raise ContractError("manifest root must be an object")
-    errors = _validate_manifest_data(data)
+    try:
+        errors = _validate_manifest_data(data)
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ContractError("manifest contains malformed nested data") from exc
     if errors:
         raise ContractError("reviewed manifest validation failed: " + "; ".join(errors))
-    return ReviewedManifest(
+    return _LoadedReviewedManifest(
         schema_version=REVIEWED_MANIFEST_SCHEMA_VERSION,
         digest=actual_digest,
-        rows=tuple(sorted(row_id for row_id, _ in _ALL_POLICIES)),
+        rows=_EXPECTED_ROWS,
     )
 
 
@@ -255,9 +290,13 @@ def decide_manifest_admission(
             empty_fingerprint,
         )
 
-    if not isinstance(manifest, ReviewedManifest):
+    if type(manifest) is not _LoadedReviewedManifest:
         return deny("invalid reviewed manifest")
-    if manifest.digest != REVIEWED_MANIFEST_SHA256:
+    if (
+        manifest.schema_version != REVIEWED_MANIFEST_SCHEMA_VERSION
+        or manifest.digest != REVIEWED_MANIFEST_SHA256
+        or manifest.rows != _EXPECTED_ROWS
+    ):
         return deny("unreviewed manifest digest")
     if not isinstance(request, ManifestAdmissionRequest):
         return deny("invalid admission request")
@@ -384,7 +423,11 @@ def _validate_manifest_data(data: dict[str, Any]) -> list[str]:
         )
         if not dependency_set.issubset(_REQUIRED_STAGES):
             errors.append(f"{stage_id}: unknown dependency")
-        dependencies[stage_id] = tuple(raw_dependencies)
+        dependencies[stage_id] = tuple(
+            dependency
+            for dependency in raw_dependencies
+            if isinstance(dependency, str)
+        )
     visiting: set[str] = set()
     visited: set[str] = set()
 
@@ -439,7 +482,11 @@ def _validate_manifest_data(data: dict[str, Any]) -> list[str]:
                 errors.append(f"{row_id}: implementation stage drift")
             if row.get("acceptance_gate") != policy.stage:
                 errors.append(f"{row_id}: acceptance gate drift")
-            if row.get("contract_owner") not in _REQUIRED_STAGES:
+            contract_owner = row.get("contract_owner")
+            if (
+                not isinstance(contract_owner, str)
+                or contract_owner not in _REQUIRED_STAGES
+            ):
                 errors.append(f"{row_id}: unknown contract owner")
             if kind is ManifestRowKind.EXECUTION:
                 target = row.get("target_normative_class")

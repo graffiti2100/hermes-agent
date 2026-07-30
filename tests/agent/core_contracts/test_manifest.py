@@ -16,6 +16,7 @@ from agent.core_contracts.manifest import (
     ManifestAdmissionRequest,
     ManifestRowKind,
     RequestedCapability,
+    ReviewedManifest,
     _validate_manifest_data,
     decide_manifest_admission,
     load_reviewed_manifest_bytes,
@@ -192,3 +193,59 @@ def test_path_loader_requires_explicit_path_and_has_no_default():
         REVIEWED_MANIFEST_SHA256,
     )
     assert manifest.digest == REVIEWED_MANIFEST_SHA256
+
+
+def test_reviewed_manifest_rejects_invalid_direct_construction():
+    loaded = load_reviewed_manifest_bytes(
+        _reviewed_bytes(), REVIEWED_MANIFEST_SHA256
+    )
+    forged_values = [
+        (999, REVIEWED_MANIFEST_SHA256, ("creator.pwa_api",)),
+        (6, REVIEWED_MANIFEST_SHA256, ("creator.pwa_api",)),
+        (6, REVIEWED_MANIFEST_SHA256, tuple(reversed(loaded.rows))),
+    ]
+    for schema_version, digest, rows in forged_values:
+        with pytest.raises(ContractError, match="loader"):
+            ReviewedManifest(schema_version, digest, rows)
+
+
+def test_manifest_admission_rejects_forged_schema_and_row_registry():
+    loaded = load_reviewed_manifest_bytes(
+        _reviewed_bytes(), REVIEWED_MANIFEST_SHA256
+    )
+    for schema_version, rows in [
+        (999, loaded.rows),
+        (6, ("creator.pwa_api",)),
+        (6, tuple(reversed(loaded.rows))),
+    ]:
+        forged = object.__new__(ReviewedManifest)
+        object.__setattr__(forged, "schema_version", schema_version)
+        object.__setattr__(forged, "digest", REVIEWED_MANIFEST_SHA256)
+        object.__setattr__(forged, "rows", rows)
+        decision = decide_manifest_admission(
+            forged, _request(), _capability_manifest()
+        )
+        assert not decision.allowed
+
+    public_exact = ReviewedManifest(
+        6, REVIEWED_MANIFEST_SHA256, loaded.rows
+    )
+    assert not decide_manifest_admission(
+        public_exact, _request(), _capability_manifest()
+    ).allowed
+
+
+def test_unhashable_nested_dependency_returns_validation_errors():
+    data = _reviewed_data()
+    data["stage_registry"][0]["depends_on"] = [["not", "hashable"]]
+    errors = _validate_manifest_data(data)
+    assert errors
+    assert any("dependencies entries must be strings" in error for error in errors)
+
+
+def test_malformed_nested_ownership_returns_validation_errors():
+    data = _reviewed_data()
+    data["execution_paths"][0]["contract_owner"] = ["not", "hashable"]
+    errors = _validate_manifest_data(data)
+    assert errors
+    assert any("unknown contract owner" in error for error in errors)
