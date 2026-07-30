@@ -1,0 +1,1475 @@
+{
+  "schema_version": 6,
+  "generated_at": "2026-07-30T18:51:04+08:00",
+  "gate": "A0_P0E_CANDIDATE_FOR_INDEPENDENT_REVIEW",
+  "c1_authorized": false,
+  "gate_model": {
+    "p0_evidence": "inventory/classify current paths or represent open-ended classes with fail-closed enforcement and tests",
+    "c_stage_acceptance": "implemented invariants proved per stage",
+    "deployment": "separate high-risk review and live authorization"
+  },
+  "authoritative_runtime": {
+    "release_id": "92941d26c0f7",
+    "source_commit": "92941d26c0f7d6df529517d261c25a87674ecb74",
+    "source_tree": "607f0b709ff7c894959d7583c019d5b99661c8e1",
+    "source_root": "C:/Users/User/AppData/Local/hermes/releases/92941d26c0f7/hermes-agent",
+    "dependency_venv": "C:/Users/User/AppData/Local/hermes/service-runtime/hermes-agent/venv",
+    "hermes_home": "C:/Users/User/AppData/Local/hermes",
+    "profile": "default-root",
+    "state_db": "C:/Users/User/AppData/Local/hermes/state.db"
+  },
+  "inventory_counts": {
+    "direct_aiagent_calls": 21,
+    "alias_construction_seams": 1,
+    "creator_rows": 22,
+    "extension_seams": 6,
+    "read_or_startup_rows": 3,
+    "constructor_count_is_authorization_criterion": false
+  },
+  "execution_paths": [
+    {
+      "id": "creator.acp.session",
+      "path": "acp_adapter/session.py:656",
+      "current_role": "ACP/editor session owner",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "writable_shared_state_db",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "runtime_client_or_reject_adopted_managed_keys",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_root_legacy",
+      "target_normative_class": "managed_root",
+      "planned_enforcement_point": "admission_factory+repository",
+      "planned_positive_test_id": "ACP_CREATE_ISOLATED",
+      "planned_negative_test_id": "ACP_REJECT_MANAGED_KEY",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "ACP_CREATE_ISOLATED",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "ACP_REJECT_MANAGED_KEY",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.background_review",
+      "path": "agent/background_review.py:668",
+      "current_role": "inactive review fork",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "persistence_disabled",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "remove_not_migrate",
+      "evidence_confidence": "source_verified",
+      "current_classification": "legacy_inactive",
+      "target_normative_class": null,
+      "non_execution_disposition": "removed",
+      "planned_enforcement_point": "remove_path",
+      "planned_positive_test_id": "BR_PATH_TRIGGER_IMPORT_CONSTRUCTOR_ABSENT",
+      "planned_negative_test_id": "BR_REINTRODUCTION_OR_REENABLE_REJECTED",
+      "contract_owner": "C1",
+      "implementation_owner": "C8",
+      "acceptance_gate": "C8",
+      "required_absence": [
+        "constructor",
+        "import",
+        "trigger",
+        "product_path",
+        "result_delivery_path"
+      ],
+      "planned_test_specs": [
+        {
+          "id": "BR_PATH_TRIGGER_IMPORT_CONSTRUCTOR_ABSENT",
+          "kind": "structural_absence"
+        },
+        {
+          "id": "BR_REINTRODUCTION_OR_REENABLE_REJECTED",
+          "kind": "reintroduction_rejected"
+        }
+      ]
+    },
+    {
+      "id": "creator.curator",
+      "path": "agent/curator.py:1878",
+      "current_role": "autonomous skill curator",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "skill_library+curator_state",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "retire_autonomous_path_and_obsolete_archive_contract",
+      "evidence_confidence": "source_verified",
+      "current_classification": "legacy_autonomous_mutator",
+      "target_normative_class": null,
+      "non_execution_disposition": "removed",
+      "planned_enforcement_point": "remove_hooks_and_agent",
+      "planned_positive_test_id": "CURATOR_AUTOMATIC_AND_ARCHIVE_CONTRACT_PATHS_ABSENT",
+      "planned_negative_test_id": "CURATOR_AUTOMATIC_REINTRODUCTION_REJECTED",
+      "contract_owner": "C1",
+      "implementation_owner": "C8",
+      "acceptance_gate": "C8",
+      "required_absence": [
+        "constructor",
+        "import",
+        "trigger",
+        "product_path",
+        "agent_fork",
+        "stale_archive_scheduler",
+        "archive_contract"
+      ],
+      "planned_test_specs": [
+        {
+          "id": "CURATOR_AUTOMATIC_AND_ARCHIVE_CONTRACT_PATHS_ABSENT",
+          "kind": "structural_absence"
+        },
+        {
+          "id": "CURATOR_AUTOMATIC_REINTRODUCTION_REJECTED",
+          "kind": "reintroduction_rejected"
+        }
+      ]
+    },
+    {
+      "id": "creator.batch",
+      "path": "batch_runner.py:325",
+      "current_role": "batch execution",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "isolated_or_configured_store",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "deny_adopted_managed_keys",
+      "evidence_confidence": "source_verified",
+      "current_classification": "standalone_isolated",
+      "target_normative_class": "standalone_isolated",
+      "planned_enforcement_point": "admission+repository",
+      "planned_positive_test_id": "BATCH_ISOLATED_RUN",
+      "planned_negative_test_id": "BATCH_MANAGED_KEY_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "BATCH_ISOLATED_RUN",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "BATCH_MANAGED_KEY_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.cron",
+      "path": "cron/scheduler.py:2874",
+      "current_role": "scheduled detached job",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "job_outcome+delivery",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "job_manager_no_parent_continuation",
+      "evidence_confidence": "source_verified",
+      "current_classification": "detached_job",
+      "target_normative_class": "detached_job",
+      "planned_enforcement_point": "job_admission+repository",
+      "planned_positive_test_id": "CRON_JOB_REPORT_ONCE",
+      "planned_negative_test_id": "CRON_MANAGED_KEY_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "CRON_JOB_REPORT_ONCE",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "CRON_MANAGED_KEY_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.pwa_api",
+      "path": "gateway/platforms/api_server.py:1345",
+      "current_role": "PWA /v1/runs per-run authority",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "writable_shared_state_db",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "runtime_client_to_core",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_root_redundant",
+      "target_normative_class": "managed_root",
+      "planned_enforcement_point": "core_api+repository",
+      "planned_positive_test_id": "PWA_CORE_COMMAND_RUN",
+      "planned_negative_test_id": "PWA_LOCAL_CREATOR_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "PWA_CORE_COMMAND_RUN",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "PWA_LOCAL_CREATOR_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.gateway_hygiene",
+      "path": "gateway/run.py:10874",
+      "current_role": "session hygiene compression",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "rewrites_session+tip",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "explicit_core_command",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_thread_maintenance",
+      "target_normative_class": "maintenance_job",
+      "planned_enforcement_point": "core_api+repository",
+      "planned_positive_test_id": "HYGIENE_EXPLICIT_COMMAND",
+      "planned_negative_test_id": "HYGIENE_GET_OR_OUTAGE_WRITE_REJECT",
+      "classification_evidence": "target is an explicit Core-owned maintenance command, not adapter-local thread authority",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "HYGIENE_EXPLICIT_COMMAND",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "HYGIENE_GET_OR_OUTAGE_WRITE_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.gateway_background",
+      "path": "gateway/run.py:12947",
+      "current_role": "Gateway background task",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "task_session_writable",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "job_manager_or_agent_control",
+      "evidence_confidence": "source_verified",
+      "current_classification": "detached_job_or_managed_child_pending_lineage",
+      "target_normative_class": "detached_job",
+      "planned_enforcement_point": "admission+repository",
+      "planned_positive_test_id": "GW_BACKGROUND_TYPED",
+      "planned_negative_test_id": "GW_BACKGROUND_MANAGED_KEY_REJECT",
+      "classification_evidence": "separate task/session ID; reports result directly; does not append/continue parent canonical transcript",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "GW_BACKGROUND_TYPED",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "GW_BACKGROUND_MANAGED_KEY_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.gateway_messaging",
+      "path": "gateway/run.py:17850",
+      "current_role": "messaging cached/session agent",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "writable_shared_state_db",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "runtime_client_to_core",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_root_redundant",
+      "target_normative_class": "managed_root",
+      "planned_enforcement_point": "core_api+cache_revalidation+repository",
+      "planned_positive_test_id": "MSG_CORE_COMMAND_RUN",
+      "planned_negative_test_id": "MSG_CACHED_STALE_OR_LOCAL_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "MSG_CORE_COMMAND_RUN",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "MSG_CACHED_STALE_OR_LOCAL_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.slash_compress",
+      "path": "gateway/slash_commands.py:3181",
+      "current_role": "existing-session compression",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "rewrites_session+tip",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "explicit_core_command",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_thread_maintenance",
+      "target_normative_class": "maintenance_job",
+      "planned_enforcement_point": "core_api+repository",
+      "planned_positive_test_id": "COMPRESS_EXPLICIT_COMMAND",
+      "planned_negative_test_id": "COMPRESS_ADAPTER_WRITE_REJECT",
+      "classification_evidence": "target is an explicit Core-owned maintenance command, not adapter-local thread authority",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "COMPRESS_EXPLICIT_COMMAND",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "COMPRESS_ADAPTER_WRITE_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.cli_interactive",
+      "path": "hermes_cli/cli_agent_setup_mixin.py:343",
+      "current_role": "interactive CLI owner/resume",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "writable_shared_state_db",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "runtime_client_or_namespace_isolation",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_root_legacy",
+      "target_normative_class": "managed_root",
+      "planned_enforcement_point": "admission+repository",
+      "planned_positive_test_id": "CLI_CORE_COMMAND",
+      "planned_negative_test_id": "CLI_LOCAL_MANAGED_RESUME_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "CLI_CORE_COMMAND",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "CLI_LOCAL_MANAGED_RESUME_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.cli_background",
+      "path": "hermes_cli/cli_commands_mixin.py:1636",
+      "current_role": "CLI background execution",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "task_outcome",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "job_manager_or_agent_control",
+      "evidence_confidence": "source_verified",
+      "current_classification": "detached_job_or_managed_child",
+      "target_normative_class": "detached_job",
+      "planned_enforcement_point": "admission+result_acceptance",
+      "planned_positive_test_id": "CLI_BACKGROUND_TYPED",
+      "planned_negative_test_id": "CLI_BACKGROUND_PARENT_WRITE_REJECT",
+      "classification_evidence": "separate task/session ID; reports result directly; does not append/continue parent canonical transcript",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "CLI_BACKGROUND_TYPED",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "CLI_BACKGROUND_PARENT_WRITE_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.oneshot",
+      "path": "hermes_cli/oneshot.py:340",
+      "current_role": "one-shot CLI execution",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "isolated_or_job_outcome",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "explicit_mode_and_managed_key_denial",
+      "evidence_confidence": "source_verified",
+      "current_classification": "standalone_isolated_or_detached_job",
+      "target_normative_class": "standalone_isolated",
+      "planned_enforcement_point": "admission+repository",
+      "planned_positive_test_id": "ONESHOT_ISOLATED",
+      "planned_negative_test_id": "ONESHOT_MANAGED_KEY_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "ONESHOT_ISOLATED",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "ONESHOT_MANAGED_KEY_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.prompt_size",
+      "path": "hermes_cli/prompt_size.py:42",
+      "current_role": "prompt inspection",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "none_required",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "diagnostic_factory_no_production_store",
+      "evidence_confidence": "source_verified",
+      "current_classification": "diagnostic",
+      "target_normative_class": "diagnostic",
+      "planned_enforcement_point": "admission+filesystem",
+      "planned_positive_test_id": "PROMPT_SIZE_READ_ONLY",
+      "planned_negative_test_id": "PROMPT_SIZE_STORE_CREATE_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "PROMPT_SIZE_READ_ONLY",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "PROMPT_SIZE_STORE_CREATE_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.feishu_comment",
+      "path": "plugins/platforms/feishu/feishu_comment.py:1074",
+      "current_role": "plugin comment execution",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "plugin_external+possible_session",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "typed_host_api_no_raw_store",
+      "evidence_confidence": "source_verified",
+      "current_classification": "detached_job_or_adapter_command",
+      "target_normative_class": "detached_job",
+      "planned_enforcement_point": "plugin_loader+core_api",
+      "planned_positive_test_id": "FEISHU_TYPED_COMMAND",
+      "planned_negative_test_id": "PLUGIN_RAW_STORE_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "FEISHU_TYPED_COMMAND",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "PLUGIN_RAW_STORE_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.run_agent",
+      "path": "run_agent.py:5994",
+      "current_role": "direct standalone CLI",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "isolated_store",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "deny_managed_production_ids",
+      "evidence_confidence": "source_verified",
+      "current_classification": "standalone_isolated",
+      "target_normative_class": "standalone_isolated",
+      "planned_enforcement_point": "admission+repository",
+      "planned_positive_test_id": "RUN_AGENT_ISOLATED",
+      "planned_negative_test_id": "RUN_AGENT_MANAGED_ID_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "RUN_AGENT_ISOLATED",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "RUN_AGENT_MANAGED_ID_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.tool_search_livetest",
+      "path": "scripts/tool_search_livetest.py:386",
+      "current_role": "live-test script",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "none_or_temp",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "isolated_temp_home",
+      "evidence_confidence": "source_verified",
+      "current_classification": "diagnostic",
+      "target_normative_class": "diagnostic",
+      "planned_enforcement_point": "test_admission+filesystem",
+      "planned_positive_test_id": "LIVETEST_TEMP_HOME",
+      "planned_negative_test_id": "LIVETEST_PRODUCTION_HOME_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "LIVETEST_TEMP_HOME",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "LIVETEST_PRODUCTION_HOME_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.delegate_child",
+      "path": "tools/delegate_tool.py:1301",
+      "current_role": "managed child",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "shared_lineage_result_only_target",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "root_agent_control+fenced_result",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_child",
+      "target_normative_class": "managed_child",
+      "planned_enforcement_point": "agent_control+result_acceptance",
+      "planned_positive_test_id": "CHILD_RESULT_CONTINUE_ONCE",
+      "planned_negative_test_id": "CHILD_PARENT_APPEND_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C4",
+      "acceptance_gate": "C4",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "CHILD_RESULT_CONTINUE_ONCE",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "CHILD_PARENT_APPEND_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.tui_foreground",
+      "path": "tui_gateway/server.py:4561",
+      "current_role": "Desktop/TUI foreground owner",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "writable_shared_state_db",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "runtime_client_to_core",
+      "evidence_confidence": "source_verified",
+      "current_classification": "managed_root_redundant",
+      "target_normative_class": "managed_root",
+      "planned_enforcement_point": "core_api+repository",
+      "planned_positive_test_id": "TUI_CORE_COMMAND_RUN",
+      "planned_negative_test_id": "TUI_LOCAL_MANAGED_CREATOR_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "TUI_CORE_COMMAND_RUN",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "TUI_LOCAL_MANAGED_CREATOR_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.tui_background",
+      "path": "tui_gateway/server.py:10323",
+      "current_role": "prompt.background hidden creator",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "background.complete+possible_session",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "job_manager_or_agent_control_single_terminal_rail",
+      "evidence_confidence": "source_verified",
+      "current_classification": "detached_job_or_managed_child_pending_lineage",
+      "target_normative_class": "detached_job",
+      "planned_enforcement_point": "admission+result_acceptance",
+      "planned_positive_test_id": "TUI_BACKGROUND_TYPED",
+      "planned_negative_test_id": "TUI_BACKGROUND_DIRECT_COMPLETE_REJECT",
+      "classification_evidence": "separate task/session ID; reports result directly; does not append/continue parent canonical transcript",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "TUI_BACKGROUND_TYPED",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "TUI_BACKGROUND_DIRECT_COMPLETE_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.preview_restart",
+      "path": "tui_gateway/server.py:10434",
+      "current_role": "preview.restart hidden creator",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "workspace_process_only_target",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "typed_preview_factory",
+      "evidence_confidence": "source_verified",
+      "current_classification": "preview_sandbox",
+      "target_normative_class": "preview_sandbox",
+      "planned_enforcement_point": "admission+filesystem+tool_dispatcher",
+      "planned_positive_test_id": "PREVIEW_WORKSPACE_ONLY",
+      "planned_negative_test_id": "PREVIEW_MANAGED_STORE_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "non_execution_disposition": null,
+      "planned_test_specs": [
+        {
+          "id": "PREVIEW_WORKSPACE_ONLY",
+          "kind": "target_behavior"
+        },
+        {
+          "id": "PREVIEW_MANAGED_STORE_REJECT",
+          "kind": "policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "creator.cli_alias",
+      "path": "cli.py:834-837",
+      "current_role": "lazy _AIAgent alias seam",
+      "managed_thread_policy": "explicit_by_class; unknown denied",
+      "direct_or_indirect_persistence": "inherits_caller",
+      "factory_cache_resume_import": "direct constructor or alias; cached/resumed forms require revalidation",
+      "plugin_provider_subprocess_boundary": "no inherited raw managed store",
+      "completion_approval_cancel_policy": "Core/JobManager/AgentControl canonical routing; no adapter-local terminal authority",
+      "read_triggered_write": "not permitted unless explicit Core command",
+      "target_disposition": "registered_factory_only",
+      "evidence_confidence": "source_verified",
+      "current_classification": "factory_alias",
+      "target_normative_class": null,
+      "non_execution_disposition": "registered_factory_alias_only",
+      "planned_enforcement_point": "ci_manifest+admission",
+      "planned_positive_test_id": "ALIAS_REGISTERED_FACTORY",
+      "planned_negative_test_id": "ALIAS_UNKNOWN_CREATOR_FAIL_CI",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "planned_test_specs": [
+        {
+          "id": "ALIAS_REGISTERED_FACTORY",
+          "kind": "factory_alias_resolution"
+        },
+        {
+          "id": "ALIAS_UNKNOWN_CREATOR_FAIL_CI",
+          "kind": "direct_construction_rejected"
+        }
+      ]
+    }
+  ],
+  "open_ended_extension_seams": [
+    {
+      "id": "seam.acp_factory_restore",
+      "class": "factory+restore",
+      "evidence": "acp_adapter/session.py injected agent_factory; ACP restore/cache",
+      "target": "registered factory and manifest digest revalidation; adopted managed keys route to Core",
+      "planned_enforcement_point": "admission+cache_restore_revalidation",
+      "planned_positive_test_id": "ACP_FACTORY_REGISTERED",
+      "planned_negative_test_id": "ACP_FACTORY_UNKNOWN_OR_STALE_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "planned_test_specs": [
+        {
+          "id": "ACP_FACTORY_REGISTERED",
+          "kind": "extension_contract_behavior"
+        },
+        {
+          "id": "ACP_FACTORY_UNKNOWN_OR_STALE_REJECT",
+          "kind": "extension_policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "seam.cached_agents",
+      "class": "cache/reuse",
+      "evidence": "ACP/Gateway/TUI/API active maps retain agents",
+      "target": "revalidate domain/profile/epoch/generation/manifest before each managed command",
+      "planned_enforcement_point": "cache lookup wrapper+Core API",
+      "planned_positive_test_id": "CACHE_CURRENT_REUSE",
+      "planned_negative_test_id": "CACHE_STALE_OWNER_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "planned_test_specs": [
+        {
+          "id": "CACHE_CURRENT_REUSE",
+          "kind": "extension_contract_behavior"
+        },
+        {
+          "id": "CACHE_STALE_OWNER_REJECT",
+          "kind": "extension_policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "seam.resume_self_heal",
+      "class": "resume/import/self-heal",
+      "evidence": "CLI resume, ACP restore, Gateway self-heal",
+      "target": "query identity then Core adoption/command; no local managed resume",
+      "planned_enforcement_point": "resume adapter+repository",
+      "planned_positive_test_id": "RESUME_CORE_ADOPTED",
+      "planned_negative_test_id": "RESUME_LOCAL_DUAL_WRITER_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C7",
+      "acceptance_gate": "C7",
+      "planned_test_specs": [
+        {
+          "id": "RESUME_CORE_ADOPTED",
+          "kind": "extension_contract_behavior"
+        },
+        {
+          "id": "RESUME_LOCAL_DUAL_WRITER_REJECT",
+          "kind": "extension_policy_rejection"
+        }
+      ]
+    },
+    {
+      "id": "seam.dynamic_plugins",
+      "class": "plugin/provider dynamic import",
+      "evidence": "bundled/user/project/pip entry-point sources",
+      "target": "Core TCB digest/import-graph allowlist; untrusted extension uses authenticated serialized RPC from OS-isolated no-DB/no-vault identity, otherwise managed production disabled",
+      "planned_enforcement_point": "Core TCB import-graph/digest manifest plus managed-production admission; untrusted code only via authenticated serialized RPC from OS identity with canonical DB/vault ACL denial, otherwise disabled",
+      "planned_positive_test_id": "EXTENSION_OS_ISOLATED_SERIALIZED_RPC_ALLOWED",
+      "planned_negative_test_id": "EXTENSION_INPROCESS_IMPORT_OR_DB_VAULT_ACCESS_DENIED",
+      "contract_owner": "C1",
+      "implementation_owner": "C3",
+      "acceptance_gate": "C3",
+      "planned_test_specs": [
+        {
+          "id": "EXTENSION_OS_ISOLATED_SERIALIZED_RPC_ALLOWED",
+          "kind": "isolated_extension_admission"
+        },
+        {
+          "id": "EXTENSION_INPROCESS_IMPORT_OR_DB_VAULT_ACCESS_DENIED",
+          "kind": "unisolated_extension_rejected"
+        }
+      ]
+    },
+    {
+      "id": "seam.subprocess",
+      "class": "registered/unregistered subprocess",
+      "evidence": "batch/Codex/Copilot ACP/shell/tool processes",
+      "target": "OS identity/ACL isolation with authenticated serialized worker envelope, or managed production disabled; credential/environment stripping is defense in depth only",
+      "planned_enforcement_point": "IsolationProvider admission attestation, OS identity and canonical DB/vault ACL checks, registered serialized worker envelope; same-user stripping alone rejected",
+      "planned_positive_test_id": "SUBPROCESS_OS_ISOLATED_IDENTITY_ALLOWED",
+      "planned_negative_test_id": "SUBPROCESS_SAME_USER_UNISOLATED_OR_DB_VAULT_ACCESS_DENIED",
+      "contract_owner": "C1",
+      "implementation_owner": "C3",
+      "acceptance_gate": "C3",
+      "planned_test_specs": [
+        {
+          "id": "SUBPROCESS_OS_ISOLATED_IDENTITY_ALLOWED",
+          "kind": "isolated_extension_admission"
+        },
+        {
+          "id": "SUBPROCESS_SAME_USER_UNISOLATED_OR_DB_VAULT_ACCESS_DENIED",
+          "kind": "unisolated_extension_rejected"
+        }
+      ]
+    },
+    {
+      "id": "seam.completion_rails",
+      "class": "completion/deserialization",
+      "evidence": "completion_events ledger, volatile queue, TUI background.complete, synthetic events",
+      "target": "one canonical terminal key/fingerprint and transactional continuation/outbox",
+      "planned_enforcement_point": "CompletionContinuationRepository+result acceptance",
+      "planned_positive_test_id": "COMPLETION_FIRST_AND_REPEAT_EXACTLY_ONCE",
+      "planned_negative_test_id": "COMPLETION_CONFLICT_OR_STALE_REJECT",
+      "contract_owner": "C1",
+      "implementation_owner": "C4",
+      "acceptance_gate": "C4",
+      "planned_test_specs": [
+        {
+          "id": "COMPLETION_FIRST_AND_REPEAT_EXACTLY_ONCE",
+          "kind": "completion_acceptance"
+        },
+        {
+          "id": "COMPLETION_CONFLICT_OR_STALE_REJECT",
+          "kind": "conflicting_completion_rejected"
+        }
+      ]
+    }
+  ],
+  "read_and_startup_paths": [
+    {
+      "id": "read.pwa_threads",
+      "routes": [
+        "GET /api/threads",
+        "GET /api/threads/:id",
+        "GET /api/threads/events"
+      ],
+      "current": "can reconcile runs/sync completion or instructions/persist PWA and Hermes state",
+      "target": "query projection only; reconciliation explicit command/job",
+      "planned_enforcement_point": "QueryRepository+route adapter",
+      "planned_positive_test_id": "PWA_QUERY_SNAPSHOT",
+      "planned_negative_test_id": "PWA_OUTAGE_ZERO_WRITE",
+      "contract_owner": "C1",
+      "implementation_owner": "C6",
+      "acceptance_gate": "C6",
+      "planned_test_specs": [
+        {
+          "id": "PWA_QUERY_SNAPSHOT",
+          "kind": "query_projection"
+        },
+        {
+          "id": "PWA_OUTAGE_ZERO_WRITE",
+          "kind": "write_side_effect_rejected"
+        }
+      ]
+    },
+    {
+      "id": "read.legacy_session_api",
+      "routes": [
+        "GET /api/sessions",
+        "GET /api/sessions/{id}",
+        "GET /api/sessions/{id}/messages",
+        "GET /api/sessions/{id}/latest-descendant"
+      ],
+      "current": "opens writable SessionDB and may WAL/schema/migrate/repair",
+      "target": "mode=ro/query projection; defined missing/legacy/locked/corrupt results",
+      "planned_enforcement_point": "QueryRepository",
+      "planned_positive_test_id": "CORE_QUERY_EXISTING",
+      "planned_negative_test_id": "CORE_QUERY_MISSING_LEGACY_LOCKED_CORRUPT_ZERO_WRITE",
+      "contract_owner": "C1",
+      "implementation_owner": "C6",
+      "acceptance_gate": "C6",
+      "planned_test_specs": [
+        {
+          "id": "CORE_QUERY_EXISTING",
+          "kind": "query_projection"
+        },
+        {
+          "id": "CORE_QUERY_MISSING_LEGACY_LOCKED_CORRUPT_ZERO_WRITE",
+          "kind": "write_side_effect_rejected"
+        }
+      ]
+    },
+    {
+      "id": "startup.pwa",
+      "routes": [
+        "PWA process startup"
+      ],
+      "current": "creates stores/dirs, retention, snapshots, push migration",
+      "target": "explicit initialization/migration command distinct from query availability",
+      "planned_enforcement_point": "startup state machine+command repository",
+      "planned_positive_test_id": "PWA_STARTUP_EXPLICIT_INIT",
+      "planned_negative_test_id": "PWA_STARTUP_READONLY_NO_WRITE_STORM",
+      "contract_owner": "C1",
+      "implementation_owner": "C6",
+      "acceptance_gate": "C6",
+      "planned_test_specs": [
+        {
+          "id": "PWA_STARTUP_EXPLICIT_INIT",
+          "kind": "query_projection"
+        },
+        {
+          "id": "PWA_STARTUP_READONLY_NO_WRITE_STORM",
+          "kind": "write_side_effect_rejected"
+        }
+      ]
+    }
+  ],
+  "governance": {
+    "background_review": "legacy_inactive_remove_not_migrate",
+    "curator": "legacy_autonomous_skill_mutator_retire plus obsolete archive contract removal; cleanup evidence exists; user-reported product implementation remains independently unverified",
+    "weekly_skill_governance": "read_only_proposal_then_explicit_authorized_change"
+  },
+  "required_global_enforcement": [
+    "registered_admission_factory",
+    "Core-only managed repository credentials",
+    "typed plugin/provider host API",
+    "registered subprocess launcher",
+    "cache/resume/deserialization revalidation",
+    "same-transaction authority/version/outcome fence",
+    "query-only repository",
+    "unknown path fails CI and managed runtime access fails closed"
+  ],
+  "remaining_review_questions": [
+    "Does schema-v6 exact typed identity plus validator-owned disposition/test/stage policy close Issue #17 B3.1-B3.4?",
+    "Do saved semantic-bypass fixtures prove extra components, disposition mismatches, cardinality drift, and critical stage drift fail closed?"
+  ],
+  "review_decision_required": "PASS_FOR_C1_ENGINEERING | FAIL | NEEDS_MORE_INFO",
+  "manifest_semantics": {
+    "planned_fields_are_not_implementation_proof": true,
+    "target_normative_classes": [
+      "managed_root",
+      "managed_child",
+      "detached_job",
+      "maintenance_job",
+      "ephemeral_read_only_proposer",
+      "preview_sandbox",
+      "diagnostic",
+      "standalone_isolated"
+    ],
+    "null_target_class_allowed_only_for": [
+      "removed legacy path",
+      "non-executing registered factory alias seam"
+    ],
+    "c_stage_exit": "implement and execute owning stage tests",
+    "deployment_exit": "separate high-risk live gate",
+    "stage_owner_fields": [
+      "contract_owner",
+      "implementation_owner",
+      "acceptance_gate"
+    ],
+    "stage_referential_integrity": "all owner/gate values must reference stage_registry; graph must be acyclic",
+    "test_gate_integrity": "every planned test ID is unique and maps to exactly one row and one acceptance gate",
+    "retirement_test_semantics": "removed paths require structured required_absence including constructor/import/trigger/product_path; disabled-only proof is invalid",
+    "p0e_exit": "every 22+6+3 seam has target/disposition, planned enforcement, single contract owner, single implementation owner, single acceptance gate, and unique planned positive/negative tests; owners/gates reference an acyclic stage registry; unknown managed paths remain fail closed",
+    "validator_registry_authority": "validator owns immutable normative/non-execution/extension class registries; manifest cannot self-authorize classes",
+    "row_target_schema": "execution requires exactly one normative target class or registered non-execution disposition; extension requires registered seam class+target; read/startup requires target",
+    "structured_test_semantics_version": 1,
+    "validator_owned_policy": "row identity fixes target class/disposition, structured test kinds, and implementation/acceptance stage; changes require schema bump and fresh independent review",
+    "exact_cardinality": {
+      "execution_paths": 22,
+      "open_ended_extension_seams": 6,
+      "read_and_startup_paths": 3,
+      "cross_cutting_contracts": 1,
+      "planned_tests": 69
+    }
+  },
+  "canonical_identity_contract": {
+    "command_key": "(RuntimeDomainId, RequestId) + immutable payload fingerprint",
+    "attempt_key": "ExecutionAttemptId bound to CommandKey/ExecutionId and current fences",
+    "approval_key": "ApprovalId bound once to (ExecutionId, ToolCallId); response RequestIds are retries",
+    "cancellation_key": "canonical cancellation state per ExecutionId; cancel commands use CommandKey",
+    "root_or_job_terminal_key": "ExecutionId or JobId",
+    "child_terminal_key": "(ParentExecutionId, ChildInvocationId)",
+    "continuation_key": "(ParentExecutionId, ChildTerminalKey, ContinuationKind) -> one durable continuation RequestId",
+    "delivery_semantics": "transport may redeliver same envelope; receiver dedupe/fencing yields one canonical effect",
+    "child_conflict": "same fingerprint duplicate returns existing disposition; different fingerprint rejects/quarantines and cannot create a second continuation",
+    "child_terminal_key_components": [
+      "ParentExecutionId",
+      "ChildInvocationId"
+    ],
+    "child_invocation_stability": "ChildInvocationId remains stable across attempts and epoch/owner/agent generation changes"
+  },
+  "resource_write_boundary": {
+    "canonical_core_state": "authority, ownership/version, command disposition, transcript/outcome, attempts, approval/cancel, completion/continuation, session pointer/tip, outbox; same DB/connection/transaction",
+    "external_effects": "memory/skills/config/workspace/files/provider/SaaS/deployment unless explicitly migrated; capability-mediated with durable intent/outcome and outcome_unknown on ambiguity; no cross-resource atomicity claim"
+  },
+  "stage_registry": [
+    {
+      "id": "C1",
+      "name": "contracts-and-fail-closed-scaffolding",
+      "depends_on": []
+    },
+    {
+      "id": "C2",
+      "name": "dedicated-core-lifecycle",
+      "depends_on": [
+        "C1"
+      ]
+    },
+    {
+      "id": "C3",
+      "name": "transactional-repository-and-isolation-boundary",
+      "depends_on": [
+        "C1",
+        "C2"
+      ]
+    },
+    {
+      "id": "C4",
+      "name": "durable-command-attempt-terminal-continuation",
+      "depends_on": [
+        "C1",
+        "C3"
+      ]
+    },
+    {
+      "id": "C5",
+      "name": "threadactor-jobmanager-scheduling",
+      "depends_on": [
+        "C1",
+        "C4"
+      ]
+    },
+    {
+      "id": "C6",
+      "name": "query-only-and-explicit-startup-conversion",
+      "depends_on": [
+        "C1",
+        "C3"
+      ]
+    },
+    {
+      "id": "C7",
+      "name": "surface-migration",
+      "depends_on": [
+        "C1",
+        "C2",
+        "C3",
+        "C4",
+        "C5",
+        "C6"
+      ]
+    },
+    {
+      "id": "C8",
+      "name": "legacy-retirement",
+      "depends_on": [
+        "C1",
+        "C7"
+      ]
+    },
+    {
+      "id": "C9",
+      "name": "cross-stage-fault-security-compatibility",
+      "depends_on": [
+        "C2",
+        "C3",
+        "C4",
+        "C5",
+        "C6",
+        "C7",
+        "C8"
+      ]
+    }
+  ],
+  "test_ownership": {
+    "ACP_CREATE_ISOLATED": {
+      "row_id": "creator.acp.session",
+      "acceptance_gate": "C7"
+    },
+    "ACP_REJECT_MANAGED_KEY": {
+      "row_id": "creator.acp.session",
+      "acceptance_gate": "C7"
+    },
+    "BR_PATH_TRIGGER_IMPORT_CONSTRUCTOR_ABSENT": {
+      "row_id": "creator.background_review",
+      "acceptance_gate": "C8"
+    },
+    "BR_REINTRODUCTION_OR_REENABLE_REJECTED": {
+      "row_id": "creator.background_review",
+      "acceptance_gate": "C8"
+    },
+    "CURATOR_AUTOMATIC_AND_ARCHIVE_CONTRACT_PATHS_ABSENT": {
+      "row_id": "creator.curator",
+      "acceptance_gate": "C8"
+    },
+    "CURATOR_AUTOMATIC_REINTRODUCTION_REJECTED": {
+      "row_id": "creator.curator",
+      "acceptance_gate": "C8"
+    },
+    "BATCH_ISOLATED_RUN": {
+      "row_id": "creator.batch",
+      "acceptance_gate": "C7"
+    },
+    "BATCH_MANAGED_KEY_REJECT": {
+      "row_id": "creator.batch",
+      "acceptance_gate": "C7"
+    },
+    "CRON_JOB_REPORT_ONCE": {
+      "row_id": "creator.cron",
+      "acceptance_gate": "C7"
+    },
+    "CRON_MANAGED_KEY_REJECT": {
+      "row_id": "creator.cron",
+      "acceptance_gate": "C7"
+    },
+    "PWA_CORE_COMMAND_RUN": {
+      "row_id": "creator.pwa_api",
+      "acceptance_gate": "C7"
+    },
+    "PWA_LOCAL_CREATOR_REJECT": {
+      "row_id": "creator.pwa_api",
+      "acceptance_gate": "C7"
+    },
+    "HYGIENE_EXPLICIT_COMMAND": {
+      "row_id": "creator.gateway_hygiene",
+      "acceptance_gate": "C7"
+    },
+    "HYGIENE_GET_OR_OUTAGE_WRITE_REJECT": {
+      "row_id": "creator.gateway_hygiene",
+      "acceptance_gate": "C7"
+    },
+    "GW_BACKGROUND_TYPED": {
+      "row_id": "creator.gateway_background",
+      "acceptance_gate": "C7"
+    },
+    "GW_BACKGROUND_MANAGED_KEY_REJECT": {
+      "row_id": "creator.gateway_background",
+      "acceptance_gate": "C7"
+    },
+    "MSG_CORE_COMMAND_RUN": {
+      "row_id": "creator.gateway_messaging",
+      "acceptance_gate": "C7"
+    },
+    "MSG_CACHED_STALE_OR_LOCAL_REJECT": {
+      "row_id": "creator.gateway_messaging",
+      "acceptance_gate": "C7"
+    },
+    "COMPRESS_EXPLICIT_COMMAND": {
+      "row_id": "creator.slash_compress",
+      "acceptance_gate": "C7"
+    },
+    "COMPRESS_ADAPTER_WRITE_REJECT": {
+      "row_id": "creator.slash_compress",
+      "acceptance_gate": "C7"
+    },
+    "CLI_CORE_COMMAND": {
+      "row_id": "creator.cli_interactive",
+      "acceptance_gate": "C7"
+    },
+    "CLI_LOCAL_MANAGED_RESUME_REJECT": {
+      "row_id": "creator.cli_interactive",
+      "acceptance_gate": "C7"
+    },
+    "CLI_BACKGROUND_TYPED": {
+      "row_id": "creator.cli_background",
+      "acceptance_gate": "C7"
+    },
+    "CLI_BACKGROUND_PARENT_WRITE_REJECT": {
+      "row_id": "creator.cli_background",
+      "acceptance_gate": "C7"
+    },
+    "ONESHOT_ISOLATED": {
+      "row_id": "creator.oneshot",
+      "acceptance_gate": "C7"
+    },
+    "ONESHOT_MANAGED_KEY_REJECT": {
+      "row_id": "creator.oneshot",
+      "acceptance_gate": "C7"
+    },
+    "PROMPT_SIZE_READ_ONLY": {
+      "row_id": "creator.prompt_size",
+      "acceptance_gate": "C7"
+    },
+    "PROMPT_SIZE_STORE_CREATE_REJECT": {
+      "row_id": "creator.prompt_size",
+      "acceptance_gate": "C7"
+    },
+    "FEISHU_TYPED_COMMAND": {
+      "row_id": "creator.feishu_comment",
+      "acceptance_gate": "C7"
+    },
+    "PLUGIN_RAW_STORE_REJECT": {
+      "row_id": "creator.feishu_comment",
+      "acceptance_gate": "C7"
+    },
+    "RUN_AGENT_ISOLATED": {
+      "row_id": "creator.run_agent",
+      "acceptance_gate": "C7"
+    },
+    "RUN_AGENT_MANAGED_ID_REJECT": {
+      "row_id": "creator.run_agent",
+      "acceptance_gate": "C7"
+    },
+    "LIVETEST_TEMP_HOME": {
+      "row_id": "creator.tool_search_livetest",
+      "acceptance_gate": "C7"
+    },
+    "LIVETEST_PRODUCTION_HOME_REJECT": {
+      "row_id": "creator.tool_search_livetest",
+      "acceptance_gate": "C7"
+    },
+    "CHILD_RESULT_CONTINUE_ONCE": {
+      "row_id": "creator.delegate_child",
+      "acceptance_gate": "C4"
+    },
+    "CHILD_PARENT_APPEND_REJECT": {
+      "row_id": "creator.delegate_child",
+      "acceptance_gate": "C4"
+    },
+    "TUI_CORE_COMMAND_RUN": {
+      "row_id": "creator.tui_foreground",
+      "acceptance_gate": "C7"
+    },
+    "TUI_LOCAL_MANAGED_CREATOR_REJECT": {
+      "row_id": "creator.tui_foreground",
+      "acceptance_gate": "C7"
+    },
+    "TUI_BACKGROUND_TYPED": {
+      "row_id": "creator.tui_background",
+      "acceptance_gate": "C7"
+    },
+    "TUI_BACKGROUND_DIRECT_COMPLETE_REJECT": {
+      "row_id": "creator.tui_background",
+      "acceptance_gate": "C7"
+    },
+    "PREVIEW_WORKSPACE_ONLY": {
+      "row_id": "creator.preview_restart",
+      "acceptance_gate": "C7"
+    },
+    "PREVIEW_MANAGED_STORE_REJECT": {
+      "row_id": "creator.preview_restart",
+      "acceptance_gate": "C7"
+    },
+    "ALIAS_REGISTERED_FACTORY": {
+      "row_id": "creator.cli_alias",
+      "acceptance_gate": "C7"
+    },
+    "ALIAS_UNKNOWN_CREATOR_FAIL_CI": {
+      "row_id": "creator.cli_alias",
+      "acceptance_gate": "C7"
+    },
+    "ACP_FACTORY_REGISTERED": {
+      "row_id": "seam.acp_factory_restore",
+      "acceptance_gate": "C7"
+    },
+    "ACP_FACTORY_UNKNOWN_OR_STALE_REJECT": {
+      "row_id": "seam.acp_factory_restore",
+      "acceptance_gate": "C7"
+    },
+    "CACHE_CURRENT_REUSE": {
+      "row_id": "seam.cached_agents",
+      "acceptance_gate": "C7"
+    },
+    "CACHE_STALE_OWNER_REJECT": {
+      "row_id": "seam.cached_agents",
+      "acceptance_gate": "C7"
+    },
+    "RESUME_CORE_ADOPTED": {
+      "row_id": "seam.resume_self_heal",
+      "acceptance_gate": "C7"
+    },
+    "RESUME_LOCAL_DUAL_WRITER_REJECT": {
+      "row_id": "seam.resume_self_heal",
+      "acceptance_gate": "C7"
+    },
+    "EXTENSION_OS_ISOLATED_SERIALIZED_RPC_ALLOWED": {
+      "row_id": "seam.dynamic_plugins",
+      "acceptance_gate": "C3"
+    },
+    "EXTENSION_INPROCESS_IMPORT_OR_DB_VAULT_ACCESS_DENIED": {
+      "row_id": "seam.dynamic_plugins",
+      "acceptance_gate": "C3"
+    },
+    "SUBPROCESS_OS_ISOLATED_IDENTITY_ALLOWED": {
+      "row_id": "seam.subprocess",
+      "acceptance_gate": "C3"
+    },
+    "SUBPROCESS_SAME_USER_UNISOLATED_OR_DB_VAULT_ACCESS_DENIED": {
+      "row_id": "seam.subprocess",
+      "acceptance_gate": "C3"
+    },
+    "COMPLETION_FIRST_AND_REPEAT_EXACTLY_ONCE": {
+      "row_id": "seam.completion_rails",
+      "acceptance_gate": "C4"
+    },
+    "COMPLETION_CONFLICT_OR_STALE_REJECT": {
+      "row_id": "seam.completion_rails",
+      "acceptance_gate": "C4"
+    },
+    "PWA_QUERY_SNAPSHOT": {
+      "row_id": "read.pwa_threads",
+      "acceptance_gate": "C6"
+    },
+    "PWA_OUTAGE_ZERO_WRITE": {
+      "row_id": "read.pwa_threads",
+      "acceptance_gate": "C6"
+    },
+    "CORE_QUERY_EXISTING": {
+      "row_id": "read.legacy_session_api",
+      "acceptance_gate": "C6"
+    },
+    "CORE_QUERY_MISSING_LEGACY_LOCKED_CORRUPT_ZERO_WRITE": {
+      "row_id": "read.legacy_session_api",
+      "acceptance_gate": "C6"
+    },
+    "PWA_STARTUP_EXPLICIT_INIT": {
+      "row_id": "startup.pwa",
+      "acceptance_gate": "C6"
+    },
+    "PWA_STARTUP_READONLY_NO_WRITE_STORM": {
+      "row_id": "startup.pwa",
+      "acceptance_gate": "C6"
+    },
+    "GRANT_REVOKE_BEFORE_DISPATCH_DENIES_CLAIM": {
+      "row_id": "contract.credential_grant_revocation",
+      "acceptance_gate": "C4"
+    },
+    "GRANT_DISPATCH_CLAIM_BEFORE_REVOKE_FENCES_LATE_AUTHORITY": {
+      "row_id": "contract.credential_grant_revocation",
+      "acceptance_gate": "C4"
+    },
+    "GRANT_RESULT_BEFORE_REVOKE_ACCEPTED_UNDER_ORIGINAL_SNAPSHOT": {
+      "row_id": "contract.credential_grant_revocation",
+      "acceptance_gate": "C4"
+    },
+    "GRANT_RESULT_AFTER_REVOKE_RECONCILED_OR_QUARANTINED": {
+      "row_id": "contract.credential_grant_revocation",
+      "acceptance_gate": "C4"
+    },
+    "GRANT_REVOCATION_CANCEL_ACK_LOSS_REMAINS_FENCED": {
+      "row_id": "contract.credential_grant_revocation",
+      "acceptance_gate": "C4"
+    },
+    "GRANT_REVOCATION_POSSIBLE_EXTERNAL_EFFECT_OUTCOME_UNKNOWN": {
+      "row_id": "contract.credential_grant_revocation",
+      "acceptance_gate": "C4"
+    },
+    "GRANT_REVOCATION_NEVER_SILENTLY_REBINDS_REVISION": {
+      "row_id": "contract.credential_grant_revocation",
+      "acceptance_gate": "C4"
+    }
+  },
+  "tcb_isolation_contract": {
+    "core_tcb": "first-party, version/source-digest pinned, explicit reviewed manifest; Core import graph excludes user/project/pip plugin, dynamic user provider, platform adapter and arbitrary tool implementation",
+    "untrusted_extension": "authenticated serialized RPC from OS-enforced isolated identity/sandbox with no canonical DB/vault read/write ACL, or disabled/fail closed in managed production",
+    "same_user_subprocess": "not structural isolation",
+    "mechanism_selection": "restricted token/AppContainer, dedicated account/service identity, container/VM or equivalent may be selected later only if it proves the required ACL/identity properties",
+    "contract_shape": "no live Core object, closure, DB connection, repository handle or import-side global registry crosses the boundary"
+  },
+  "profile_revision_contract": {
+    "admission_snapshot": [
+      "ExecutionProfile revision/digest",
+      "resource-binding revisions/digests",
+      "capability-manifest version/digest",
+      "credential-grant revisions/digests"
+    ],
+    "grant_fence": "CredentialGrantId + immutable GrantRevision + monotonic GrantFenceVersion/status; no silent rebinding",
+    "linearization_point": "dispatch claim and grant validity/revision check commit in one Core transaction; grant revocation commits in a competing Core transaction; SQLite serialization order defines the winner",
+    "revoke_before_dispatch": "revocation transaction marks attempts without a committed dispatch claim revoked_before_dispatch and no dispatch outbox can be created",
+    "claim_before_revoke": "revocation atomically marks claimed/dispatched attempt cancel_requested+revoked_after_dispatch and fences new authority; committed outbox may already deliver",
+    "result_after_revoke": "no new authority/continuation. No-external-effect late result rejects/quarantines after fence; possible external effect remains outcome_unknown until tool-specific idempotency/provenance reconciliation may record observed disposition under original snapshot",
+    "revocation": "undispatched work rejects; dispatched work cancels/fences where safe; possible external effect remains outcome_unknown; no silent rebinding"
+  },
+  "cross_cutting_contracts": [
+    {
+      "id": "contract.credential_grant_revocation",
+      "contract_owner": "C1",
+      "implementation_owner": "C4",
+      "acceptance_gate": "C4",
+      "linearization_rule": "SQLite transaction order between dispatch-claim commit and grant-revocation commit is authoritative. Dispatch occurs only from a committed outbox linked to the winning dispatch claim.",
+      "planned_enforcement_point": "same Core transaction re-reads immutable grant revision/revocation fence, atomically claims dispatch or commits revocation effects, and writes attempt/outbox disposition",
+      "planned_test_ids": [
+        "GRANT_REVOKE_BEFORE_DISPATCH_DENIES_CLAIM",
+        "GRANT_DISPATCH_CLAIM_BEFORE_REVOKE_FENCES_LATE_AUTHORITY",
+        "GRANT_RESULT_BEFORE_REVOKE_ACCEPTED_UNDER_ORIGINAL_SNAPSHOT",
+        "GRANT_RESULT_AFTER_REVOKE_RECONCILED_OR_QUARANTINED",
+        "GRANT_REVOCATION_CANCEL_ACK_LOSS_REMAINS_FENCED",
+        "GRANT_REVOCATION_POSSIBLE_EXTERNAL_EFFECT_OUTCOME_UNKNOWN",
+        "GRANT_REVOCATION_NEVER_SILENTLY_REBINDS_REVISION"
+      ],
+      "planned_test_specs": [
+        {
+          "id": "GRANT_REVOKE_BEFORE_DISPATCH_DENIES_CLAIM",
+          "kind": "credential_revocation_race"
+        },
+        {
+          "id": "GRANT_DISPATCH_CLAIM_BEFORE_REVOKE_FENCES_LATE_AUTHORITY",
+          "kind": "credential_revocation_race"
+        },
+        {
+          "id": "GRANT_RESULT_BEFORE_REVOKE_ACCEPTED_UNDER_ORIGINAL_SNAPSHOT",
+          "kind": "credential_revocation_race"
+        },
+        {
+          "id": "GRANT_RESULT_AFTER_REVOKE_RECONCILED_OR_QUARANTINED",
+          "kind": "credential_revocation_race"
+        },
+        {
+          "id": "GRANT_REVOCATION_CANCEL_ACK_LOSS_REMAINS_FENCED",
+          "kind": "credential_revocation_race"
+        },
+        {
+          "id": "GRANT_REVOCATION_POSSIBLE_EXTERNAL_EFFECT_OUTCOME_UNKNOWN",
+          "kind": "credential_revocation_race"
+        },
+        {
+          "id": "GRANT_REVOCATION_NEVER_SILENTLY_REBINDS_REVISION",
+          "kind": "credential_revocation_race"
+        }
+      ]
+    }
+  ]
+}
