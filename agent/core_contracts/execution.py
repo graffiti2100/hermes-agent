@@ -79,11 +79,14 @@ class ExecutionAdmissionEnvelope(CanonicalContract):
     payload_fingerprint: str
 
     def __post_init__(self) -> None:
-        if self.schema_version != EXECUTION_ENVELOPE_SCHEMA_VERSION:
+        if (
+            type(self.schema_version) is not int
+            or self.schema_version != EXECUTION_ENVELOPE_SCHEMA_VERSION
+        ):
             raise ContractError(
                 f"unsupported execution envelope schema: {self.schema_version!r}"
             )
-        if not isinstance(self.execution_class, ExecutionClass):
+        if type(self.execution_class) is not ExecutionClass:
             raise UnknownContractValue(
                 f"unknown execution class: {self.execution_class!r}"
             )
@@ -111,7 +114,7 @@ class ExecutionAdmissionEnvelope(CanonicalContract):
             "credential_grant_revision",
         )
         if (
-            not isinstance(self.payload_fingerprint, str)
+            type(self.payload_fingerprint) is not str
             or _DIGEST.fullmatch(self.payload_fingerprint) is None
         ):
             raise ContractError("payload fingerprint must be lowercase SHA-256 hex")
@@ -162,8 +165,8 @@ class ExecutionAdmissionEnvelope(CanonicalContract):
 
 
 def _require_type(value: object, expected: type, label: str) -> None:
-    if not isinstance(value, expected):
-        raise ContractError(f"{label} must be {expected.__name__}")
+    if type(value) is not expected:
+        raise ContractError(f"{label} must be exactly {expected.__name__}")
 
 
 def _require_absent(value: object, label: str) -> None:

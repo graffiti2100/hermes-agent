@@ -255,6 +255,7 @@ def test_rpc_envelope_rejects_non_finite_json_constants(payload):
 @pytest.mark.parametrize(
     "payload",
     [
+        "1.5",
         "1e999",
         "-1e999",
         '{"value":{"nested":1e999}}',
@@ -297,3 +298,31 @@ def test_rpc_huge_integer_is_normalized_to_contract_error():
             payload,
             sha256_bytes(payload.encode()),
         )
+
+
+def test_rpc_json_enforces_safe_integer_size_depth_and_unicode_profile():
+    safe_payload = str(9_007_199_254_740_991)
+    SerializedRPCEnvelope(
+        RPC_SCHEMA_VERSION,
+        "extension-1",
+        RequestId("request-1"),
+        "resource.read",
+        safe_payload,
+        sha256_bytes(safe_payload.encode()),
+    )
+
+    for payload in (
+        str(9_007_199_254_740_992),
+        "[" * 66 + "0" + "]" * 66,
+        '"\\ud800"',
+        '"' + ("x" * 1_048_576) + '"',
+    ):
+        with pytest.raises(ContractError):
+            SerializedRPCEnvelope(
+                RPC_SCHEMA_VERSION,
+                "extension-1",
+                RequestId("request-1"),
+                "resource.read",
+                payload,
+                sha256_bytes(payload.encode()),
+            )

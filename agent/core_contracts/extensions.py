@@ -19,6 +19,9 @@ RPC_SCHEMA_VERSION = 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,255}")
 _METHOD_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,127}")
+_MAX_RPC_JSON_BYTES = 1_048_576
+_MAX_RPC_JSON_DEPTH = 64
+_MAX_SAFE_JSON_INTEGER = 9_007_199_254_740_991
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +211,46 @@ def _reject_non_finite_constant(value: str) -> None:
     raise ContractError(f"non-finite JSON constant is forbidden: {value}")
 
 
+def _parse_bounded_json_integer(value: str) -> int:
+    digits = value[1:] if value.startswith("-") else value
+    if len(digits) > 16:
+        raise ContractError("RPC JSON integer exceeds the safe numeric profile")
+    try:
+        parsed = int(value)
+    except (ValueError, OverflowError) as exc:
+        raise ContractError("RPC JSON integer is malformed") from exc
+    if abs(parsed) > _MAX_SAFE_JSON_INTEGER:
+        raise ContractError("RPC JSON integer exceeds the safe numeric profile")
+    return parsed
+
+
+def _reject_json_float(value: str) -> None:
+    raise ContractError(f"floating-point RPC JSON numbers are forbidden: {value}")
+
+
+def _validate_rpc_json_value(value: object, depth: int = 0) -> None:
+    if depth > _MAX_RPC_JSON_DEPTH:
+        raise ContractError("RPC JSON exceeds the maximum nesting depth")
+    if value is None or type(value) in (bool, int):
+        return
+    if type(value) is str:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ContractError("RPC JSON contains an invalid Unicode scalar") from exc
+        return
+    if type(value) is list:
+        for item in value:
+            _validate_rpc_json_value(item, depth + 1)
+        return
+    if type(value) is dict:
+        for key, item in value.items():
+            _validate_rpc_json_value(key, depth + 1)
+            _validate_rpc_json_value(item, depth + 1)
+        return
+    raise ContractError("RPC JSON contains an unsupported value")
+
+
 @dataclass(frozen=True, slots=True)
 class SerializedRPCEnvelope(CanonicalContract):
     schema_version: int
@@ -218,28 +261,41 @@ class SerializedRPCEnvelope(CanonicalContract):
     payload_fingerprint: str
 
     def __post_init__(self) -> None:
-        if self.schema_version != RPC_SCHEMA_VERSION:
+        if type(self.schema_version) is not int or self.schema_version != RPC_SCHEMA_VERSION:
             raise ContractError(f"unsupported RPC schema: {self.schema_version!r}")
+        if type(self.extension_id) is not str:
+            raise ContractError("RPC extension ID must be exactly str")
         ContractId(self.extension_id)
-        if not isinstance(self.request_id, RequestId):
-            raise ContractError("RPC request ID must be typed")
-        if not isinstance(self.method, str) or _METHOD_NAME.fullmatch(self.method) is None:
+        if type(self.request_id) is not RequestId:
+            raise ContractError("RPC request ID must be exactly RequestId")
+        if type(self.method) is not str or _METHOD_NAME.fullmatch(self.method) is None:
             raise ContractError("RPC method is invalid")
-        if not isinstance(self.payload_json, str):
+        if type(self.payload_json) is not str:
             raise ContractError("RPC payload must already be serialized JSON text")
         try:
-            self.payload_json.encode("utf-8")
-            json.loads(
+            payload_bytes = self.payload_json.encode("utf-8")
+            if len(payload_bytes) > _MAX_RPC_JSON_BYTES:
+                raise ContractError("RPC JSON exceeds the maximum byte size")
+            parsed = json.loads(
                 self.payload_json,
                 object_pairs_hook=_reject_duplicate_object,
                 parse_constant=_reject_non_finite_constant,
+                parse_int=_parse_bounded_json_integer,
+                parse_float=_reject_json_float,
             )
+            _validate_rpc_json_value(parsed)
         except ContractError:
             raise
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except (
+            UnicodeError,
+            json.JSONDecodeError,
+            ValueError,
+            OverflowError,
+            RecursionError,
+        ) as exc:
             raise ContractError("RPC payload is not valid UTF-8 JSON") from exc
         _require_digest(self.payload_fingerprint, "RPC payload fingerprint")
-        if sha256_bytes(self.payload_json.encode("utf-8")) != self.payload_fingerprint:
+        if sha256_bytes(payload_bytes) != self.payload_fingerprint:
             raise ContractError("RPC payload fingerprint mismatch")
 
 
