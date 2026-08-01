@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from threading import Event
+from threading import Event, Thread
 import time
 
 import pytest
@@ -353,3 +353,54 @@ def test_submit_failure_terminalizes_durable_attempt_and_replay_is_idempotent(
     assert terminal.terminal_state is TerminalState.INTERRUPTED
     assert str(envelope.execution_id) not in service._workers
     assert service.admit(envelope, spec, command_key) == terminal
+
+
+def test_internal_terminal_truth_survives_full_ordinary_control_capacity(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(
+        repo,
+        lane_limits={
+            "agent_io": LaneLimits(1, 0),
+            "maintenance": LaneLimits(1, 0),
+            "external_io": LaneLimits(1, 0),
+        },
+        control_queue_capacity=1,
+    )
+    core.start()
+    blocked = BlockingAdapter()
+    execution_id = ExecutionId("control-saturated")
+    hold_started = Event()
+    release_control = Event()
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (hold_started.set(), release_control.wait(5))[1]
+        )
+    )
+    ordinary = Thread(target=lambda: core.query(execution_id))
+    try:
+        core.admit(
+            _envelope("control-saturated"),
+            AdapterSpec("control-saturated", "agent_io", blocked),
+            _command_key("control-saturated"),
+        )
+        assert blocked.started.wait(1)
+        holder.start()
+        assert hold_started.wait(1)
+        ordinary.start()
+        deadline = time.monotonic() + 1
+        while core._control_queue.qsize() != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_queue.qsize() == 1
+
+        blocked.complete()
+        terminal = core.wait_terminal(execution_id, timeout=2)
+        assert terminal.terminal_state is TerminalState.COMPLETED
+    finally:
+        release_control.set()
+        if holder.is_alive():
+            holder.join(2)
+        if ordinary.is_alive():
+            ordinary.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()

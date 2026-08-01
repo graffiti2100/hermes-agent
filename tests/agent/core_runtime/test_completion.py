@@ -372,3 +372,46 @@ def test_non_session_execution_uses_local_only_delivery(completion_stack):
     assert completion.origin_session_generation == ""
     assert completion.spawn_turn_id == ""
     assert manager.get(completion.completion_event_id) is not None
+
+
+def test_terminal_beyond_reconnect_page_publishes_and_replays_idempotently(
+    completion_stack,
+):
+    _db, repository, manager = completion_stack
+    envelope = _envelope("late-terminal")
+    _admit(repository, envelope)
+    repository.apply_observation(
+        WorkerObservation(
+            observation_id=RequestId("starting-late-terminal"),
+            execution_id=envelope.execution_id,
+            fence=envelope.execution_fence,
+            kind=WorkerObservationKind.STARTING,
+        )
+    )
+    for index in range(1_001):
+        repository.apply_observation(
+            WorkerObservation(
+                observation_id=RequestId(f"progress-late-terminal-{index}"),
+                execution_id=envelope.execution_id,
+                fence=envelope.execution_fence,
+                kind=WorkerObservationKind.PROGRESS,
+                detail=f"progress {index}",
+            )
+        )
+    terminal = WorkerObservation(
+        observation_id=RequestId("completed-late-terminal"),
+        execution_id=envelope.execution_id,
+        fence=envelope.execution_fence,
+        kind=WorkerObservationKind.COMPLETED,
+        outcome=TerminalOutcome(TerminalState.COMPLETED, "late terminal completed"),
+    )
+    terminal_projection = repository.apply_observation(terminal)
+
+    completion = CoreCompletionBridge(repository, manager).publish(
+        envelope.execution_id
+    )
+    replay = repository.apply_observation(terminal)
+
+    assert completion is not None
+    assert replay == terminal_projection
+    assert repository.list_terminal_without_completion() == []
