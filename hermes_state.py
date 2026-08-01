@@ -5735,6 +5735,15 @@ class SessionDB:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def core_get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
+        """Look up one durable event by its globally unique indexed identity."""
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM core_execution_events WHERE event_id=?", (event_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def core_latest_important_event_sequence(self, execution_id: str) -> int:
         with self._lock:
             row = self._conn.execute(

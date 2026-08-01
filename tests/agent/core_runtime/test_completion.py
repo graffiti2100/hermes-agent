@@ -39,7 +39,10 @@ from agent.core_runtime.models import (
     WorkerObservation,
     WorkerObservationKind,
 )
-from agent.core_runtime.repository import CoreExecutionRepository
+from agent.core_runtime.repository import (
+    CoreExecutionRepository,
+    RepositoryConflict,
+)
 from hermes_cli.shared_completion import CompletionEnvelope, SharedCompletionManager
 from hermes_state import SessionDB
 
@@ -291,6 +294,32 @@ def test_startup_reconcile_recovers_after_enqueue_before_marker(completion_stack
     assert repository.list_terminal_without_completion() == []
 
 
+def test_fresh_bridge_repairs_missing_completion_marker(tmp_path):
+    path = tmp_path / "state.db"
+    db = SessionDB(path)
+    repository = CoreExecutionRepository(db)
+    envelope = _envelope("fresh-repair")
+    _admit(repository, envelope)
+    _finish(repository, envelope)
+    db.close()
+
+    fresh_db = SessionDB(path)
+    try:
+        fresh_repository = CoreExecutionRepository(fresh_db)
+        fresh_manager = SharedCompletionManager(fresh_db)
+        recovered = CoreCompletionBridge(
+            fresh_repository, fresh_manager
+        ).reconcile_startup()
+
+        assert recovered == [
+            deterministic_completion_event_id(envelope, terminal_revision=1)
+        ]
+        assert fresh_manager.get(recovered[0]) is not None
+        assert fresh_repository.list_terminal_without_completion() == []
+    finally:
+        fresh_db.close()
+
+
 def test_conflicting_existing_event_fails_closed_without_marking(completion_stack):
     _db, repository, manager = completion_stack
     envelope = _envelope("root-1")
@@ -414,4 +443,22 @@ def test_terminal_beyond_reconnect_page_publishes_and_replays_idempotently(
 
     assert completion is not None
     assert replay == terminal_projection
+    with pytest.raises(RepositoryConflict):
+        repository.apply_observation(
+            replace(
+                terminal,
+                outcome=TerminalOutcome(
+                    TerminalState.COMPLETED, "conflicting late terminal"
+                ),
+            )
+        )
+    assert completion.created_at == _db.core_get_execution(
+        str(envelope.execution_id)
+    )["terminal_at"]
+    first_page = repository.events(envelope.execution_id, limit=10_000)
+    second_page = repository.events(
+        envelope.execution_id, since_sequence=first_page[-1]["sequence"], limit=10_000
+    )
+    assert len(first_page) == 1_000
+    assert second_page[-1]["event_kind"] == "observation:completed"
     assert repository.list_terminal_without_completion() == []

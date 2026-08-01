@@ -147,22 +147,14 @@ class CoreCompletionBridge:
         return ("system", "local_only", "", "", "")
 
     def _terminal_created_at(self, projection: ExecutionProjection) -> float:
-        events = self._repository.events(projection.envelope.execution_id)
-        terminal_events = [
-            event
-            for event in events
-            if event["event_kind"]
-            in {
-                "observation:cancel_acknowledged",
-                "observation:completed",
-                "observation:failed",
-                "observation:interrupted",
-                "observation:rejected",
-            }
-        ]
-        if not terminal_events:
-            raise CompletionBridgeError("terminal projection has no durable terminal event")
-        return float(terminal_events[-1]["created_at"])
+        try:
+            return self._repository.terminal_created_at(
+                projection.envelope.execution_id
+            )
+        except RepositoryNotFound as exc:
+            raise CompletionBridgeError(
+                "terminal projection is no longer durable"
+            ) from exc
 
     def build_envelope(self, projection: ExecutionProjection | None) -> CompletionEnvelope:
         """Build an immutable shared envelope without parsing prose."""

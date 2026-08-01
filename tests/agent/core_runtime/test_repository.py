@@ -357,6 +357,49 @@ def test_terminal_outcome_is_immutable_and_completion_marker_is_idempotent(repos
         )
 
 
+def test_late_observation_identity_uses_indexed_durable_truth(repository):
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    repository.apply_command(_command(CommandKind.QUEUE))
+    repository.allocate_attempt(
+        ExecutionId("execution-1"), _fence(), lane="agent_io", worker_id="worker-1"
+    )
+    repository.apply_observation(
+        _observation(WorkerObservationKind.STARTING, observation_id="starting")
+    )
+    repository.apply_observation(
+        _observation(WorkerObservationKind.RUNNING, observation_id="running")
+    )
+    for index in range(1_001):
+        repository.apply_observation(
+            WorkerObservation(
+                observation_id=RequestId(f"progress-{index}"),
+                execution_id=ExecutionId("execution-1"),
+                fence=_fence(),
+                kind=WorkerObservationKind.PROGRESS,
+                detail=f"progress {index}",
+            )
+        )
+    phase_change = _observation(
+        WorkerObservationKind.WAITING_FOR_USER,
+        observation_id="waiting-after-page",
+    )
+    waiting = repository.apply_observation(phase_change)
+
+    assert repository.apply_observation(phase_change) == waiting
+    assert waiting.execution_phase.value == "waiting_for_user"
+    with pytest.raises(RepositoryConflict):
+        repository.apply_observation(replace(phase_change, detail="different content"))
+
+    first_page = repository.events(ExecutionId("execution-1"), limit=10_000)
+    second_page = repository.events(
+        ExecutionId("execution-1"),
+        since_sequence=first_page[-1]["sequence"],
+        limit=10_000,
+    )
+    assert len(first_page) == 1_000
+    assert second_page[-1]["event_kind"] == "observation:waiting_for_user"
+
+
 def test_injected_failure_rolls_back_state_command_and_event(repository):
     repository.admit(_envelope(), _command(CommandKind.ADMIT))
     before = repository.query(ExecutionId("execution-1"))

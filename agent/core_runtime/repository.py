@@ -538,6 +538,18 @@ class CoreExecutionRepository:
             str(execution_id), since_sequence=since_sequence, limit=limit
         )
 
+    def terminal_created_at(self, execution_id: ExecutionId) -> float:
+        """Return the persisted terminal transition time without scanning event pages."""
+
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        row = self._db.core_get_execution(str(execution_id))
+        if row is None:
+            raise RepositoryNotFound(str(execution_id))
+        if row["terminal_state"] is None or row["terminal_at"] is None:
+            raise RepositoryConflict("execution has no durable terminal timestamp")
+        return float(row["terminal_at"])
+
     def latest_important_event_sequence(self, execution_id: ExecutionId) -> int:
         if type(execution_id) is not ExecutionId:
             raise TypeError("execution_id must be an exact ExecutionId")
@@ -698,6 +710,23 @@ class CoreExecutionRepository:
             row = self._db.core_get_execution(str(observation.execution_id))
             if row is None:
                 raise RepositoryNotFound(str(observation.execution_id))
+            event_id = (
+                f"observation:{observation.execution_id}:"
+                f"{observation.observation_id}"
+            )
+            existing_event = self._db.core_get_event(event_id)
+            if existing_event is not None:
+                if (
+                    existing_event["execution_id"] != str(observation.execution_id)
+                    or existing_event["payload_fingerprint"] != observation.fingerprint()
+                ):
+                    raise RepositoryConflict(
+                        "observation identity conflicts with durable truth"
+                    )
+                latest = self.query(observation.execution_id)
+                if latest is None:
+                    raise RepositoryNotFound(str(observation.execution_id))
+                return latest
             if row["current_attempt_id"] != str(observation.fence.execution_attempt_id):
                 raise StaleAttemptFence("worker observation attempt is stale")
             state = self._state_from_row(row)
@@ -716,10 +745,7 @@ class CoreExecutionRepository:
                 state=self._state_values(updated, now),
                 event=self._event_row(
                     observation.execution_id,
-                    event_id=(
-                        f"observation:{observation.execution_id}:"
-                        f"{observation.observation_id}"
-                    ),
+                    event_id=event_id,
                     event_kind=f"observation:{observation.kind.value}",
                     payload={"observation_id": str(observation.observation_id)},
                     payload_fingerprint=observation.fingerprint(),
