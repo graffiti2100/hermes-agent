@@ -55,8 +55,9 @@ def test_contract_package_imports_only_allowlisted_stdlib_and_siblings():
     assert violations == []
 
 
-def test_no_product_python_file_imports_or_references_core_contracts():
+def test_only_core_runtime_may_reference_contracts_or_runtime():
     violations = []
+    runtime_root = Path("agent/core_runtime")
     excluded_roots = {".git", ".venv", "docs", "tests"}
     for path in Path(".").rglob("*.py"):
         if any(part in excluded_roots for part in path.parts):
@@ -64,8 +65,17 @@ def test_no_product_python_file_imports_or_references_core_contracts():
         if path.is_relative_to(PACKAGE_ROOT):
             continue
         text = path.read_text(encoding="utf-8")
-        if "agent.core_contracts" in text or "from agent import core_contracts" in text:
-            violations.append(str(path))
+        references_contracts = (
+            "agent.core_contracts" in text
+            or "from agent import core_contracts" in text
+        )
+        references_runtime = (
+            "agent.core_runtime" in text or "from agent import core_runtime" in text
+        )
+        if references_contracts and not path.is_relative_to(runtime_root):
+            violations.append(f"{path}: references agent.core_contracts")
+        if references_runtime and not path.is_relative_to(runtime_root):
+            violations.append(f"{path}: references agent.core_runtime")
     assert violations == []
 
 
