@@ -88,7 +88,7 @@ The frozen manifest validator returned `PASS` with schema version 6, 9 stages, 3
 
 ## Temporary-database migration evidence
 
-`tests/agent/core_runtime/test_repository.py` runs only against pytest temporary paths. Its 15 passing tests include:
+`tests/agent/core_runtime/test_repository.py` runs only against pytest temporary paths. Its 16 passing tests include:
 
 - a fresh database with schema version 18 Core tables/indexes;
 - declarative upgrade of a temporary existing v17 database;
@@ -97,6 +97,7 @@ The frozen manifest validator returned `PASS` with schema version 6, 9 stages, 3
 - rollback after injected failure;
 - atomic rollback after each admit/queue/attempt statement group;
 - idempotent atomic admission with one recoverable active attempt;
+- indexed late-observation replay/conflict beyond a 1,000-row reconnect page;
 - read-only open that does not initialize schema.
 
 No live DB was opened in write mode or migrated.
@@ -152,8 +153,32 @@ git diff --check: pass
 
 The remediation changes no schema version, creator/surface, dependency, configuration, launcher, endpoint, port, completion authority, or live database/runtime. Its exact commit/HEAD/tree and final post-commit reruns are recorded in the remediation checkpoint.
 
+## Pro Issue #28 B2/B3 remediation
+
+The compliant GPT-5.6 Pro review in GitHub Issue #28 confirmed B1 closed and returned `FAIL_WAVE2_BLOCKERS` for two additional correctness defects. Both were independently reproduced before production changes:
+
+- B2: after 1,001 progress events, durable terminal truth existed but completion publication raised `CompletionBridgeError: terminal projection has no durable terminal event` because a bounded reconnect page was used as internal authority;
+- B3: with ordinary control capacity deterministically full, a worker terminal observation raised `ControlQueueFull` because ordinary and non-droppable internal ingress shared the same fail-fast capacity.
+
+The tests-only RED baseline is followed by two independent rollback units. B2 adds a direct lookup over the existing unique durable event-ID/fingerprint, performs exact replay/conflict determination before reducer transition validation, and sources completion `created_at` from persisted `core_executions.terminal_at`; public pagination remains capped and reconnectable. B3 retains one physical FIFO and one serialized authority, limits ordinary callers with fail-fast permits, and reserves bounded FIFO ingress calculated from active worker/cancel producers plus shutdown for lifecycle, terminal, cancellation, fallback, cleanup, and shutdown work.
+
+Integrated verification:
+
+```text
+focused B2+B3: 51 passed
+all Core runtime: 107 passed
+canonical Core/C1: 18 files, 267 passed
+governing broad regression: 624 passed, 0 failed; unchanged aiohttp collection limitation
+narrower Gateway selection: 95 passed
+ruff: All checks passed!
+git diff --check: pass
+manifest validator / protected zero-diff: pass
+```
+
+The two delegated leaf runs reached their 600-second execution limit without summaries or commits. Foreground readback found only allowlisted changes, independently inspected the diffs, ran focused tests, corrected one deterministic cancel-test ordering race, and created separate B2 and B3 local commits before controlled integration. No agent self-report was accepted as proof.
+
 ## Protected and non-action evidence
 
 Required zero-diff paths include accepted C1 production modules, reviewed artifacts, all existing creators/surfaces, PWA-facing paths, launchers, config, dependency manifests, Desktop paths, and `hermes_cli/shared_completion.py`.
 
-No Codex, subagent, multi-agent workflow, merge, push, PR, deployment, restart, migration, live database/config/service/runtime action, endpoint/port change, release-pointer change, creator migration, or surface adoption occurred. The non-compliant Thinking advisory Issue #27 created no repository or live-system mutation and is not represented as a Pro acceptance result.
+No merge, push, PR, deployment, restart, migration, live database/config/service/runtime action, endpoint/port change, release-pointer change, creator migration, or surface adoption occurred. Two isolated leaf subagents were used only for B2/B3 worktree implementation; both timed out and their artifacts were verified and completed by the foreground coordinator. The non-compliant Thinking advisory Issue #27 is not represented as a Pro acceptance result; compliant Pro Issue #28 is represented as a failed review whose B2/B3 findings were independently reproduced and remediated locally. A fresh external review is required for the new exact SHA/tree.

@@ -8,7 +8,7 @@ This document describes local repository behavior only. A passing test suite, lo
 
 ## Ownership model
 
-`CoreExecutionService` is the single logical authority for admission, command ordering, attempt fencing, cancellation truth, and terminal disposition. Its bounded serialized control queue applies state transitions through `CoreExecutionRepository`.
+`CoreExecutionService` is the single logical authority for admission, command ordering, attempt fencing, cancellation truth, and terminal disposition. One bounded physical FIFO applies state transitions through `CoreExecutionRepository`. Ordinary query/admission calls have fail-fast permits, while a separately calculated portion of that same FIFO is reserved for bounded internal worker, cancellation, cleanup, and shutdown producers; no priority bypass or second state authority exists.
 
 Workers are adapters, not authorities. They receive an immutable `WorkerContext` and return typed `WorkerObservation` values through the Core observation sink. They do not receive a repository, parent transcript writer, completion manager, or execution registry. Existing creators continue to own their legacy behavior because none imports or calls `agent.core_runtime` in Wave 2.
 
@@ -20,7 +20,7 @@ Runtime truth keeps three independent dimensions:
 - `CancelPhase`: none, cancel requested, cancelling, acknowledged, cancel failed;
 - `TerminalState`: completed, failed, cancelled, interrupted, rejected.
 
-Commands are idempotent by exact `CommandKey` and request fingerprint. Reuse with conflicting bytes fails closed. Attempt fences include attempt identity, runtime epoch, owner generation, and agent generation; stale observations cannot mutate durable truth. Terminal outcomes are immutable. A cancellation request or attempted signal is never represented as terminal `cancelled`; only an acknowledged cancellation observation can establish that terminal state.
+Commands are idempotent by exact `CommandKey` and request fingerprint. Reuse with conflicting bytes fails closed. Observation idempotency is owned by the durable unique event-ID/fingerprint index before reducer transition validation; bounded reconnect pages are never receipt authority. Attempt fences include attempt identity, runtime epoch, owner generation, and agent generation; stale observations cannot mutate durable truth. Terminal outcomes are immutable. A cancellation request or attempted signal is never represented as terminal `cancelled`; only an acknowledged cancellation observation can establish that terminal state.
 
 ## Lane policy
 
@@ -32,7 +32,7 @@ Wave 2 uses bounded in-process thread lanes because the characterized work is pr
 | `maintenance` | 1 | 2 | bounded maintenance work |
 | `external_io` | 2 | 4 | registered first-party/external compatibility adapters |
 
-Limits are code defaults and test-overridable; Wave 2 adds no configuration key. Admission reserves lane capacity before durable admission, preventing an unbounded backlog. Cancel signaling uses a separately bounded lane. A blocked worker cannot block serialized query, admission on another lane, or cancellation control operations. Bounded shutdown never claims a worker thread was killed; unresolved active work is persisted as `interrupted`.
+Limits are code defaults and test-overridable; Wave 2 adds no configuration key. Admission reserves lane capacity before durable admission, preventing an unbounded backlog. Cancel signaling uses a separately bounded lane. Ordinary callers cannot consume the control ingress reserved from the bounded active-worker/cancel-producer count plus shutdown. Internal delivery may block a bounded producer until the single FIFO advances; additional ordinary calls continue to fail fast. A blocked worker cannot block admission on another worker lane, and ordinary control saturation cannot reject lifecycle, terminal, cancellation, cleanup, or shutdown ingress. Bounded shutdown never claims a worker thread was killed; unresolved active work is persisted as `interrupted`.
 
 ## Durable repository and schema
 
@@ -43,7 +43,7 @@ The existing `SessionDB`/SQLite WAL schema is extended declaratively from schema
 - `core_execution_commands`: idempotent command identity, fingerprint, and result;
 - `core_execution_events`: per-execution monotonically ordered durable events.
 
-`CoreExecutionRepository` is the typed boundary over the narrow `SessionDB` transaction methods. Tests use temporary databases only, including the v17-to-v18 declarative upgrade case. Read-only query opening does not initialize or migrate schema and classifies unavailable, locked, corrupt, and schema-missing outcomes without writing.
+`CoreExecutionRepository` is the typed boundary over the narrow `SessionDB` transaction methods. The existing globally unique `core_execution_events.event_id` constraint supports a direct indexed event-ID/fingerprint lookup for technical replay/conflict truth; externally consumed event pages remain capped at 1,000 rows and reconnect through `since_sequence`. Tests use temporary databases only, including the v17-to-v18 declarative upgrade case. Read-only query opening does not initialize or migrate schema and classifies unavailable, locked, corrupt, and schema-missing outcomes without writing.
 
 Service admission reserves bounded lane capacity first, then one `SessionDB` transaction durably records the immutable admission, `ADMIT` and `QUEUE` command receipts/events, and the initial active fenced attempt. Injected failures after each internal statement group roll back the whole transaction, so no `admitted` or `queued` execution can exist without its initial recoverable attempt. If lane submission fails after commit, Core removes the process-local worker record and persists a truthful terminal `interrupted` observation. If the process disappears after commit but before submission, the durable active attempt is visible to prior-epoch startup reconciliation; Core does not automatically replay unknown work.
 
@@ -51,7 +51,7 @@ Core tables do not contain model/tool logs or full transcript content, and Wave 
 
 ## Completion bridge and crash semantics
 
-A terminal outcome is committed in Core first. `CoreCompletionBridge` then derives a deterministic event ID from execution identity, terminal revision, and terminal key; publishes an immutable `CompletionEnvelope` through the existing `SharedCompletionManager`; and only then marks the Core row as enqueued. An optional wake publication occurs last and is a latency hint only.
+A terminal outcome and its `terminal_at` timestamp are committed in Core first. `CoreCompletionBridge` reads that durable row timestamp directly rather than scanning a bounded reconnect page, derives a deterministic event ID from execution identity, terminal revision, and terminal key, publishes an immutable `CompletionEnvelope` through the existing `SharedCompletionManager`, and only then marks the Core row as enqueued. An optional wake publication occurs last and is a latency hint only.
 
 Managed child outcomes use the C1 `(ParentExecutionId, ChildInvocationId)` terminal key and route to the durable managed-root thread. Detached, maintenance, and standalone executions use local-only completion delivery in Wave 2.
 
