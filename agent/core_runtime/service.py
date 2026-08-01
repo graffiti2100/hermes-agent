@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from itertools import count
 from queue import Full, Queue
-from threading import Lock, Thread, current_thread
+from threading import BoundedSemaphore, Lock, Thread, current_thread
 import time
 from typing import Callable, Mapping, Protocol
 
@@ -111,6 +111,7 @@ class AdapterSpec:
 class _ControlCall:
     function: Callable[[], object]
     future: Future[object]
+    ordinary: bool
 
 
 @dataclass(slots=True)
@@ -138,8 +139,16 @@ class CoreExecutionService:
             raise ValueError("control_queue_capacity must be positive")
         self._repository = repository
         self._lane_limits = dict(lane_limits or DEFAULT_LANE_LIMITS)
+        # ``control_queue_capacity`` remains the ordinary burst capacity. The
+        # physical FIFO also reserves one ingress permit for every bounded
+        # active worker, cancel producer, and the shutdown producer. Ordinary
+        # callers cannot consume those permits.
+        signal_workers = max(1, sum(item.max_active for item in self._lane_limits.values()))
+        self._ordinary_control_capacity = control_queue_capacity
+        self._reserved_control_capacity = (2 * signal_workers) + 1
+        self._ordinary_control_permits = BoundedSemaphore(control_queue_capacity)
         self._control_queue: Queue[_ControlCall | object] = Queue(
-            maxsize=control_queue_capacity
+            maxsize=control_queue_capacity + self._reserved_control_capacity
         )
         self._control_thread: Thread | None = None
         self._lifecycle_lock = Lock()
@@ -147,7 +156,6 @@ class CoreExecutionService:
         self._started_once = False
         self._accepting = False
         self._lanes: BoundedWorkerLanes | None = None
-        signal_workers = max(1, sum(item.max_active for item in self._lane_limits.values()))
         self._signal_limits = LaneLimits(signal_workers, signal_workers)
         self._signals: WorkerLane | None = None
         self._workers: dict[str, _WorkerRecord] = {}
@@ -177,6 +185,8 @@ class CoreExecutionService:
                 if item is _STOP:
                     return
                 assert type(item) is _ControlCall
+                if item.ordinary:
+                    self._ordinary_control_permits.release()
                 if item.future.set_running_or_notify_cancel():
                     try:
                         item.future.set_result(item.function())
@@ -185,7 +195,13 @@ class CoreExecutionService:
             finally:
                 self._control_queue.task_done()
 
-    def _call(self, function: Callable[[], object], *, allow_stopped: bool = False):
+    def _call(
+        self,
+        function: Callable[[], object],
+        *,
+        allow_stopped: bool = False,
+        internal: bool = False,
+    ):
         thread = self._control_thread
         if thread is not None and current_thread() is thread:
             return function()
@@ -198,10 +214,19 @@ class CoreExecutionService:
                 raise ServiceNotAccepting("Core service has stopped accepting commands")
             raise ServiceNotStarted("Core service is not running")
         future: Future[object] = Future()
+        ordinary = not internal
+        if ordinary and not self._ordinary_control_permits.acquire(blocking=False):
+            raise ControlQueueFull("Core ordinary control capacity exhausted")
         try:
-            self._control_queue.put_nowait(_ControlCall(function, future))
+            call = _ControlCall(function, future, ordinary)
+            if internal:
+                self._control_queue.put(call)
+            else:
+                self._control_queue.put_nowait(call)
         except Full as exc:
-            raise ControlQueueFull("Core control queue capacity exhausted") from exc
+            if ordinary:
+                self._ordinary_control_permits.release()
+            raise ControlQueueFull("Core ordinary control capacity exhausted") from exc
         return future.result()
 
     @staticmethod
@@ -352,7 +377,8 @@ class CoreExecutionService:
                 self._system_observation(
                     context, kind, detail=detail, outcome=outcome
                 )
-            )
+            ),
+            internal=True,
         )
 
     def _run_adapter(self, spec: AdapterSpec, context: WorkerContext) -> None:
@@ -360,7 +386,9 @@ class CoreExecutionService:
             self._emit_system(context, WorkerObservationKind.STARTING)
             self._emit_system(context, WorkerObservationKind.RUNNING)
             spec.adapter.start(context, self.submit_worker_observation)
-            projection = self.query(context.execution_id)
+            projection = self._call(
+                lambda: self._repository.query(context.execution_id), internal=True
+            )
             if projection is not None and projection.execution_phase is not ExecutionPhase.TERMINAL:
                 self._emit_system(
                     context,
@@ -375,7 +403,9 @@ class CoreExecutionService:
             pass
         except BaseException as exc:
             try:
-                projection = self.query(context.execution_id)
+                projection = self._call(
+                    lambda: self._repository.query(context.execution_id), internal=True
+                )
                 if projection is not None and projection.execution_phase is not ExecutionPhase.TERMINAL:
                     self._emit_system(
                         context,
@@ -394,7 +424,8 @@ class CoreExecutionService:
             finally:
                 try:
                     self._call(
-                        lambda: self._workers.pop(str(context.execution_id), None)
+                        lambda: self._workers.pop(str(context.execution_id), None),
+                        internal=True,
                     )
                 except CoreServiceError:
                     pass
@@ -411,7 +442,9 @@ class CoreExecutionService:
     ) -> ExecutionProjection:
         if type(observation) is not WorkerObservation:
             raise TypeError("observation must be an exact WorkerObservation")
-        return self._call(lambda: self._repository.apply_observation(observation))
+        return self._call(
+            lambda: self._repository.apply_observation(observation), internal=True
+        )
 
     def request_cancel(
         self,
@@ -525,14 +558,14 @@ class CoreExecutionService:
         with self._lifecycle_lock:
             if not self._running:
                 return
-        self._call(lambda: setattr(self, "_accepting", False))
+        self._call(lambda: setattr(self, "_accepting", False), internal=True)
         deadline = time.monotonic() + max(0.0, timeout)
         if self._lanes is not None:
             self._lanes.shutdown(
                 drain=drain,
                 timeout=max(0.0, deadline - time.monotonic()),
             )
-        self._call(self._interrupt_unreturned_workers)
+        self._call(self._interrupt_unreturned_workers, internal=True)
         if self._signals is not None:
             self._signals.shutdown(
                 drain=False,
@@ -543,7 +576,7 @@ class CoreExecutionService:
         try:
             self._control_queue.put_nowait(_STOP)
         except Full:
-            self._control_queue.put(_STOP, timeout=max(0.01, timeout))
+            self._control_queue.put(_STOP)
         thread = self._control_thread
         if thread is not None:
             thread.join(max(0.0, deadline - time.monotonic()))

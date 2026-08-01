@@ -38,6 +38,7 @@ from agent.core_runtime.models import (
 from agent.core_runtime.repository import CoreExecutionRepository, StaleAttemptFence
 from agent.core_runtime.service import (
     AdapterSpec,
+    ControlQueueFull,
     CoreExecutionService,
     ServiceNotAccepting,
 )
@@ -166,6 +167,23 @@ class BlockingAdapter:
 
     def close(self):
         self.release.set()
+
+
+class BlockingCancelAdapter(BlockingAdapter):
+    def __init__(self):
+        super().__init__()
+        self.cancel_started = Event()
+        self.release_cancel = Event()
+
+    def request_cancel(self, context, reason):
+        self.cancel_started.set()
+        self.release_cancel.wait(5)
+        return _observation(
+            context,
+            WorkerObservationKind.CANCEL_ACKNOWLEDGED,
+            "cancelled",
+            TerminalState.CANCELLED,
+        )
 
 
 @pytest.fixture()
@@ -378,6 +396,7 @@ def test_internal_terminal_truth_survives_full_ordinary_control_capacity(tmp_pat
         )
     )
     ordinary = Thread(target=lambda: core.query(execution_id))
+    terminal = Thread(target=blocked.complete)
     try:
         core.admit(
             _envelope("control-saturated"),
@@ -393,14 +412,136 @@ def test_internal_terminal_truth_survives_full_ordinary_control_capacity(tmp_pat
             time.sleep(0.01)
         assert core._control_queue.qsize() == 1
 
-        blocked.complete()
-        terminal = core.wait_terminal(execution_id, timeout=2)
-        assert terminal.terminal_state is TerminalState.COMPLETED
+        terminal.start()
+        deadline = time.monotonic() + 1
+        while core._control_queue.qsize() != 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_queue.qsize() == 2
+        with pytest.raises(ControlQueueFull):
+            core.query(execution_id)
+
+        release_control.set()
+        terminal.join(2)
+        assert not terminal.is_alive()
+        projection = core.wait_terminal(execution_id, timeout=2)
+        assert projection.terminal_state is TerminalState.COMPLETED
+        assert core._ordinary_control_capacity == 1
+        assert core._control_queue.maxsize == 1 + core._reserved_control_capacity
     finally:
         release_control.set()
         if holder.is_alive():
             holder.join(2)
         if ordinary.is_alive():
             ordinary.join(2)
+        if terminal.is_alive():
+            terminal.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_cancel_ack_uses_reserved_ingress_when_ordinary_capacity_is_full(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo, control_queue_capacity=1)
+    core.start()
+    blocked = BlockingCancelAdapter()
+    execution_id = ExecutionId("cancel-saturated")
+    release_control = Event()
+    hold_started = Event()
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (hold_started.set(), release_control.wait(5))[1]
+        )
+    )
+    ordinary = Thread(target=lambda: core.query(execution_id))
+    try:
+        core.admit(
+            _envelope("cancel-saturated"),
+            AdapterSpec("cancel-saturated", "agent_io", blocked),
+            _command_key("cancel-saturated"),
+        )
+        assert blocked.started.wait(1)
+        core.request_cancel(
+            execution_id,
+            _command_key("cancel-saturated", "cancel"),
+            RequestId("cancel-saturated"),
+        )
+        assert blocked.cancel_started.wait(1)
+        holder.start()
+        assert hold_started.wait(1)
+        ordinary.start()
+        deadline = time.monotonic() + 1
+        while core._control_queue.qsize() != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_queue.qsize() == 1
+
+        blocked.release_cancel.set()
+        deadline = time.monotonic() + 1
+        while core._control_queue.qsize() != 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_queue.qsize() == 2
+        release_control.set()
+        ordinary.join(2)
+        assert not ordinary.is_alive()
+        projection = core.wait_terminal(execution_id, timeout=2)
+        assert projection.terminal_state is TerminalState.CANCELLED
+    finally:
+        blocked.release_cancel.set()
+        blocked.release.set()
+        release_control.set()
+        holder.join(2)
+        ordinary.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_stop_uses_reserved_ingress_and_interrupts_saturated_worker(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo, control_queue_capacity=1)
+    core.start()
+    blocked = BlockingAdapter()
+    execution_id = ExecutionId("stop-saturated")
+    release_control = Event()
+    hold_started = Event()
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (hold_started.set(), release_control.wait(5))[1]
+        )
+    )
+    ordinary = Thread(target=lambda: core.query(execution_id))
+    stopper = Thread(target=lambda: core.stop(drain=False, timeout=0.2))
+    try:
+        core.admit(
+            _envelope("stop-saturated"),
+            AdapterSpec("stop-saturated", "agent_io", blocked),
+            _command_key("stop-saturated"),
+        )
+        assert blocked.started.wait(1)
+        holder.start()
+        assert hold_started.wait(1)
+        ordinary.start()
+        deadline = time.monotonic() + 1
+        while core._control_queue.qsize() != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_queue.qsize() == 1
+
+        stopper.start()
+        deadline = time.monotonic() + 1
+        while core._control_queue.qsize() != 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_queue.qsize() == 2
+        with pytest.raises(ControlQueueFull):
+            core.query(execution_id)
+        release_control.set()
+        stopper.join(2)
+        assert not stopper.is_alive()
+        assert core.query(execution_id).terminal_state is TerminalState.INTERRUPTED
+    finally:
+        release_control.set()
+        blocked.release.set()
+        holder.join(2)
+        ordinary.join(2)
+        stopper.join(2)
         core.stop(drain=False, timeout=0.2)
         db.close()
