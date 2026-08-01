@@ -5735,6 +5735,36 @@ class SessionDB:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def core_latest_important_event_sequence(self, execution_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(sequence), 0) AS sequence "
+                "FROM core_execution_events WHERE execution_id=? AND important=1",
+                (execution_id,),
+            ).fetchone()
+        return int(row["sequence"])
+
+    def core_list_active_attempts_before_epoch(
+        self, current_runtime_epoch: int, *, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        """List non-terminal active attempts owned by an earlier process epoch."""
+
+        capped = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT attempt.* FROM core_execution_attempts AS attempt
+                   JOIN core_executions AS execution
+                     ON execution.execution_id = attempt.execution_id
+                   WHERE attempt.active=1
+                     AND attempt.runtime_epoch<?
+                     AND execution.terminal_state IS NULL
+                   ORDER BY attempt.runtime_epoch, attempt.created_at,
+                            attempt.execution_attempt_id
+                   LIMIT ?""",
+                (int(current_runtime_epoch), capped),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def core_admit_execution(
         self,
         execution: Dict[str, Any],

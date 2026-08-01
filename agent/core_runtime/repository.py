@@ -386,6 +386,50 @@ class CoreExecutionRepository:
             str(execution_id), since_sequence=since_sequence, limit=limit
         )
 
+    def latest_important_event_sequence(self, execution_id: ExecutionId) -> int:
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        if self._db.core_get_execution(str(execution_id)) is None:
+            raise RepositoryNotFound(str(execution_id))
+        return self._db.core_latest_important_event_sequence(str(execution_id))
+
+    def list_active_attempts_before_epoch(
+        self,
+        current_runtime_epoch: RuntimeEpoch,
+        *,
+        limit: int = 100,
+    ) -> list[DurableAttempt]:
+        """Return active attempts proven to belong to an earlier process epoch."""
+
+        if type(current_runtime_epoch) is not RuntimeEpoch:
+            raise TypeError("current_runtime_epoch must be an exact RuntimeEpoch")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        attempts: list[DurableAttempt] = []
+        for row in self._db.core_list_active_attempts_before_epoch(
+            current_runtime_epoch.value,
+            limit=limit,
+        ):
+            fence = ExecutionFence(
+                ExecutionAttemptId(row["execution_attempt_id"]),
+                RuntimeEpoch(row["runtime_epoch"]),
+                OwnerGeneration(row["owner_generation"]),
+                AgentGeneration(row["agent_generation"]),
+            )
+            attempts.append(
+                DurableAttempt(
+                    execution_attempt_id=fence.execution_attempt_id,
+                    execution_id=ExecutionId(row["execution_id"]),
+                    attempt_ordinal=row["attempt_ordinal"],
+                    fence=fence,
+                    lane=row["lane"],
+                    worker_id=row["worker_id"],
+                    phase=row["phase"],
+                    active=bool(row["active"]),
+                )
+            )
+        return attempts
+
     def apply_command(
         self, command: CoreCommand, *, inject_failure: bool = False
     ) -> ExecutionProjection:
