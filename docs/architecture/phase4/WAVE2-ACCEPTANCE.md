@@ -1,0 +1,131 @@
+# Phase 4 Wave 2 — Acceptance Record
+
+## Verdict
+
+**LOCAL_PASS candidate for Phase 4 Wave 2; exact final Git binding is recorded in the post-commit Wave 2 checkpoint.**
+
+This record is bound to accepted C1 base `85a03413135cabdac0a77e249d331bd519ece04e` (tree `bd5659e9a34c433842b26ee27e4ce908b7184fb5`) and isolated branch `codex/phase4-wave2-core-runtime`.
+
+Acceptance is local engineering evidence only. It does not authorize merge, push, PR creation, deployment, restart, migration, surface cutover, live DB/config/service/runtime mutation, or release-pointer change.
+
+## Task-scoped commit chain through Task 7
+
+| Task | Commit | Tree | Subject |
+| --- | --- | --- | --- |
+| 1 | `01495301e875b259951752f5838a2065bba72d72` | `fa368f99cf9c95237d89e34c80fbd98710fe3af7` | `feat(core): define wave2 runtime state and reducer` |
+| 2 | `5ea4f5576a2ab43b0d798c694e04689972b5f7e3` | `91ed5ee3dea2e785deee8d8f17b795969e52adbb` | `feat(core): add durable execution ledger` |
+| 3 | `5eae8cb4ed3aae25f4d8ad17493745954e39ea81` | `415a6f10ca7dd757150fd74fde1b7aa56bbad3c3` | `feat(core): add bounded execution service` |
+| 4 | `bcdc67e0951efb721cd68ccd1d78da337e5e8402` | `f39dd483079f93012662dabf3b6e74061f47101d` | `feat(core): bridge terminal outcomes to durable completion` |
+| 5 | `e0b690dc4fb86d524ee01b9bc21f5909a4598d07` | `6e477689c7c31f14b3bc710f2b3aaeb994328706` | `feat(core): add executable admission compatibility seam` |
+| 6 | `65692db48556aae55147a9435d7d8ff58a78fcdf` | `de9584f76f32ec2974c2d64727a6491b43a12fe2` | `feat(core): reconcile interrupted work and project execution truth` |
+| 7 | `a9c70dc229565394d81acf3f1344440d83021ac9` | `43c3523ecbe17cf227e551e49da8db5ba3cd0c84` | `test(core): verify wave2 foundation and non-migration` |
+
+Task 8 commit/HEAD/tree are recorded after the final task-scoped local commit.
+
+## Task 7 RED → GREEN and integration evidence
+
+RED before the Task 7 files existed:
+
+```text
+scripts/run_tests.sh tests/agent/core_runtime/test_integration.py tests/agent/core_runtime/test_surface_absence.py -q
+No test files to run
+exit 1
+```
+
+Focused GREEN, repeated after the Task 7 commit:
+
+```text
+2 files, 11 tests passed, 0 failed
+```
+
+The integration harness uses real temporary SQLite repositories and the existing durable completion rail. It covers:
+
+- synthetic managed root, managed child, detached, maintenance, and standalone classes;
+- blocked-worker concurrency with responsive query, another-lane admission, and truthful cancellation;
+- parent/child lineage, retry identities, and stale-fence rejection;
+- a fresh projection client after in-memory client destruction;
+- Core/DB reopen after terminal persistence, startup completion reconciliation, claim, disposition, and ack;
+- structural absence of Core imports/references in reviewed creators;
+- exact Wave 2 allowlist and protected zero-diff checks.
+
+## Creator/surface regression evidence and environment-limited omissions
+
+The governing Task 7 command was executed exactly. Every collected file other than `tests/gateway/test_api_server.py` passed; the result was:
+
+```text
+47 files discovered
+611 tests passed
+0 test failures
+1 collection error: ModuleNotFoundError: No module named 'aiohttp'
+exit 1
+```
+
+The repository-standard narrower Gateway selection was then used as permitted by the governing plan:
+
+```text
+scripts/run_tests.sh \
+  tests/gateway/test_config.py \
+  tests/gateway/test_async_delivery_capability.py -q
+
+2 files, 95 tests passed, 0 failed
+```
+
+A broader candidate selection including `test_multiplex_adapter_registry.py` was not used as acceptance evidence: its synchronous tests passed, but four async tests could not execute because `pytest-asyncio` is absent. No dependency manifest or environment was modified to make a tracker green. The API behavior suite remains an explicit environment-limited omission; structural PWA/API non-migration is independently enforced by `test_surface_absence.py` and Git zero-diff checks. No product test failure was hidden or relabeled.
+
+## C1 and reviewed-artifact binding
+
+The exact zero-diff gate passed against the accepted C1 base for `agent/core_contracts/**` and the frozen reviewed artifacts.
+
+Current SHA-256 values match the frozen binding:
+
+```text
+reviewed-manifest-v6.json              5aad6e830c26054031436e575959b1b69da63898ab2f964915ea4cc42021c84a
+reviewed-manifest-validate.py          c8cceee7648664e187a99afae2748f652d635b164519c8dfff1147586da2765f
+reviewed-manifest-negative-tests.py    b577c1fdc88b869b1213d392cab48e7e6484e4d51751ed4047854aa865e8f7ab
+```
+
+The frozen manifest validator returned `PASS` with schema version 6, 9 stages, 31 rows, 1 cross-cutting contract, 69 planned tests, and no errors. The frozen negative-test script itself could not execute from its frozen destination because it looks for the original filename `phase4_p0e_manifest_validate.py`; that protected script was not changed. This is recorded as an artifact-runner path limitation, not a manifest failure.
+
+## Temporary-database migration evidence
+
+`tests/agent/core_runtime/test_repository.py` runs only against pytest temporary paths. Its 10 passing tests include:
+
+- a fresh database with schema version 18 Core tables/indexes;
+- declarative upgrade of a temporary existing v17 database;
+- duplicate admission/command and sequence-race behavior;
+- attempt fencing and terminal immutability;
+- rollback after injected failure;
+- read-only open that does not initialize schema.
+
+No live DB was opened in write mode or migrated.
+
+## Final Task 8 verification
+
+Task 8 RED was the verified absence of both required documentation files (`test -f ...` exited 1). After the documents were created, the governing final commands returned:
+
+```text
+scripts/run_tests.sh tests/agent/core_contracts tests/agent/core_runtime -q
+18 files, 254 tests passed, 0 failed
+
+uv run --offline ruff check agent/core_runtime tests/agent/core_runtime \
+  hermes_state.py tests/agent/core_contracts/test_import_boundary.py
+All checks passed!
+
+git diff --check
+pass
+
+git status --short
+?? docs/architecture/phase4/WAVE2-ACCEPTANCE.md
+?? docs/architecture/phase4/WAVE2-CORE-RUNTIME.md
+
+git diff --exit-code 85a03413135cabdac0a77e249d331bd519ece04e -- <protected paths>
+PROTECTED_ZERO_DIFF
+```
+
+The pre-commit status contained exactly the two Task 8 allowlisted documentation files. The same canonical test, ruff, diff, protected-path, branch/ancestry, HEAD/tree, and clean-status gates are repeated after the Task 8 commit; their exact binding is stored in the final checkpoint.
+
+## Protected and non-action evidence
+
+Required zero-diff paths include accepted C1 production modules, reviewed artifacts, all existing creators/surfaces, PWA-facing paths, launchers, config, dependency manifests, Desktop paths, and `hermes_cli/shared_completion.py`.
+
+No Codex, subagent, multi-agent workflow, external reviewer, merge, push, PR, deployment, restart, migration, live database/config/service/runtime action, endpoint/port change, release-pointer change, creator migration, or surface adoption occurred.
