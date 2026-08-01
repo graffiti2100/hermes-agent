@@ -131,6 +131,29 @@ def test_startup_reconcile_interrupts_only_prior_epoch_and_publishes_completion(
     assert repository.list_terminal_without_completion() == []
 
 
+def test_atomic_admission_commit_is_recoverable_after_process_loss(stack):
+    _db, repository, manager = stack
+    envelope = _envelope("atomic-prior", epoch=1)
+    projection, attempt = repository.admit_queued_attempt(
+        envelope,
+        _command(envelope, CommandKind.ADMIT),
+        _command(envelope, CommandKind.QUEUE),
+        lane="agent_io",
+        worker_id="worker-atomic-prior",
+    )
+    assert projection.execution_phase.value == "queued"
+    assert attempt.active
+
+    report = CoreStartupReconciler(
+        repository, CoreCompletionBridge(repository, manager)
+    ).reconcile(RuntimeEpoch(2))
+
+    terminal = repository.query(envelope.execution_id)
+    assert report.interrupted_execution_ids == (envelope.execution_id,)
+    assert terminal.terminal_state is TerminalState.INTERRUPTED
+    assert terminal.outcome.summary == "execution interrupted after prior Core process epoch ended"
+
+
 def test_startup_reconcile_recovers_terminal_truth_with_missing_completion_marker(stack):
     _db, repository, manager = stack
     completed = _envelope("completed", epoch=1)

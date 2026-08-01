@@ -331,6 +331,158 @@ class CoreExecutionRepository:
             raise RepositoryConflict("execution admission conflicts with durable truth")
         return self._projection_from_row(result["row"])
 
+    def admit_queued_attempt(
+        self,
+        envelope: ExecutionAdmissionEnvelope,
+        admit_command: CoreCommand,
+        queue_command: CoreCommand,
+        *,
+        responsibility_profile: str = "default",
+        seam: str = "unspecified",
+        lane: str,
+        worker_id: str,
+        inject_failure_at: str | None = None,
+    ) -> tuple[ExecutionProjection, DurableAttempt]:
+        """Atomically persist admission, queueing, and the initial attempt."""
+
+        if admit_command.kind is not CommandKind.ADMIT:
+            raise ValueError("admit_command must be an admit command")
+        if queue_command.kind is not CommandKind.QUEUE:
+            raise ValueError("queue_command must be a queue command")
+        if (
+            admit_command.execution_id != envelope.execution_id
+            or queue_command.execution_id != envelope.execution_id
+        ):
+            raise ValueError("atomic admission commands must target the envelope execution")
+        allowed_failures = {
+            None,
+            "after_execution",
+            "after_admit_command",
+            "after_queue_command",
+            "after_attempt",
+        }
+        if inject_failure_at not in allowed_failures:
+            raise ValueError("unknown atomic admission failure boundary")
+
+        admitted_state = admit_execution(envelope, admit_command)
+        queued_state = apply_command(admitted_state, queue_command)
+        now = time.time()
+        envelope_json = canonical_json_bytes(envelope).decode("utf-8")
+        envelope_fingerprint = sha256_bytes(envelope_json.encode("utf-8"))
+        attempt_id = str(envelope.execution_fence.execution_attempt_id)
+        outcome_value = _outcome_to_value(queued_state.outcome)
+        outcome_json = None if outcome_value is None else _json_text(outcome_value)
+        execution = {
+            "execution_id": str(envelope.execution_id),
+            "execution_class": envelope.execution_class.value,
+            "runtime_domain_id": None
+            if envelope.runtime_domain_id is None
+            else str(envelope.runtime_domain_id),
+            "thread_key": None if envelope.thread_key is None else str(envelope.thread_key),
+            "parent_execution_id": None
+            if envelope.parent_execution_id is None
+            else str(envelope.parent_execution_id),
+            "child_invocation_id": None
+            if envelope.child_invocation_id is None
+            else str(envelope.child_invocation_id),
+            "admission_envelope_json": envelope_json,
+            "admission_fingerprint": envelope_fingerprint,
+            "responsibility_profile": responsibility_profile,
+            "seam": seam,
+            "execution_phase": queued_state.execution_phase.value,
+            "cancel_phase": queued_state.cancel_phase.value,
+            "terminal_state": None,
+            "current_attempt_id": attempt_id,
+            "next_attempt_ordinal": 2,
+            "next_event_sequence": 4,
+            "state_revision": 3,
+            "terminal_revision": queued_state.terminal_revision,
+            "outcome_reference_json": outcome_json,
+            "outcome_fingerprint": None
+            if outcome_json is None
+            else sha256_bytes(outcome_json.encode("utf-8")),
+            "created_at": now,
+            "updated_at": now,
+            "terminal_at": None,
+        }
+        admit_event = self._event_row(
+            envelope.execution_id,
+            event_id=f"command:{admit_command.fingerprint()}",
+            event_kind="command:admit",
+            payload={"command_key": _command_key_text(admit_command)},
+            payload_fingerprint=admit_command.fingerprint(),
+            attempt_id=None,
+            now=now,
+        )
+        queue_event = self._event_row(
+            envelope.execution_id,
+            event_id=f"command:{queue_command.fingerprint()}",
+            event_kind="command:queue",
+            payload={"command_key": _command_key_text(queue_command)},
+            payload_fingerprint=queue_command.fingerprint(),
+            attempt_id=None,
+            now=now,
+        )
+        fence = envelope.execution_fence
+        fence_fingerprint = sha256_bytes(canonical_json_bytes(fence))
+        attempt = {
+            "execution_attempt_id": attempt_id,
+            "execution_id": str(envelope.execution_id),
+            "runtime_epoch": fence.runtime_epoch.value,
+            "owner_generation": fence.owner_generation.value,
+            "agent_generation": fence.agent_generation.value,
+            "lane": lane,
+            "worker_id": worker_id,
+            "phase": "allocated",
+            "created_at": now,
+        }
+        attempt_event = self._event_row(
+            envelope.execution_id,
+            event_id=f"attempt:{envelope.execution_id}:{fence.execution_attempt_id}",
+            event_kind="attempt:allocated",
+            payload={"execution_attempt_id": attempt_id},
+            payload_fingerprint=fence_fingerprint,
+            attempt_id=attempt_id,
+            now=now,
+        )
+        try:
+            result = self._db.core_admit_queued_attempt(
+                execution,
+                self._command_row(admit_command, now),
+                admit_event,
+                self._command_row(queue_command, now),
+                queue_event,
+                attempt,
+                attempt_event,
+                inject_failure_at=inject_failure_at,
+            )
+        except RuntimeError as exc:
+            if str(exc) == "injected Core atomic admission failure":
+                raise RepositoryInjectedFailure(str(exc)) from exc
+            raise
+        if result["status"] == "conflict":
+            raise RepositoryConflict("atomic admission conflicts with durable truth")
+        row = result["attempt"]
+        if row is None:
+            raise RepositoryConflict("atomic admission has no durable attempt")
+        durable_fence = ExecutionFence(
+            ExecutionAttemptId(row["execution_attempt_id"]),
+            RuntimeEpoch(row["runtime_epoch"]),
+            OwnerGeneration(row["owner_generation"]),
+            AgentGeneration(row["agent_generation"]),
+        )
+        durable_attempt = DurableAttempt(
+            execution_attempt_id=durable_fence.execution_attempt_id,
+            execution_id=ExecutionId(row["execution_id"]),
+            attempt_ordinal=row["attempt_ordinal"],
+            fence=durable_fence,
+            lane=row["lane"],
+            worker_id=row["worker_id"],
+            phase=row["phase"],
+            active=bool(row["active"]),
+        )
+        return self._projection_from_row(result["row"]), durable_attempt
+
     def _state_from_row(self, row: dict[str, Any]) -> ExecutionState:
         commands = self._db.core_list_commands(row["execution_id"])
         command_receipts = tuple(

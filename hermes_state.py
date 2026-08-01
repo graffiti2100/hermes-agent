@@ -5849,6 +5849,184 @@ class SessionDB:
 
         return self._execute_write(_do)
 
+    def core_admit_queued_attempt(
+        self,
+        execution: Dict[str, Any],
+        admit_command: Dict[str, Any],
+        admit_event: Dict[str, Any],
+        queue_command: Dict[str, Any],
+        queue_event: Dict[str, Any],
+        attempt: Dict[str, Any],
+        attempt_event: Dict[str, Any],
+        *,
+        inject_failure_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically admit, queue, and allocate the initial fenced attempt."""
+
+        def _command_matches(row, expected):
+            return row is not None and all(
+                row[key] == expected[key]
+                for key in (
+                    "execution_id",
+                    "command_kind",
+                    "request_fingerprint",
+                )
+            )
+
+        def _attempt_matches(row):
+            return row is not None and all(
+                row[key] == attempt[key]
+                for key in (
+                    "execution_id",
+                    "runtime_epoch",
+                    "owner_generation",
+                    "agent_generation",
+                    "lane",
+                    "worker_id",
+                )
+            )
+
+        def _insert_command(conn, command):
+            conn.execute(
+                """INSERT INTO core_execution_commands (
+                       command_key, runtime_domain_id, request_id, execution_id,
+                       command_kind, request_fingerprint, disposition, result_json,
+                       created_at, applied_at
+                   ) VALUES (
+                       :command_key, :runtime_domain_id, :request_id, :execution_id,
+                       :command_kind, :request_fingerprint, :disposition, :result_json,
+                       :created_at, :applied_at
+                   )""",
+                command,
+            )
+
+        def _insert_event(conn, sequence, event):
+            conn.execute(
+                """INSERT INTO core_execution_events (
+                       execution_id, sequence, event_id, event_kind,
+                       execution_attempt_id, payload_json, payload_fingerprint,
+                       important, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event["execution_id"],
+                    sequence,
+                    event["event_id"],
+                    event["event_kind"],
+                    event.get("execution_attempt_id"),
+                    event["payload_json"],
+                    event["payload_fingerprint"],
+                    event["important"],
+                    event["created_at"],
+                ),
+            )
+
+        def _do(conn):
+            existing = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?",
+                (execution["execution_id"],),
+            ).fetchone()
+            if existing is not None:
+                durable_admit = conn.execute(
+                    "SELECT * FROM core_execution_commands WHERE command_key=?",
+                    (admit_command["command_key"],),
+                ).fetchone()
+                durable_queue = conn.execute(
+                    "SELECT * FROM core_execution_commands WHERE command_key=?",
+                    (queue_command["command_key"],),
+                ).fetchone()
+                durable_attempt = conn.execute(
+                    "SELECT * FROM core_execution_attempts WHERE execution_attempt_id=?",
+                    (attempt["execution_attempt_id"],),
+                ).fetchone()
+                exact = (
+                    existing["admission_fingerprint"]
+                    == execution["admission_fingerprint"]
+                    and existing["responsibility_profile"]
+                    == execution["responsibility_profile"]
+                    and existing["seam"] == execution["seam"]
+                    and existing["current_attempt_id"]
+                    == attempt["execution_attempt_id"]
+                    and _command_matches(durable_admit, admit_command)
+                    and _command_matches(durable_queue, queue_command)
+                    and _attempt_matches(durable_attempt)
+                )
+                return {
+                    "status": "duplicate" if exact else "conflict",
+                    "row": dict(existing),
+                    "attempt": None
+                    if durable_attempt is None
+                    else dict(durable_attempt),
+                }
+
+            conn.execute(
+                """INSERT INTO core_executions (
+                       execution_id, execution_class, runtime_domain_id, thread_key,
+                       parent_execution_id, child_invocation_id,
+                       admission_envelope_json, admission_fingerprint,
+                       responsibility_profile, seam, execution_phase, cancel_phase,
+                       terminal_state, current_attempt_id, next_attempt_ordinal,
+                       next_event_sequence, state_revision, terminal_revision,
+                       outcome_reference_json, outcome_fingerprint,
+                       completion_event_id, completion_enqueued_at,
+                       created_at, updated_at, terminal_at
+                   ) VALUES (
+                       :execution_id, :execution_class, :runtime_domain_id, :thread_key,
+                       :parent_execution_id, :child_invocation_id,
+                       :admission_envelope_json, :admission_fingerprint,
+                       :responsibility_profile, :seam, :execution_phase, :cancel_phase,
+                       :terminal_state, :current_attempt_id, :next_attempt_ordinal,
+                       :next_event_sequence, :state_revision, :terminal_revision,
+                       :outcome_reference_json, :outcome_fingerprint,
+                       NULL, NULL, :created_at, :updated_at, :terminal_at
+                   )""",
+                execution,
+            )
+            if inject_failure_at == "after_execution":
+                raise RuntimeError("injected Core atomic admission failure")
+
+            _insert_command(conn, admit_command)
+            _insert_event(conn, 1, admit_event)
+            if inject_failure_at == "after_admit_command":
+                raise RuntimeError("injected Core atomic admission failure")
+
+            _insert_command(conn, queue_command)
+            _insert_event(conn, 2, queue_event)
+            if inject_failure_at == "after_queue_command":
+                raise RuntimeError("injected Core atomic admission failure")
+
+            attempt_values = {**attempt, "attempt_ordinal": 1}
+            conn.execute(
+                """INSERT INTO core_execution_attempts (
+                       execution_attempt_id, execution_id, attempt_ordinal,
+                       runtime_epoch, owner_generation, agent_generation,
+                       lane, worker_id, phase, active, created_at
+                   ) VALUES (
+                       :execution_attempt_id, :execution_id, :attempt_ordinal,
+                       :runtime_epoch, :owner_generation, :agent_generation,
+                       :lane, :worker_id, :phase, 1, :created_at
+                   )""",
+                attempt_values,
+            )
+            _insert_event(conn, 3, attempt_event)
+            if inject_failure_at == "after_attempt":
+                raise RuntimeError("injected Core atomic admission failure")
+
+            row = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?",
+                (execution["execution_id"],),
+            ).fetchone()
+            attempt_row = conn.execute(
+                "SELECT * FROM core_execution_attempts WHERE execution_attempt_id=?",
+                (attempt["execution_attempt_id"],),
+            ).fetchone()
+            return {
+                "status": "inserted",
+                "row": dict(row),
+                "attempt": dict(attempt_row),
+            }
+
+        return self._execute_write(_do)
+
     def core_apply_execution_state(
         self,
         execution_id: str,

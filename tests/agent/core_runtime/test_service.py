@@ -41,7 +41,7 @@ from agent.core_runtime.service import (
     CoreExecutionService,
     ServiceNotAccepting,
 )
-from agent.core_runtime.workers import LaneCapacityExceeded, LaneLimits
+from agent.core_runtime.workers import LaneCapacityExceeded, LaneLimits, LaneNotAccepting
 from hermes_state import SessionDB
 
 
@@ -333,3 +333,23 @@ def test_bounded_shutdown_persists_interrupted_for_unreturned_worker(service):
         service.admit(
             _envelope("late"), AdapterSpec("late", "maintenance", CompletingAdapter()), _command_key("late")
         )
+
+
+def test_submit_failure_terminalizes_durable_attempt_and_replay_is_idempotent(
+    service, monkeypatch
+):
+    envelope = _envelope("submit-failure")
+    command_key = _command_key("submit-failure")
+    spec = AdapterSpec("submit-failure", "agent_io", CompletingAdapter())
+
+    def fail_submit(_reservation, _work):
+        raise LaneNotAccepting("simulated post-commit submit failure")
+
+    monkeypatch.setattr(service._lanes, "submit_reserved", fail_submit)
+    with pytest.raises(LaneNotAccepting):
+        service.admit(envelope, spec, command_key)
+
+    terminal = service.query(envelope.execution_id)
+    assert terminal.terminal_state is TerminalState.INTERRUPTED
+    assert str(envelope.execution_id) not in service._workers
+    assert service.admit(envelope, spec, command_key) == terminal

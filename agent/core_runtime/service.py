@@ -266,21 +266,25 @@ class CoreExecutionService:
                 responsibility_profile="core_service",
                 seam=spec.adapter_id,
             )
+            latest = self._repository.query(envelope.execution_id) or existing
+            if latest.execution_phase is ExecutionPhase.TERMINAL:
+                return latest
             if str(envelope.execution_id) not in self._workers:
                 raise RepositoryConflict(
                     "durable execution exists without a process-local worker"
                 )
-            return self._repository.query(envelope.execution_id) or existing
+            return latest
         reservation = self._lanes.reserve(spec.lane)
         try:
-            self._repository.admit(
+            queue_command = self._queue_command(envelope, command_key, spec)
+            projection, _attempt = self._repository.admit_queued_attempt(
                 envelope,
                 admit_command,
+                queue_command,
                 responsibility_profile="core_service",
                 seam=spec.adapter_id,
-            )
-            projection = self._repository.apply_command(
-                self._queue_command(envelope, command_key, spec)
+                lane=spec.lane,
+                worker_id=spec.adapter_id,
             )
             context = WorkerContext(
                 execution_id=envelope.execution_id,
@@ -288,16 +292,28 @@ class CoreExecutionService:
                 lane=spec.lane,
                 worker_id=spec.adapter_id,
             )
-            self._repository.allocate_attempt(
-                envelope.execution_id,
-                envelope.execution_fence,
-                lane=spec.lane,
-                worker_id=spec.adapter_id,
-            )
             self._workers[str(envelope.execution_id)] = _WorkerRecord(spec, context)
-            self._lanes.submit_reserved(
-                reservation, lambda: self._run_adapter(spec, context)
-            )
+            try:
+                self._lanes.submit_reserved(
+                    reservation, lambda: self._run_adapter(spec, context)
+                )
+            except BaseException as exc:
+                self._workers.pop(str(envelope.execution_id), None)
+                self._repository.apply_observation(
+                    self._system_observation(
+                        context,
+                        WorkerObservationKind.INTERRUPTED,
+                        detail=type(exc).__name__,
+                        outcome=TerminalOutcome(
+                            TerminalState.INTERRUPTED,
+                            "worker submission failed after durable admission",
+                            blockers=("no process-local worker accepted the durable attempt",),
+                            limitations=(type(exc).__name__,),
+                            decisions=("rerun may be required",),
+                        ),
+                    )
+                )
+                raise
             return projection
         except BaseException:
             reservation.cancel()

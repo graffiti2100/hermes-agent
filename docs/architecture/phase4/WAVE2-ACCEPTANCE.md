@@ -88,13 +88,15 @@ The frozen manifest validator returned `PASS` with schema version 6, 9 stages, 3
 
 ## Temporary-database migration evidence
 
-`tests/agent/core_runtime/test_repository.py` runs only against pytest temporary paths. Its 10 passing tests include:
+`tests/agent/core_runtime/test_repository.py` runs only against pytest temporary paths. Its 15 passing tests include:
 
 - a fresh database with schema version 18 Core tables/indexes;
 - declarative upgrade of a temporary existing v17 database;
 - duplicate admission/command and sequence-race behavior;
 - attempt fencing and terminal immutability;
 - rollback after injected failure;
+- atomic rollback after each admit/queue/attempt statement group;
+- idempotent atomic admission with one recoverable active attempt;
 - read-only open that does not initialize schema.
 
 No live DB was opened in write mode or migrated.
@@ -124,8 +126,34 @@ PROTECTED_ZERO_DIFF
 
 The pre-commit status contained exactly the two Task 8 allowlisted documentation files. The same canonical test, ruff, diff, protected-path, branch/ancestry, HEAD/tree, and clean-status gates are repeated after the Task 8 commit; their exact binding is stored in the final checkpoint.
 
+## Post-acceptance B1 crash-atomic admission remediation
+
+GitHub Issue #27 was produced by GPT-5.6 Thinking rather than the requested Pro mode, so it is not accepted as the external Pro gate. Its B1 hypothesis was nevertheless reproduced independently against the fixed Task 8 candidate: an injected failure after durable `admit` left an `admitted`/nonterminal execution; startup reconciliation found no active attempt; and fresh-service replay failed with `RepositoryConflict: durable execution exists without a process-local worker`.
+
+The remediation keeps lane reservation first and replaces the service's three separate durable calls with one transaction that records admission, `ADMIT`, `QUEUE`, and the initial active fenced attempt. Test-only failures after execution insertion, admit receipt/event, queue receipt/event, and attempt insertion/event all roll back to zero Core rows. A post-commit lane submission failure now removes the process-local worker record and persists terminal `interrupted`; process loss after commit remains recoverable through prior-epoch startup reconciliation without automatic replay.
+
+RED and GREEN evidence:
+
+```text
+focused RED: 6 failed
+  - 5 missing atomic-admission cases
+  - 1 queued/nonterminal submit-failure orphan
+
+focused GREEN: 6 passed
+repository/service/reconcile: 28 passed
+all Core runtime: 101 passed
+Task 7 integration/non-migration: 11 passed
+canonical Core/C1: 18 files, 261 passed
+governing broad regression: 618 passed, 0 failed; unchanged aiohttp collection limitation
+narrower Gateway selection: 95 passed
+ruff: All checks passed!
+git diff --check: pass
+```
+
+The remediation changes no schema version, creator/surface, dependency, configuration, launcher, endpoint, port, completion authority, or live database/runtime. Its exact commit/HEAD/tree and final post-commit reruns are recorded in the remediation checkpoint.
+
 ## Protected and non-action evidence
 
 Required zero-diff paths include accepted C1 production modules, reviewed artifacts, all existing creators/surfaces, PWA-facing paths, launchers, config, dependency manifests, Desktop paths, and `hermes_cli/shared_completion.py`.
 
-No Codex, subagent, multi-agent workflow, external reviewer, merge, push, PR, deployment, restart, migration, live database/config/service/runtime action, endpoint/port change, release-pointer change, creator migration, or surface adoption occurred.
+No Codex, subagent, multi-agent workflow, merge, push, PR, deployment, restart, migration, live database/config/service/runtime action, endpoint/port change, release-pointer change, creator migration, or surface adoption occurred. The non-compliant Thinking advisory Issue #27 created no repository or live-system mutation and is not represented as a Pro acceptance result.

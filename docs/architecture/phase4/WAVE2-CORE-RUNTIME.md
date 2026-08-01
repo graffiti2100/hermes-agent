@@ -45,6 +45,8 @@ The existing `SessionDB`/SQLite WAL schema is extended declaratively from schema
 
 `CoreExecutionRepository` is the typed boundary over the narrow `SessionDB` transaction methods. Tests use temporary databases only, including the v17-to-v18 declarative upgrade case. Read-only query opening does not initialize or migrate schema and classifies unavailable, locked, corrupt, and schema-missing outcomes without writing.
 
+Service admission reserves bounded lane capacity first, then one `SessionDB` transaction durably records the immutable admission, `ADMIT` and `QUEUE` command receipts/events, and the initial active fenced attempt. Injected failures after each internal statement group roll back the whole transaction, so no `admitted` or `queued` execution can exist without its initial recoverable attempt. If lane submission fails after commit, Core removes the process-local worker record and persists a truthful terminal `interrupted` observation. If the process disappears after commit but before submission, the durable active attempt is visible to prior-epoch startup reconciliation; Core does not automatically replay unknown work.
+
 Core tables do not contain model/tool logs or full transcript content, and Wave 2 adds no second completion table.
 
 ## Completion bridge and crash semantics

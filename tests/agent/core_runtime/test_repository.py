@@ -231,6 +231,72 @@ def test_attempt_allocation_is_single_active_and_stale_fence_is_rejected(reposit
         )
 
 
+@pytest.mark.parametrize(
+    "failure_boundary",
+    ("after_execution", "after_admit_command", "after_queue_command", "after_attempt"),
+)
+def test_atomic_admission_rolls_back_every_durable_boundary(
+    repository, failure_boundary
+):
+    envelope = _envelope()
+
+    with pytest.raises(RepositoryInjectedFailure):
+        repository.admit_queued_attempt(
+            envelope,
+            _command(CommandKind.ADMIT),
+            _command(CommandKind.QUEUE),
+            responsibility_profile="test",
+            seam="fixture",
+            lane="agent_io",
+            worker_id="worker-1",
+            inject_failure_at=failure_boundary,
+        )
+
+    assert repository.query(envelope.execution_id) is None
+    assert repository.events(envelope.execution_id) == []
+    assert repository._db._conn.execute(
+        "SELECT COUNT(*) FROM core_execution_commands"
+    ).fetchone()[0] == 0
+    assert repository._db._conn.execute(
+        "SELECT COUNT(*) FROM core_execution_attempts"
+    ).fetchone()[0] == 0
+
+
+def test_atomic_admission_is_idempotent_and_creates_recoverable_attempt(repository):
+    envelope = _envelope()
+    admit = _command(CommandKind.ADMIT)
+    queue = _command(CommandKind.QUEUE)
+
+    first_projection, first_attempt = repository.admit_queued_attempt(
+        envelope,
+        admit,
+        queue,
+        responsibility_profile="test",
+        seam="fixture",
+        lane="agent_io",
+        worker_id="worker-1",
+    )
+    duplicate_projection, duplicate_attempt = repository.admit_queued_attempt(
+        envelope,
+        admit,
+        queue,
+        responsibility_profile="test",
+        seam="fixture",
+        lane="agent_io",
+        worker_id="worker-1",
+    )
+
+    assert duplicate_projection == first_projection
+    assert duplicate_attempt == first_attempt
+    assert first_projection.execution_phase.value == "queued"
+    assert first_attempt.active
+    assert [event["sequence"] for event in repository.events(envelope.execution_id)] == [
+        1,
+        2,
+        3,
+    ]
+
+
 def test_ordered_event_sequence_is_atomic_under_concurrent_duplicate_commands(repository):
     repository.admit(_envelope(), _command(CommandKind.ADMIT))
     queue = _command(CommandKind.QUEUE)
