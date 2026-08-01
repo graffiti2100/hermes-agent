@@ -1,0 +1,340 @@
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+
+from agent.core_contracts import (
+    AgentGeneration,
+    CapabilityManifestRevision,
+    CommandKey,
+    CredentialGrantId,
+    CredentialGrantRevision,
+    EXECUTION_ENVELOPE_SCHEMA_VERSION,
+    ExecutionAdmissionEnvelope,
+    ExecutionAttemptId,
+    ExecutionClass,
+    ExecutionFence,
+    ExecutionId,
+    ExecutionProfileRevision,
+    OwnerGeneration,
+    RequestId,
+    ResourceBindingRevision,
+    RuntimeDomainId,
+    RuntimeEpoch,
+    ThreadKey,
+    sha256_bytes,
+)
+from agent.core_runtime.models import (
+    CommandKind,
+    CoreCommand,
+    TerminalOutcome,
+    TerminalState,
+    WorkerObservation,
+    WorkerObservationKind,
+)
+from agent.core_runtime.repository import (
+    CoreExecutionRepository,
+    RepositoryConflict,
+    RepositoryInjectedFailure,
+    StaleAttemptFence,
+    TerminalImmutable,
+)
+from hermes_state import SCHEMA_VERSION, SessionDB
+
+
+DIGEST = "d" * 64
+
+
+def _fence(attempt: str = "attempt-1", epoch: int = 1) -> ExecutionFence:
+    return ExecutionFence(
+        ExecutionAttemptId(attempt),
+        RuntimeEpoch(epoch),
+        OwnerGeneration(1),
+        AgentGeneration(1),
+    )
+
+
+def _envelope(*, payload: bytes = b"payload") -> ExecutionAdmissionEnvelope:
+    return ExecutionAdmissionEnvelope(
+        schema_version=EXECUTION_ENVELOPE_SCHEMA_VERSION,
+        execution_class=ExecutionClass.MANAGED_ROOT,
+        runtime_domain_id=RuntimeDomainId("domain-1"),
+        execution_id=ExecutionId("execution-1"),
+        request_id=RequestId("admission-request-1"),
+        thread_key=ThreadKey("thread-1"),
+        parent_execution_id=None,
+        child_invocation_id=None,
+        execution_fence=_fence(),
+        execution_profile_revision=ExecutionProfileRevision("profile-1", 1, DIGEST),
+        resource_binding_revision=ResourceBindingRevision("resources-1", 1, DIGEST),
+        capability_manifest_revision=CapabilityManifestRevision(
+            "capabilities-1", 1, DIGEST
+        ),
+        credential_grant_revision=CredentialGrantRevision(
+            CredentialGrantId("credential-grant-1"), 1, DIGEST
+        ),
+        payload_fingerprint=sha256_bytes(payload),
+    )
+
+
+def _command(kind: CommandKind, *, suffix: str | None = None) -> CoreCommand:
+    request = suffix or kind.value
+    return CoreCommand(
+        command_key=CommandKey(
+            RuntimeDomainId("core-domain"), RequestId(f"{request}-request")
+        ),
+        execution_id=ExecutionId("execution-1"),
+        kind=kind,
+        request_fingerprint=sha256_bytes(request.encode()),
+    )
+
+
+def _observation(
+    kind: WorkerObservationKind,
+    *,
+    observation_id: str,
+    fence: ExecutionFence | None = None,
+) -> WorkerObservation:
+    terminal = {
+        WorkerObservationKind.COMPLETED: TerminalState.COMPLETED,
+        WorkerObservationKind.FAILED: TerminalState.FAILED,
+        WorkerObservationKind.INTERRUPTED: TerminalState.INTERRUPTED,
+    }.get(kind)
+    outcome = None if terminal is None else TerminalOutcome(terminal, kind.value)
+    return WorkerObservation(
+        observation_id=RequestId(observation_id),
+        execution_id=ExecutionId("execution-1"),
+        fence=fence or _fence(),
+        kind=kind,
+        outcome=outcome,
+    )
+
+
+@pytest.fixture()
+def repository(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    yield repo
+    db.close()
+
+
+def test_fresh_database_has_v18_core_tables_and_indexes(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        assert SCHEMA_VERSION == 18
+        tables = {
+            row["name"]
+            for row in db._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'core_%'"
+            )
+        }
+        assert tables == {
+            "core_executions",
+            "core_execution_attempts",
+            "core_execution_commands",
+            "core_execution_events",
+        }
+        version = db._conn.execute("SELECT version FROM schema_version").fetchone()
+        assert version["version"] == 18
+    finally:
+        db.close()
+
+
+def test_existing_v17_database_upgrades_declaratively(tmp_path):
+    path = tmp_path / "state.db"
+    db = SessionDB(db_path=path)
+    db._conn.execute("UPDATE schema_version SET version=17")
+    db.close()
+
+    upgraded = SessionDB(db_path=path)
+    try:
+        assert upgraded._conn.execute(
+            "SELECT version FROM schema_version"
+        ).fetchone()["version"] == 18
+        assert upgraded._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='core_executions'"
+        ).fetchone() is not None
+    finally:
+        upgraded.close()
+
+
+def test_admission_is_idempotent_and_conflicting_payload_fails_closed(repository):
+    envelope = _envelope()
+    command = _command(CommandKind.ADMIT)
+
+    first = repository.admit(envelope, command, responsibility_profile="test", seam="fixture")
+    duplicate = repository.admit(
+        envelope, command, responsibility_profile="test", seam="fixture"
+    )
+
+    assert duplicate == first
+    assert first.latest_event_sequence == 1
+    with pytest.raises(RepositoryConflict):
+        repository.admit(
+            replace(envelope, payload_fingerprint=sha256_bytes(b"other")),
+            command,
+            responsibility_profile="test",
+            seam="fixture",
+        )
+
+
+def test_concurrent_duplicate_admission_creates_one_execution_and_event(repository):
+    envelope = _envelope()
+    command = _command(CommandKind.ADMIT)
+
+    def admit():
+        return repository.admit(envelope, command, responsibility_profile="test", seam="fixture")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        projections = list(pool.map(lambda _: admit(), range(16)))
+
+    assert all(item == projections[0] for item in projections)
+    assert len(repository.events(envelope.execution_id)) == 1
+
+
+def test_duplicate_command_same_fingerprint_is_idempotent_but_conflict_rejected(repository):
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    queue = _command(CommandKind.QUEUE)
+
+    first = repository.apply_command(queue)
+    duplicate = repository.apply_command(queue)
+    assert duplicate == first
+    assert len(repository.events(ExecutionId("execution-1"))) == 2
+
+    with pytest.raises(RepositoryConflict):
+        repository.apply_command(replace(queue, request_fingerprint="e" * 64))
+
+
+def test_attempt_allocation_is_single_active_and_stale_fence_is_rejected(repository):
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    repository.apply_command(_command(CommandKind.QUEUE))
+    attempt = repository.allocate_attempt(
+        ExecutionId("execution-1"), _fence(), lane="agent_io", worker_id="worker-1"
+    )
+    assert attempt.attempt_ordinal == 1
+
+    assert repository.allocate_attempt(
+        ExecutionId("execution-1"), _fence(), lane="agent_io", worker_id="worker-1"
+    ) == attempt
+    with pytest.raises(StaleAttemptFence):
+        repository.allocate_attempt(
+            ExecutionId("execution-1"), _fence("attempt-2"), lane="agent_io", worker_id="worker-2"
+        )
+    with pytest.raises(StaleAttemptFence):
+        repository.apply_observation(
+            _observation(
+                WorkerObservationKind.STARTING,
+                observation_id="stale",
+                fence=_fence("attempt-stale"),
+            )
+        )
+
+
+def test_ordered_event_sequence_is_atomic_under_concurrent_duplicate_commands(repository):
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    queue = _command(CommandKind.QUEUE)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda _: repository.apply_command(queue), range(16)))
+
+    events = repository.events(ExecutionId("execution-1"))
+    assert [event["sequence"] for event in events] == [1, 2]
+
+
+def test_terminal_outcome_is_immutable_and_completion_marker_is_idempotent(repository):
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    repository.apply_command(_command(CommandKind.QUEUE))
+    repository.allocate_attempt(
+        ExecutionId("execution-1"), _fence(), lane="agent_io", worker_id="worker-1"
+    )
+    repository.apply_observation(
+        _observation(WorkerObservationKind.STARTING, observation_id="starting")
+    )
+    terminal_observation = _observation(
+        WorkerObservationKind.COMPLETED, observation_id="completed"
+    )
+    terminal = repository.apply_observation(terminal_observation)
+    assert terminal.terminal_state is TerminalState.COMPLETED
+    assert repository.apply_observation(terminal_observation) == terminal
+    attempt_row = repository._db._conn.execute(
+        "SELECT active, phase, terminal_state FROM core_execution_attempts"
+    ).fetchone()
+    assert dict(attempt_row) == {
+        "active": 0,
+        "phase": "terminal",
+        "terminal_state": "completed",
+    }
+    assert len(repository.list_terminal_without_completion()) == 1
+    assert repository.mark_completion_enqueued(
+        ExecutionId("execution-1"), terminal_revision=1, completion_event_id="event-1"
+    )
+    assert repository.mark_completion_enqueued(
+        ExecutionId("execution-1"), terminal_revision=1, completion_event_id="event-1"
+    )
+    assert repository.list_terminal_without_completion() == []
+
+    with pytest.raises(TerminalImmutable):
+        repository.apply_observation(
+            _observation(WorkerObservationKind.FAILED, observation_id="late-failure")
+        )
+    with pytest.raises(TerminalImmutable):
+        repository.allocate_attempt(
+            ExecutionId("execution-1"),
+            _fence("attempt-2"),
+            lane="agent_io",
+            worker_id="worker-2",
+        )
+    with pytest.raises(RepositoryConflict):
+        repository.mark_completion_enqueued(
+            ExecutionId("execution-1"), terminal_revision=1, completion_event_id="event-2"
+        )
+
+
+def test_injected_failure_rolls_back_state_command_and_event(repository):
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    before = repository.query(ExecutionId("execution-1"))
+
+    with pytest.raises(RepositoryInjectedFailure):
+        repository.apply_command(_command(CommandKind.QUEUE), inject_failure=True)
+
+    assert repository.query(ExecutionId("execution-1")) == before
+    assert len(repository.events(ExecutionId("execution-1"))) == 1
+
+
+def test_read_only_open_never_initializes_schema_and_classifies_failures(
+    tmp_path, monkeypatch
+):
+    missing = tmp_path / "missing.db"
+    result = CoreExecutionRepository.open_read_only(missing)
+    assert result.status == "unavailable"
+    assert not missing.exists()
+
+    schema_less = tmp_path / "schema-less.db"
+    sqlite3.connect(schema_less).close()
+    result = CoreExecutionRepository.open_read_only(schema_less)
+    assert result.status == "schema_missing"
+    assert sqlite3.connect(schema_less).execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall() == []
+
+    writable = SessionDB(db_path=tmp_path / "state.db")
+    writable.close()
+    result = CoreExecutionRepository.open_read_only(tmp_path / "state.db")
+    try:
+        assert result.status == "ok"
+        assert result.repository is not None
+        assert result.repository.query(ExecutionId("missing")) is None
+    finally:
+        if result.repository is not None:
+            result.repository.close()
+
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"not a sqlite database")
+    assert CoreExecutionRepository.open_read_only(corrupt).status == "corrupt"
+
+    def locked_session_db(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("agent.core_runtime.repository.SessionDB", locked_session_db)
+    assert CoreExecutionRepository.open_read_only(tmp_path / "state.db").status == "locked"

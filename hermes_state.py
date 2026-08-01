@@ -122,7 +122,7 @@ T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 # Cap on user-controlled FTS5 query input before regex/sanitizer processing.
 # Search queries do not need to be arbitrarily large, and bounding them keeps
@@ -849,6 +849,82 @@ CREATE TABLE IF NOT EXISTS completion_events (
     cleanup_error_category TEXT
 );
 
+CREATE TABLE IF NOT EXISTS core_executions (
+    execution_id TEXT PRIMARY KEY,
+    execution_class TEXT NOT NULL,
+    runtime_domain_id TEXT,
+    thread_key TEXT,
+    parent_execution_id TEXT,
+    child_invocation_id TEXT,
+    admission_envelope_json TEXT NOT NULL,
+    admission_fingerprint TEXT NOT NULL,
+    responsibility_profile TEXT NOT NULL,
+    seam TEXT NOT NULL,
+    execution_phase TEXT NOT NULL,
+    cancel_phase TEXT NOT NULL,
+    terminal_state TEXT,
+    current_attempt_id TEXT,
+    next_attempt_ordinal INTEGER NOT NULL DEFAULT 1,
+    next_event_sequence INTEGER NOT NULL DEFAULT 1,
+    state_revision INTEGER NOT NULL DEFAULT 1,
+    terminal_revision INTEGER NOT NULL DEFAULT 0,
+    outcome_reference_json TEXT,
+    outcome_fingerprint TEXT,
+    completion_event_id TEXT,
+    completion_enqueued_at REAL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    terminal_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS core_execution_attempts (
+    execution_attempt_id TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL REFERENCES core_executions(execution_id),
+    attempt_ordinal INTEGER NOT NULL,
+    runtime_epoch INTEGER NOT NULL,
+    owner_generation INTEGER NOT NULL,
+    agent_generation INTEGER NOT NULL,
+    lane TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    cancel_signal_at REAL,
+    cancel_ack_at REAL,
+    terminal_state TEXT,
+    error_category TEXT,
+    created_at REAL NOT NULL,
+    started_at REAL,
+    terminal_at REAL,
+    UNIQUE(execution_id, attempt_ordinal)
+);
+
+CREATE TABLE IF NOT EXISTS core_execution_commands (
+    command_key TEXT PRIMARY KEY,
+    runtime_domain_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL REFERENCES core_executions(execution_id),
+    command_kind TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    applied_at REAL,
+    UNIQUE(runtime_domain_id, request_id)
+);
+
+CREATE TABLE IF NOT EXISTS core_execution_events (
+    execution_id TEXT NOT NULL REFERENCES core_executions(execution_id),
+    sequence INTEGER NOT NULL,
+    event_id TEXT NOT NULL UNIQUE,
+    event_kind TEXT NOT NULL,
+    execution_attempt_id TEXT,
+    payload_json TEXT NOT NULL,
+    payload_fingerprint TEXT NOT NULL,
+    important INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    PRIMARY KEY(execution_id, sequence)
+);
+
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
@@ -873,6 +949,14 @@ CREATE INDEX IF NOT EXISTS idx_completion_events_origin_delivery
     ON completion_events(origin_session_id, origin_session_generation, delivery_state, created_at);
 CREATE INDEX IF NOT EXISTS idx_completion_events_claim_expiry
     ON completion_events(delivery_state, claim_expires_at);
+CREATE INDEX IF NOT EXISTS idx_core_executions_projection
+    ON core_executions(execution_phase, terminal_state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_core_executions_completion_reconcile
+    ON core_executions(terminal_state, completion_enqueued_at, terminal_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_core_attempts_one_active
+    ON core_execution_attempts(execution_id) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS idx_core_events_since
+    ON core_execution_events(execution_id, sequence);
 """
 
 # Indexes that reference columns added in later schema versions must be
@@ -5620,6 +5704,363 @@ class SessionDB:
             ).rowcount
 
         return int(self._execute_write(_do))
+
+    # ── Universal Core execution ledger ──
+
+    def core_get_execution(self, execution_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?", (execution_id,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def core_list_commands(self, execution_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM core_execution_commands WHERE execution_id=? "
+                "ORDER BY created_at, command_key",
+                (execution_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def core_list_events(
+        self, execution_id: str, *, since_sequence: int = 0, limit: int = 1000
+    ) -> List[Dict[str, Any]]:
+        capped = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM core_execution_events "
+                "WHERE execution_id=? AND sequence>? ORDER BY sequence LIMIT ?",
+                (execution_id, int(since_sequence), capped),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def core_admit_execution(
+        self,
+        execution: Dict[str, Any],
+        command: Dict[str, Any],
+        event: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Atomically admit one execution, its command receipt, and event 1."""
+
+        def _do(conn):
+            existing = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?",
+                (execution["execution_id"],),
+            ).fetchone()
+            if existing is not None:
+                existing_command = conn.execute(
+                    "SELECT * FROM core_execution_commands WHERE command_key=?",
+                    (command["command_key"],),
+                ).fetchone()
+                exact = (
+                    existing["admission_fingerprint"] == execution["admission_fingerprint"]
+                    and existing["responsibility_profile"] == execution["responsibility_profile"]
+                    and existing["seam"] == execution["seam"]
+                    and existing_command is not None
+                    and existing_command["execution_id"] == execution["execution_id"]
+                    and existing_command["command_kind"] == command["command_kind"]
+                    and existing_command["request_fingerprint"]
+                    == command["request_fingerprint"]
+                )
+                return {"status": "duplicate" if exact else "conflict", "row": dict(existing)}
+
+            conn.execute(
+                """INSERT INTO core_executions (
+                       execution_id, execution_class, runtime_domain_id, thread_key,
+                       parent_execution_id, child_invocation_id,
+                       admission_envelope_json, admission_fingerprint,
+                       responsibility_profile, seam, execution_phase, cancel_phase,
+                       terminal_state, current_attempt_id, next_attempt_ordinal,
+                       next_event_sequence, state_revision, terminal_revision,
+                       outcome_reference_json, outcome_fingerprint,
+                       completion_event_id, completion_enqueued_at,
+                       created_at, updated_at, terminal_at
+                   ) VALUES (
+                       :execution_id, :execution_class, :runtime_domain_id, :thread_key,
+                       :parent_execution_id, :child_invocation_id,
+                       :admission_envelope_json, :admission_fingerprint,
+                       :responsibility_profile, :seam, :execution_phase, :cancel_phase,
+                       :terminal_state, NULL, 1, 2, 1, :terminal_revision,
+                       :outcome_reference_json, :outcome_fingerprint,
+                       NULL, NULL, :created_at, :updated_at, :terminal_at
+                   )""",
+                execution,
+            )
+            conn.execute(
+                """INSERT INTO core_execution_commands (
+                       command_key, runtime_domain_id, request_id, execution_id,
+                       command_kind, request_fingerprint, disposition, result_json,
+                       created_at, applied_at
+                   ) VALUES (
+                       :command_key, :runtime_domain_id, :request_id, :execution_id,
+                       :command_kind, :request_fingerprint, :disposition, :result_json,
+                       :created_at, :applied_at
+                   )""",
+                command,
+            )
+            conn.execute(
+                """INSERT INTO core_execution_events (
+                       execution_id, sequence, event_id, event_kind,
+                       execution_attempt_id, payload_json, payload_fingerprint,
+                       important, created_at
+                   ) VALUES (
+                       :execution_id, 1, :event_id, :event_kind,
+                       :execution_attempt_id, :payload_json, :payload_fingerprint,
+                       :important, :created_at
+                   )""",
+                event,
+            )
+            row = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?",
+                (execution["execution_id"],),
+            ).fetchone()
+            return {"status": "inserted", "row": dict(row)}
+
+        return self._execute_write(_do)
+
+    def core_apply_execution_state(
+        self,
+        execution_id: str,
+        *,
+        expected_state_revision: int,
+        state: Dict[str, Any],
+        event: Dict[str, Any],
+        command: Optional[Dict[str, Any]] = None,
+        inject_failure: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically persist one reducer result, receipt, and ordered event."""
+
+        def _do(conn):
+            if command is not None:
+                existing_command = conn.execute(
+                    "SELECT * FROM core_execution_commands WHERE command_key=?",
+                    (command["command_key"],),
+                ).fetchone()
+                if existing_command is not None:
+                    exact = (
+                        existing_command["execution_id"] == execution_id
+                        and existing_command["command_kind"] == command["command_kind"]
+                        and existing_command["request_fingerprint"]
+                        == command["request_fingerprint"]
+                    )
+                    return {"status": "duplicate" if exact else "conflict"}
+
+            existing_event = conn.execute(
+                "SELECT payload_fingerprint FROM core_execution_events WHERE event_id=?",
+                (event["event_id"],),
+            ).fetchone()
+            if existing_event is not None:
+                exact = existing_event["payload_fingerprint"] == event["payload_fingerprint"]
+                return {"status": "duplicate" if exact else "conflict"}
+
+            current = conn.execute(
+                "SELECT state_revision, next_event_sequence FROM core_executions "
+                "WHERE execution_id=?",
+                (execution_id,),
+            ).fetchone()
+            if current is None:
+                return {"status": "not_found"}
+            if current["state_revision"] != expected_state_revision:
+                return {"status": "stale_revision"}
+            sequence = current["next_event_sequence"]
+            changed = conn.execute(
+                """UPDATE core_executions SET
+                       execution_phase=:execution_phase,
+                       cancel_phase=:cancel_phase,
+                       terminal_state=:terminal_state,
+                       terminal_revision=:terminal_revision,
+                       outcome_reference_json=:outcome_reference_json,
+                       outcome_fingerprint=:outcome_fingerprint,
+                       terminal_at=:terminal_at,
+                       updated_at=:updated_at,
+                       next_event_sequence=:next_event_sequence,
+                       state_revision=:next_state_revision
+                   WHERE execution_id=:execution_id
+                     AND state_revision=:expected_state_revision""",
+                {
+                    **state,
+                    "execution_id": execution_id,
+                    "next_event_sequence": sequence + 1,
+                    "next_state_revision": expected_state_revision + 1,
+                    "expected_state_revision": expected_state_revision,
+                },
+            ).rowcount
+            if changed != 1:
+                return {"status": "stale_revision"}
+            if command is not None:
+                conn.execute(
+                    """INSERT INTO core_execution_commands (
+                           command_key, runtime_domain_id, request_id, execution_id,
+                           command_kind, request_fingerprint, disposition, result_json,
+                           created_at, applied_at
+                       ) VALUES (
+                           :command_key, :runtime_domain_id, :request_id, :execution_id,
+                           :command_kind, :request_fingerprint, :disposition, :result_json,
+                           :created_at, :applied_at
+                       )""",
+                    command,
+                )
+            conn.execute(
+                """INSERT INTO core_execution_events (
+                       execution_id, sequence, event_id, event_kind,
+                       execution_attempt_id, payload_json, payload_fingerprint,
+                       important, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    execution_id,
+                    sequence,
+                    event["event_id"],
+                    event["event_kind"],
+                    event.get("execution_attempt_id"),
+                    event["payload_json"],
+                    event["payload_fingerprint"],
+                    event["important"],
+                    event["created_at"],
+                ),
+            )
+            if state["terminal_state"] is not None and event.get(
+                "execution_attempt_id"
+            ):
+                conn.execute(
+                    """UPDATE core_execution_attempts
+                       SET active=0, phase='terminal', terminal_state=?, terminal_at=?
+                       WHERE execution_id=? AND execution_attempt_id=? AND active=1""",
+                    (
+                        state["terminal_state"],
+                        state["terminal_at"],
+                        execution_id,
+                        event["execution_attempt_id"],
+                    ),
+                )
+            if inject_failure:
+                raise RuntimeError("injected Core ledger failure")
+            return {"status": "applied", "sequence": sequence}
+
+        return self._execute_write(_do)
+
+    def core_allocate_attempt(
+        self,
+        execution_id: str,
+        attempt: Dict[str, Any],
+        event: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Allocate one active fenced attempt for an execution."""
+
+        def _do(conn):
+            execution = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?", (execution_id,)
+            ).fetchone()
+            if execution is None:
+                return {"status": "not_found"}
+            existing = conn.execute(
+                "SELECT * FROM core_execution_attempts WHERE execution_attempt_id=?",
+                (attempt["execution_attempt_id"],),
+            ).fetchone()
+            if existing is not None:
+                exact = all(existing[key] == attempt[key] for key in (
+                    "execution_id", "runtime_epoch", "owner_generation",
+                    "agent_generation", "lane", "worker_id"
+                ))
+                return {"status": "duplicate" if exact else "conflict", "row": dict(existing)}
+            active = conn.execute(
+                "SELECT execution_attempt_id FROM core_execution_attempts "
+                "WHERE execution_id=? AND active=1",
+                (execution_id,),
+            ).fetchone()
+            if active is not None:
+                return {"status": "active_exists"}
+            ordinal = execution["next_attempt_ordinal"]
+            values = {**attempt, "attempt_ordinal": ordinal}
+            conn.execute(
+                """INSERT INTO core_execution_attempts (
+                       execution_attempt_id, execution_id, attempt_ordinal,
+                       runtime_epoch, owner_generation, agent_generation,
+                       lane, worker_id, phase, active, created_at
+                   ) VALUES (
+                       :execution_attempt_id, :execution_id, :attempt_ordinal,
+                       :runtime_epoch, :owner_generation, :agent_generation,
+                       :lane, :worker_id, :phase, 1, :created_at
+                   )""",
+                values,
+            )
+            sequence = execution["next_event_sequence"]
+            conn.execute(
+                "UPDATE core_executions SET current_attempt_id=?, "
+                "next_attempt_ordinal=?, next_event_sequence=?, updated_at=?, "
+                "state_revision=state_revision+1 WHERE execution_id=?",
+                (
+                    attempt["execution_attempt_id"],
+                    ordinal + 1,
+                    sequence + 1,
+                    attempt["created_at"],
+                    execution_id,
+                ),
+            )
+            conn.execute(
+                """INSERT INTO core_execution_events (
+                       execution_id, sequence, event_id, event_kind,
+                       execution_attempt_id, payload_json, payload_fingerprint,
+                       important, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    execution_id,
+                    sequence,
+                    event["event_id"],
+                    event["event_kind"],
+                    event["execution_attempt_id"],
+                    event["payload_json"],
+                    event["payload_fingerprint"],
+                    event["important"],
+                    event["created_at"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM core_execution_attempts WHERE execution_attempt_id=?",
+                (attempt["execution_attempt_id"],),
+            ).fetchone()
+            return {"status": "inserted", "row": dict(row)}
+
+        return self._execute_write(_do)
+
+    def core_mark_completion_enqueued(
+        self,
+        execution_id: str,
+        *,
+        terminal_revision: int,
+        completion_event_id: str,
+        enqueued_at: float,
+    ) -> str:
+        def _do(conn):
+            row = conn.execute(
+                "SELECT terminal_state, terminal_revision, completion_event_id "
+                "FROM core_executions WHERE execution_id=?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if row["terminal_state"] is None or row["terminal_revision"] != terminal_revision:
+                return "conflict"
+            if row["completion_event_id"] is not None:
+                return "duplicate" if row["completion_event_id"] == completion_event_id else "conflict"
+            conn.execute(
+                "UPDATE core_executions SET completion_event_id=?, "
+                "completion_enqueued_at=?, updated_at=? WHERE execution_id=?",
+                (completion_event_id, enqueued_at, enqueued_at, execution_id),
+            )
+            return "applied"
+
+        return str(self._execute_write(_do))
+
+    def core_list_terminal_without_completion(self, limit: int = 100) -> List[Dict[str, Any]]:
+        capped = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM core_executions WHERE terminal_state IS NOT NULL "
+                "AND completion_enqueued_at IS NULL ORDER BY terminal_at, execution_id LIMIT ?",
+                (capped,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     # ── Shared durable background completion ledger ──
 

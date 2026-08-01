@@ -1,0 +1,589 @@
+"""Typed, fail-closed facade over the durable Core execution ledger."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any
+
+from agent.core_contracts import (
+    AgentGeneration,
+    CapabilityManifestRevision,
+    ChildInvocationId,
+    CommandKey,
+    ContractConflict,
+    CredentialGrantId,
+    CredentialGrantRevision,
+    EXECUTION_ENVELOPE_SCHEMA_VERSION,
+    ExecutionAdmissionEnvelope,
+    ExecutionAttemptId,
+    ExecutionClass,
+    ExecutionFence,
+    ExecutionId,
+    ExecutionProfileRevision,
+    OwnerGeneration,
+    RequestId,
+    ResourceBindingRevision,
+    RuntimeDomainId,
+    RuntimeEpoch,
+    ThreadKey,
+    canonical_json_bytes,
+    sha256_bytes,
+)
+from hermes_state import SessionDB
+
+from .models import (
+    CancelPhase,
+    CommandKind,
+    CommandReceipt,
+    CoreCommand,
+    ExecutionPhase,
+    ExecutionProjection,
+    ExecutionState,
+    ObservationReceipt,
+    TerminalOutcome,
+    TerminalState,
+    WorkerObservation,
+)
+from .reducer import (
+    IllegalTransition,
+    StaleObservation,
+    admit_execution,
+    apply_command,
+    apply_observation,
+    project_execution,
+)
+
+
+class RepositoryError(RuntimeError):
+    """Base class for fail-closed Core repository failures."""
+
+
+class RepositoryConflict(RepositoryError):
+    """A stable identity was reused with conflicting immutable content."""
+
+
+class RepositoryNotFound(RepositoryError):
+    """The requested execution does not exist."""
+
+
+class StaleAttemptFence(RepositoryError):
+    """A worker observation does not match the active durable attempt fence."""
+
+
+class TerminalImmutable(RepositoryError):
+    """A terminal execution cannot be mutated."""
+
+
+class RepositoryInjectedFailure(RepositoryError):
+    """A test-only failure was injected inside the transaction."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReadOnlyOpenResult:
+    status: str
+    repository: CoreExecutionRepository | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DurableAttempt:
+    execution_attempt_id: ExecutionAttemptId
+    execution_id: ExecutionId
+    attempt_ordinal: int
+    fence: ExecutionFence
+    lane: str
+    worker_id: str
+    phase: str
+    active: bool
+
+
+def _json_text(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _metadata(value: Any) -> tuple[tuple[str, str], ...]:
+    return tuple((str(item[0]), str(item[1])) for item in value or ())
+
+
+def _wrapped_value(value: Any) -> Any:
+    """Unwrap canonical scalar dataclasses such as RuntimeEpoch."""
+    if isinstance(value, dict) and set(value) == {"value"}:
+        return value["value"]
+    return value
+
+
+def _decode_envelope(text: str) -> ExecutionAdmissionEnvelope:
+    value = json.loads(text)
+    fence = value["execution_fence"]
+    profile = value["execution_profile_revision"]
+    resources = value["resource_binding_revision"]
+    capabilities = value["capability_manifest_revision"]
+    credentials = value["credential_grant_revision"]
+    runtime_domain = value.get("runtime_domain_id")
+    thread_key = value.get("thread_key")
+    parent = value.get("parent_execution_id")
+    child = value.get("child_invocation_id")
+    return ExecutionAdmissionEnvelope(
+        schema_version=value.get("schema_version", EXECUTION_ENVELOPE_SCHEMA_VERSION),
+        execution_class=ExecutionClass(value["execution_class"]),
+        runtime_domain_id=None if runtime_domain is None else RuntimeDomainId(runtime_domain),
+        execution_id=ExecutionId(value["execution_id"]),
+        request_id=RequestId(value["request_id"]),
+        thread_key=None if thread_key is None else ThreadKey(thread_key),
+        parent_execution_id=None if parent is None else ExecutionId(parent),
+        child_invocation_id=None if child is None else ChildInvocationId(child),
+        execution_fence=ExecutionFence(
+            ExecutionAttemptId(_wrapped_value(fence["execution_attempt_id"])),
+            RuntimeEpoch(_wrapped_value(fence["runtime_epoch"])),
+            OwnerGeneration(_wrapped_value(fence["owner_generation"])),
+            AgentGeneration(_wrapped_value(fence["agent_generation"])),
+        ),
+        execution_profile_revision=ExecutionProfileRevision(
+            profile["profile_id"],
+            profile["revision"],
+            profile["digest"],
+            _metadata(profile.get("metadata")),
+        ),
+        resource_binding_revision=ResourceBindingRevision(
+            resources["resource_binding_id"],
+            resources["revision"],
+            resources["digest"],
+            _metadata(resources.get("metadata")),
+        ),
+        capability_manifest_revision=CapabilityManifestRevision(
+            capabilities["capability_manifest_id"],
+            capabilities["revision"],
+            capabilities["digest"],
+            _metadata(capabilities.get("metadata")),
+        ),
+        credential_grant_revision=CredentialGrantRevision(
+            CredentialGrantId(credentials["credential_grant_id"]),
+            credentials["revision"],
+            credentials["digest"],
+            _metadata(credentials.get("metadata")),
+        ),
+        payload_fingerprint=value["payload_fingerprint"],
+    )
+
+
+def _outcome_to_value(outcome: TerminalOutcome | None) -> dict[str, Any] | None:
+    if outcome is None:
+        return None
+    return {
+        "terminal_state": outcome.terminal_state.value,
+        "summary": outcome.summary,
+        "verification": list(outcome.verification),
+        "blockers": list(outcome.blockers),
+        "limitations": list(outcome.limitations),
+        "decisions": list(outcome.decisions),
+        "artifact_handles": list(outcome.artifact_handles),
+    }
+
+
+def _decode_outcome(text: str | None) -> TerminalOutcome | None:
+    if text is None:
+        return None
+    value = json.loads(text)
+    return TerminalOutcome(
+        terminal_state=TerminalState(value["terminal_state"]),
+        summary=value["summary"],
+        verification=tuple(value.get("verification", ())),
+        blockers=tuple(value.get("blockers", ())),
+        limitations=tuple(value.get("limitations", ())),
+        decisions=tuple(value.get("decisions", ())),
+        artifact_handles=tuple(value.get("artifact_handles", ())),
+    )
+
+
+def _command_key_text(command: CoreCommand) -> str:
+    return canonical_json_bytes(command.command_key).decode("utf-8")
+
+
+class CoreExecutionRepository:
+    """Typed repository API; callers never issue Core ledger SQL directly."""
+
+    _MAX_CAS_RETRIES = 8
+
+    def __init__(self, db: SessionDB):
+        if type(db) is not SessionDB:
+            raise TypeError("db must be an exact SessionDB")
+        self._db = db
+
+    @classmethod
+    def open_read_only(cls, db_path: Path | str) -> ReadOnlyOpenResult:
+        path = Path(db_path)
+        if not path.exists():
+            return ReadOnlyOpenResult("unavailable", detail="database does not exist")
+        try:
+            db = SessionDB(db_path=path, read_only=True)
+            table = db._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_executions'"
+            ).fetchone()
+            if table is None:
+                db.close()
+                return ReadOnlyOpenResult("schema_missing")
+            return ReadOnlyOpenResult("ok", cls(db))
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            status = "locked" if "locked" in message or "busy" in message else "unavailable"
+            return ReadOnlyOpenResult(status, detail=str(exc))
+        except sqlite3.DatabaseError as exc:
+            return ReadOnlyOpenResult("corrupt", detail=str(exc))
+        except OSError as exc:
+            return ReadOnlyOpenResult("unavailable", detail=str(exc))
+
+    def close(self) -> None:
+        self._db.close()
+
+    @staticmethod
+    def _command_row(command: CoreCommand, now: float) -> dict[str, Any]:
+        return {
+            "command_key": _command_key_text(command),
+            "runtime_domain_id": str(command.command_key.runtime_domain_id),
+            "request_id": str(command.command_key.request_id),
+            "execution_id": str(command.execution_id),
+            "command_kind": command.kind.value,
+            "request_fingerprint": command.request_fingerprint,
+            "disposition": "applied",
+            "result_json": "{}",
+            "created_at": now,
+            "applied_at": now,
+        }
+
+    @staticmethod
+    def _event_row(
+        execution_id: ExecutionId,
+        *,
+        event_id: str,
+        event_kind: str,
+        payload: dict[str, Any],
+        payload_fingerprint: str,
+        attempt_id: str | None,
+        now: float,
+    ) -> dict[str, Any]:
+        return {
+            "execution_id": str(execution_id),
+            "event_id": event_id,
+            "event_kind": event_kind,
+            "execution_attempt_id": attempt_id,
+            "payload_json": _json_text(payload),
+            "payload_fingerprint": payload_fingerprint,
+            "important": 1,
+            "created_at": now,
+        }
+
+    def admit(
+        self,
+        envelope: ExecutionAdmissionEnvelope,
+        command: CoreCommand,
+        *,
+        responsibility_profile: str = "default",
+        seam: str = "unspecified",
+    ) -> ExecutionProjection:
+        state = admit_execution(envelope, command)
+        now = time.time()
+        envelope_json = canonical_json_bytes(envelope).decode("utf-8")
+        envelope_fingerprint = sha256_bytes(envelope_json.encode("utf-8"))
+        execution = {
+            "execution_id": str(envelope.execution_id),
+            "execution_class": envelope.execution_class.value,
+            "runtime_domain_id": None
+            if envelope.runtime_domain_id is None
+            else str(envelope.runtime_domain_id),
+            "thread_key": None if envelope.thread_key is None else str(envelope.thread_key),
+            "parent_execution_id": None
+            if envelope.parent_execution_id is None
+            else str(envelope.parent_execution_id),
+            "child_invocation_id": None
+            if envelope.child_invocation_id is None
+            else str(envelope.child_invocation_id),
+            "admission_envelope_json": envelope_json,
+            "admission_fingerprint": envelope_fingerprint,
+            "responsibility_profile": responsibility_profile,
+            "seam": seam,
+            "execution_phase": state.execution_phase.value,
+            "cancel_phase": state.cancel_phase.value,
+            "terminal_state": None,
+            "terminal_revision": 0,
+            "outcome_reference_json": None,
+            "outcome_fingerprint": None,
+            "created_at": now,
+            "updated_at": now,
+            "terminal_at": None,
+        }
+        event = self._event_row(
+            envelope.execution_id,
+            event_id=f"command:{command.fingerprint()}",
+            event_kind="command:admit",
+            payload={"command_key": _command_key_text(command)},
+            payload_fingerprint=command.fingerprint(),
+            attempt_id=None,
+            now=now,
+        )
+        result = self._db.core_admit_execution(
+            execution, self._command_row(command, now), event
+        )
+        if result["status"] == "conflict":
+            raise RepositoryConflict("execution admission conflicts with durable truth")
+        return self._projection_from_row(result["row"])
+
+    def _state_from_row(self, row: dict[str, Any]) -> ExecutionState:
+        commands = self._db.core_list_commands(row["execution_id"])
+        command_receipts = tuple(
+            CommandReceipt(
+                command_key=CommandKey(
+                    RuntimeDomainId(item["runtime_domain_id"]),
+                    RequestId(item["request_id"]),
+                ),
+                kind=CommandKind(item["command_kind"]),
+                request_fingerprint=item["request_fingerprint"],
+            )
+            for item in commands
+        )
+        observations: list[ObservationReceipt] = []
+        for event in self._db.core_list_events(row["execution_id"]):
+            if not event["event_kind"].startswith("observation:"):
+                continue
+            payload = json.loads(event["payload_json"])
+            observations.append(
+                ObservationReceipt(
+                    observation_id=RequestId(payload["observation_id"]),
+                    observation_fingerprint=event["payload_fingerprint"],
+                )
+            )
+        terminal_state = (
+            None if row["terminal_state"] is None else TerminalState(row["terminal_state"])
+        )
+        return ExecutionState(
+            envelope=_decode_envelope(row["admission_envelope_json"]),
+            execution_phase=ExecutionPhase(row["execution_phase"]),
+            cancel_phase=CancelPhase(row["cancel_phase"]),
+            terminal_state=terminal_state,
+            terminal_revision=row["terminal_revision"],
+            outcome=_decode_outcome(row["outcome_reference_json"]),
+            command_receipts=command_receipts,
+            observation_receipts=tuple(observations),
+        )
+
+    def _projection_from_row(self, row: dict[str, Any]) -> ExecutionProjection:
+        state = self._state_from_row(row)
+        return project_execution(
+            state, latest_event_sequence=max(0, row["next_event_sequence"] - 1)
+        )
+
+    def query(self, execution_id: ExecutionId) -> ExecutionProjection | None:
+        row = self._db.core_get_execution(str(execution_id))
+        return None if row is None else self._projection_from_row(row)
+
+    def events(
+        self, execution_id: ExecutionId, *, since_sequence: int = 0, limit: int = 1000
+    ) -> list[dict[str, Any]]:
+        return self._db.core_list_events(
+            str(execution_id), since_sequence=since_sequence, limit=limit
+        )
+
+    def apply_command(
+        self, command: CoreCommand, *, inject_failure: bool = False
+    ) -> ExecutionProjection:
+        for _ in range(self._MAX_CAS_RETRIES):
+            row = self._db.core_get_execution(str(command.execution_id))
+            if row is None:
+                raise RepositoryNotFound(str(command.execution_id))
+            state = self._state_from_row(row)
+            try:
+                updated = apply_command(state, command)
+            except (IllegalTransition, ContractConflict) as exc:
+                if state.execution_phase is ExecutionPhase.TERMINAL:
+                    raise TerminalImmutable("terminal execution is immutable") from exc
+                raise RepositoryConflict(str(exc)) from exc
+            now = time.time()
+            try:
+                result = self._db.core_apply_execution_state(
+                    str(command.execution_id),
+                    expected_state_revision=row["state_revision"],
+                    state=self._state_values(updated, now),
+                    command=self._command_row(command, now),
+                    event=self._event_row(
+                        command.execution_id,
+                        event_id=f"command:{command.fingerprint()}",
+                        event_kind=f"command:{command.kind.value}",
+                        payload={"command_key": _command_key_text(command)},
+                        payload_fingerprint=command.fingerprint(),
+                        attempt_id=row["current_attempt_id"],
+                        now=now,
+                    ),
+                    inject_failure=inject_failure,
+                )
+            except RuntimeError as exc:
+                if inject_failure and str(exc) == "injected Core ledger failure":
+                    raise RepositoryInjectedFailure(str(exc)) from exc
+                raise
+            status = result["status"]
+            if status == "stale_revision":
+                continue
+            if status == "conflict":
+                raise RepositoryConflict("command identity conflicts with durable truth")
+            if status == "not_found":
+                raise RepositoryNotFound(str(command.execution_id))
+            latest = self.query(command.execution_id)
+            if latest is None:
+                raise RepositoryNotFound(str(command.execution_id))
+            return latest
+        raise RepositoryConflict("execution changed too frequently to apply command")
+
+    def allocate_attempt(
+        self,
+        execution_id: ExecutionId,
+        fence: ExecutionFence,
+        *,
+        lane: str,
+        worker_id: str,
+    ) -> DurableAttempt:
+        projection = self.query(execution_id)
+        if projection is None:
+            raise RepositoryNotFound(str(execution_id))
+        if projection.execution_phase is ExecutionPhase.TERMINAL:
+            raise TerminalImmutable("terminal execution cannot allocate an attempt")
+        if fence != projection.envelope.execution_fence:
+            raise StaleAttemptFence("attempt fence does not match admitted execution")
+        now = time.time()
+        fence_fingerprint = sha256_bytes(canonical_json_bytes(fence))
+        result = self._db.core_allocate_attempt(
+            str(execution_id),
+            {
+                "execution_attempt_id": str(fence.execution_attempt_id),
+                "execution_id": str(execution_id),
+                "runtime_epoch": fence.runtime_epoch.value,
+                "owner_generation": fence.owner_generation.value,
+                "agent_generation": fence.agent_generation.value,
+                "lane": lane,
+                "worker_id": worker_id,
+                "phase": "allocated",
+                "created_at": now,
+            },
+            self._event_row(
+                execution_id,
+                event_id=f"attempt:{execution_id}:{fence.execution_attempt_id}",
+                event_kind="attempt:allocated",
+                payload={"execution_attempt_id": str(fence.execution_attempt_id)},
+                payload_fingerprint=fence_fingerprint,
+                attempt_id=str(fence.execution_attempt_id),
+                now=now,
+            ),
+        )
+        if result["status"] == "not_found":
+            raise RepositoryNotFound(str(execution_id))
+        if result["status"] in {"conflict", "active_exists"}:
+            raise RepositoryConflict("execution already has a different active attempt")
+        row = result["row"]
+        durable_fence = ExecutionFence(
+            ExecutionAttemptId(row["execution_attempt_id"]),
+            RuntimeEpoch(row["runtime_epoch"]),
+            OwnerGeneration(row["owner_generation"]),
+            AgentGeneration(row["agent_generation"]),
+        )
+        return DurableAttempt(
+            execution_attempt_id=durable_fence.execution_attempt_id,
+            execution_id=ExecutionId(row["execution_id"]),
+            attempt_ordinal=row["attempt_ordinal"],
+            fence=durable_fence,
+            lane=row["lane"],
+            worker_id=row["worker_id"],
+            phase=row["phase"],
+            active=bool(row["active"]),
+        )
+
+    def apply_observation(self, observation: WorkerObservation) -> ExecutionProjection:
+        for _ in range(self._MAX_CAS_RETRIES):
+            row = self._db.core_get_execution(str(observation.execution_id))
+            if row is None:
+                raise RepositoryNotFound(str(observation.execution_id))
+            if row["current_attempt_id"] != str(observation.fence.execution_attempt_id):
+                raise StaleAttemptFence("worker observation attempt is stale")
+            state = self._state_from_row(row)
+            try:
+                updated = apply_observation(state, observation)
+            except StaleObservation as exc:
+                raise StaleAttemptFence(str(exc)) from exc
+            except IllegalTransition as exc:
+                if state.execution_phase is ExecutionPhase.TERMINAL:
+                    raise TerminalImmutable("terminal execution is immutable") from exc
+                raise RepositoryConflict(str(exc)) from exc
+            now = time.time()
+            result = self._db.core_apply_execution_state(
+                str(observation.execution_id),
+                expected_state_revision=row["state_revision"],
+                state=self._state_values(updated, now),
+                event=self._event_row(
+                    observation.execution_id,
+                    event_id=(
+                        f"observation:{observation.execution_id}:"
+                        f"{observation.observation_id}"
+                    ),
+                    event_kind=f"observation:{observation.kind.value}",
+                    payload={"observation_id": str(observation.observation_id)},
+                    payload_fingerprint=observation.fingerprint(),
+                    attempt_id=str(observation.fence.execution_attempt_id),
+                    now=now,
+                ),
+            )
+            status = result["status"]
+            if status == "stale_revision":
+                continue
+            if status == "conflict":
+                raise RepositoryConflict("observation identity conflicts with durable truth")
+            latest = self.query(observation.execution_id)
+            if latest is None:
+                raise RepositoryNotFound(str(observation.execution_id))
+            return latest
+        raise RepositoryConflict("execution changed too frequently to apply observation")
+
+    @staticmethod
+    def _state_values(state: ExecutionState, now: float) -> dict[str, Any]:
+        outcome_value = _outcome_to_value(state.outcome)
+        outcome_json = None if outcome_value is None else _json_text(outcome_value)
+        return {
+            "execution_phase": state.execution_phase.value,
+            "cancel_phase": state.cancel_phase.value,
+            "terminal_state": None
+            if state.terminal_state is None
+            else state.terminal_state.value,
+            "terminal_revision": state.terminal_revision,
+            "outcome_reference_json": outcome_json,
+            "outcome_fingerprint": None
+            if state.outcome is None
+            else state.outcome.fingerprint(),
+            "terminal_at": now
+            if state.execution_phase is ExecutionPhase.TERMINAL
+            else None,
+            "updated_at": now,
+        }
+
+    def mark_completion_enqueued(
+        self,
+        execution_id: ExecutionId,
+        *,
+        terminal_revision: int,
+        completion_event_id: str,
+    ) -> bool:
+        result = self._db.core_mark_completion_enqueued(
+            str(execution_id),
+            terminal_revision=terminal_revision,
+            completion_event_id=completion_event_id,
+            enqueued_at=time.time(),
+        )
+        if result == "conflict":
+            raise RepositoryConflict("completion marker conflicts with durable terminal truth")
+        if result == "not_found":
+            raise RepositoryNotFound(str(execution_id))
+        return result in {"applied", "duplicate"}
+
+    def list_terminal_without_completion(self, limit: int = 100) -> list[ExecutionProjection]:
+        return [
+            self._projection_from_row(row)
+            for row in self._db.core_list_terminal_without_completion(limit)
+        ]
