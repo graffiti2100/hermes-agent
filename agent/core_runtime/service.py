@@ -822,7 +822,11 @@ class CoreExecutionService:
                     f"Core owner retirement failed: {type(exc).__name__}"
                 )
                 with self._lifecycle_lock:
-                    if self._stop_retirement_failure is None:
+                    if (
+                        self._lifecycle_state is _LifecycleState.STOPPING
+                        and self._stop_future is stop_future
+                        and self._stop_retirement_failure is None
+                    ):
                         self._stop_retirement_failure = failure
                 raise failure from exc
             finally:

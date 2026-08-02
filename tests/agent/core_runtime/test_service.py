@@ -1384,3 +1384,113 @@ def test_pending_stop_drain_does_not_complete_shared_future(tmp_path):
     finally:
         shared.set_exception(ServiceControlFailed("test cleanup"))
         db.close()
+
+
+@pytest.mark.parametrize("release_during_new_stop", [False, True])
+def test_stale_stop_leader_cannot_poison_new_generation(
+    tmp_path, monkeypatch, release_during_new_stop
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    core = CoreExecutionService(CoreExecutionRepository(db))
+    core.start()
+    old_lanes = core._lanes
+    assert old_lanes is not None
+    original_interrupt = core._interrupt_unreturned_workers
+    original_old_shutdown = old_lanes.shutdown
+    old_leader_entered = Event()
+    release_old_leader = Event()
+    old_errors: list[BaseException] = []
+    interruption_calls = 0
+
+    def fail_first_interruption_only():
+        nonlocal interruption_calls
+        interruption_calls += 1
+        if interruption_calls == 1:
+            raise RuntimeError("injected old-generation interruption failure")
+        return original_interrupt()
+
+    def delayed_old_shutdown(*, drain, timeout, _deadline=None):
+        if current_thread().name == "old-stop-leader":
+            old_leader_entered.set()
+            release_old_leader.wait(2)
+            raise RuntimeError("injected delayed old leader failure")
+        return original_old_shutdown(
+            drain=drain, timeout=timeout, _deadline=_deadline
+        )
+
+    monkeypatch.setattr(
+        core, "_interrupt_unreturned_workers", fail_first_interruption_only
+    )
+    monkeypatch.setattr(old_lanes, "shutdown", delayed_old_shutdown)
+
+    def stop_old_generation():
+        try:
+            core.stop(drain=False, timeout=2)
+        except BaseException as exc:
+            old_errors.append(exc)
+
+    old_stopper = Thread(target=stop_old_generation, name="old-stop-leader")
+    old_stopper.start()
+    assert old_leader_entered.wait(1)
+    deadline = time.monotonic() + 1
+    while core._lifecycle_state.value != "stopped" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert core._lifecycle_state.value == "stopped"
+    assert old_stopper.is_alive()
+
+    core.start()
+    assert core._call(lambda: "fresh-generation") == "fresh-generation"
+    new_lanes = core._lanes
+    assert new_lanes is not None
+    new_errors: list[BaseException] = []
+    release_new_leader = Event()
+    new_leader_entered = Event()
+    original_new_shutdown = new_lanes.shutdown
+
+    if release_during_new_stop:
+        def delayed_new_shutdown(*, drain, timeout, _deadline=None):
+            if current_thread().name == "new-stop-leader":
+                new_leader_entered.set()
+                release_new_leader.wait(2)
+            return original_new_shutdown(
+                drain=drain, timeout=timeout, _deadline=_deadline
+            )
+
+        monkeypatch.setattr(new_lanes, "shutdown", delayed_new_shutdown)
+
+        def stop_new_generation():
+            try:
+                core.stop(drain=False, timeout=2)
+            except BaseException as exc:
+                new_errors.append(exc)
+
+        new_stopper = Thread(target=stop_new_generation, name="new-stop-leader")
+        new_stopper.start()
+        assert new_leader_entered.wait(1)
+        assert core._lifecycle_state.value == "stopping"
+    else:
+        new_stopper = None
+
+    try:
+        release_old_leader.set()
+        old_stopper.join(1)
+        assert not old_stopper.is_alive()
+        assert len(old_errors) == 1
+        assert isinstance(old_errors[0], ServiceControlFailed)
+        assert core._stop_retirement_failure is None
+
+        if new_stopper is None:
+            core.stop(drain=False, timeout=1)
+        else:
+            release_new_leader.set()
+            new_stopper.join(2)
+            assert not new_stopper.is_alive()
+            assert new_errors == []
+        assert core._lifecycle_state.value == "stopped"
+    finally:
+        release_old_leader.set()
+        release_new_leader.set()
+        old_stopper.join(1)
+        if new_stopper is not None:
+            new_stopper.join(1)
+        db.close()
