@@ -12,6 +12,8 @@ This document describes local repository behavior only. A passing test suite, lo
 
 Workers are adapters, not authorities. They receive an immutable `WorkerContext` and return typed `WorkerObservation` values through the Core observation sink. They do not receive a repository, parent transcript writer, completion manager, or execution registry. Existing creators continue to own their legacy behavior because none imports or calls `agent.core_runtime` in Wave 2.
 
+Service ownership has an explicit `STOPPED → RUNNING → STOPPING → STOPPED` lifecycle. The lifecycle lock linearizes call acceptance and physical FIFO insertion with the single stop request: an accepted call is ahead of that request, while calls arriving after shutdown starts receive a typed rejection. Concurrent stop callers share one completion future and one stop request. One deadline covers lane/signal shutdown and control completion; timeout returns boundedly while the service remains `STOPPING`, and restart is rejected until the original control owner actually exits. The control-loop finalizer fails any pending futures, restores ordinary permits exactly once, records a bounded typed service-health disposition for unexpected callback/fallback/cleanup/control failures, and only then permits restart.
+
 ## Lifecycle and truth model
 
 Runtime truth keeps three independent dimensions:
@@ -32,7 +34,7 @@ Wave 2 uses bounded in-process thread lanes because the characterized work is pr
 | `maintenance` | 1 | 2 | bounded maintenance work |
 | `external_io` | 2 | 4 | registered first-party/external compatibility adapters |
 
-Limits are code defaults and test-overridable; Wave 2 adds no configuration key. Admission reserves lane capacity before durable admission, preventing an unbounded backlog. Cancel signaling uses a separately bounded lane. Ordinary callers cannot consume the control ingress reserved from the bounded active-worker/cancel-producer count plus shutdown. Internal delivery may block a bounded producer until the single FIFO advances; additional ordinary calls continue to fail fast. A blocked worker cannot block admission on another worker lane, and ordinary control saturation cannot reject lifecycle, terminal, cancellation, cleanup, or shutdown ingress. Bounded shutdown never claims a worker thread was killed; unresolved active work is persisted as `interrupted`.
+Limits are code defaults and test-overridable; Wave 2 adds no configuration key. Admission reserves lane capacity before durable admission, preventing an unbounded backlog. Cancel signaling uses a separately bounded lane. Ordinary callers cannot consume the control ingress reserved from the bounded active-worker/cancel-producer count plus shutdown. Internal insertion uses that bounded reserve and fails with typed service-health disposition if the producer-bound invariant is exhausted; it never performs an unbounded queue wait. Additional ordinary calls continue to fail fast. A blocked worker cannot block admission on another worker lane, and ordinary control saturation cannot reject lifecycle, terminal, cancellation, cleanup, or shutdown ingress. Bounded shutdown never claims a worker thread was killed; unresolved active work is persisted as `interrupted`.
 
 ## Durable repository and schema
 

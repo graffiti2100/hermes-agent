@@ -177,8 +177,41 @@ manifest validator / protected zero-diff: pass
 
 The two delegated leaf runs reached their 600-second execution limit without summaries or commits. Foreground readback found only allowlisted changes, independently inspected the diffs, ran focused tests, corrected one deterministic cancel-test ordering race, and created separate B2 and B3 local commits before controlled integration. No agent self-report was accepted as proof.
 
+## Pro Issue #29 shutdown-lifecycle remediation
+
+The compliant GPT-5.6 Pro review in GitHub Issue #29 confirmed B1, B2, and the original B3 saturation attack closed, but returned `FAIL_WAVE2_BLOCKERS` for B3-R1: `_call()` checked `_running` outside the physical insertion boundary, `stop(timeout=...)` began its deadline after an unbounded internal future wait, and concurrent stop/restart had no single-owner lifecycle.
+
+Both primary chains were reproduced deterministically before the production change. A queue-insertion barrier proved that stop could set `_running=False` and consume its sentinel while an already accepted call had not yet entered the FIFO. A blocked control function proved that `stop(timeout=0.05)` remained alive beyond 0.3 seconds. The remediation adds an explicit private lifecycle state, linearizes acceptance/permit/FIFO insertion and the unique stop request under one lock, gives concurrent stop callers one shared completion future, starts one deadline before any wait, leaves a timed-out service in `STOPPING`, and permits restart only after the original control-loop finalizer reaches `STOPPED`.
+
+The single physical FIFO and repository authority remain unchanged. Shutdown uses the existing reserved ingress, durably interrupts unresolved workers, and does not claim daemon worker threads were killed. Finalization fails pending calls with `ServiceControlFailed`, restores ordinary permits exactly once, clears stale process-local worker ownership, and records a bounded typed `ServiceHealthIssue` for control-owner, adapter fallback/close, cancel fallback, and cleanup failures that were previously swallowed.
+
+Deterministic lifecycle/fault coverage includes:
+
+- accepted-call versus stop-request ordering;
+- a real bounded initial stop timeout and restart rejection while `STOPPING`;
+- two concurrent stop callers, one stop request, and a clean restart;
+- ordinary saturation plus stop ingress;
+- adapter-return and adapter-exception fallback during stop;
+- cancel-failure disposition during stop;
+- unexpected control-owner exit, typed pending-future failure, exact permit restoration, and restart with no stale sentinel.
+
+Integrated verification:
+
+```text
+service lifecycle/fallback matrix: 18 passed
+all Core runtime: 114 passed
+canonical Core/C1: 18 files, 274 passed
+governing broad regression: 631 passed, 0 failed; unchanged aiohttp collection limitation
+narrower Gateway selection: 95 passed
+ruff: All checks passed!
+git diff --check: pass
+manifest validator / protected zero-diff / 26-file allowlist: pass
+```
+
+The remediation changes no schema, event/command/completion authority, creator/surface, dependency, configuration, launcher, endpoint, port, or live database/runtime. A fresh external review must bind the new exact SHA/tree; local GREEN evidence is not represented as external acceptance.
+
 ## Protected and non-action evidence
 
 Required zero-diff paths include accepted C1 production modules, reviewed artifacts, all existing creators/surfaces, PWA-facing paths, launchers, config, dependency manifests, Desktop paths, and `hermes_cli/shared_completion.py`.
 
-No merge, push, PR, deployment, restart, migration, live database/config/service/runtime action, endpoint/port change, release-pointer change, creator migration, or surface adoption occurred. Two isolated leaf subagents were used only for B2/B3 worktree implementation; both timed out and their artifacts were verified and completed by the foreground coordinator. The non-compliant Thinking advisory Issue #27 is not represented as a Pro acceptance result; compliant Pro Issue #28 is represented as a failed review whose B2/B3 findings were independently reproduced and remediated locally. A fresh external review is required for the new exact SHA/tree.
+No merge, push, PR, deployment, restart, migration, live database/config/service/runtime action, endpoint/port change, release-pointer change, creator migration, or surface adoption occurred. Two isolated leaf subagents were used only for B2/B3 worktree implementation; both timed out and their artifacts were verified and completed by the foreground coordinator. The non-compliant Thinking advisory Issue #27 is not represented as a Pro acceptance result. Compliant Pro Issues #28 and #29 are represented as failed reviews whose B2/B3 and B3-R1 findings were independently reproduced and remediated locally. A fresh external review is required for the new exact SHA/tree.
