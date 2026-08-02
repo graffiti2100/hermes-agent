@@ -79,20 +79,34 @@ def test_shutdown_is_bounded_even_when_daemon_worker_does_not_return():
     never.set()
 
 
-def test_shutdown_consumes_one_end_to_end_deadline():
-    never = Event()
-    started = Event()
+def test_shutdown_consumes_one_end_to_end_deadline(monkeypatch):
     lane = WorkerLane("external_io", LaneLimits(1, 0))
-    lane.submit(lambda: (started.set(), never.wait(30)))
-    assert started.wait(1)
+    real_threads = lane._threads
+    wait_deadlines: list[float] = []
+    join_timeouts: list[float] = []
 
-    timeout = 0.2
-    before = time.monotonic()
+    class FakeThread:
+        def join(self, timeout):
+            join_timeouts.append(timeout)
+
+        def is_alive(self):
+            return True
+
+    times = iter((100.0, 100.05))
+    monkeypatch.setattr(
+        "agent.core_runtime.workers.time.monotonic", lambda: next(times)
+    )
+    monkeypatch.setattr(
+        lane,
+        "_wait_idle_until",
+        lambda deadline: wait_deadlines.append(deadline) or False,
+    )
+    monkeypatch.setattr(lane, "wait_idle", lambda timeout=None: False)
+    lane._threads = [FakeThread()]
     try:
-        assert not lane.shutdown(drain=True, timeout=timeout)
+        assert not lane.shutdown(drain=True, timeout=0.2)
+        assert wait_deadlines == [pytest.approx(100.2)]
+        assert join_timeouts == [pytest.approx(0.15)]
     finally:
-        elapsed = time.monotonic() - before
-        never.set()
-
-    scheduler_epsilon = 0.1
-    assert elapsed <= timeout + scheduler_epsilon
+        lane._threads = real_threads
+        lane._stop.set()
