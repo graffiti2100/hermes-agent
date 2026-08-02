@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from dataclasses import dataclass
+from enum import Enum
 from itertools import count
-from queue import Full, Queue
-from threading import BoundedSemaphore, Lock, Thread, current_thread
+from queue import Empty, Full, Queue
+from threading import BoundedSemaphore, Event, Lock, Thread, current_thread
 import time
 from typing import Callable, Mapping, Protocol
 
@@ -69,6 +70,18 @@ class ControlQueueFull(CoreServiceError):
     """The bounded serialized control queue is exhausted."""
 
 
+class ServiceControlFailed(CoreServiceError):
+    """The serialized control owner failed or could not complete shutdown."""
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceHealthIssue:
+    category: str
+    execution_id: ExecutionId | None
+    error_type: str
+    detail: str
+
+
 class WorkerAdapter(Protocol):
     def start(
         self,
@@ -115,12 +128,21 @@ class _ControlCall:
 
 
 @dataclass(slots=True)
+class _StopRequest:
+    future: Future[None]
+    shutdown_ready: Event
+
+
+class _LifecycleState(str, Enum):
+    STOPPED = "stopped"
+    RUNNING = "running"
+    STOPPING = "stopping"
+
+
+@dataclass(slots=True)
 class _WorkerRecord:
     spec: AdapterSpec
     context: WorkerContext
-
-
-_STOP = object()
 
 
 class CoreExecutionService:
@@ -147,13 +169,17 @@ class CoreExecutionService:
         self._ordinary_control_capacity = control_queue_capacity
         self._reserved_control_capacity = (2 * signal_workers) + 1
         self._ordinary_control_permits = BoundedSemaphore(control_queue_capacity)
-        self._control_queue: Queue[_ControlCall | object] = Queue(
+        self._control_queue: Queue[_ControlCall | _StopRequest] = Queue(
             maxsize=control_queue_capacity + self._reserved_control_capacity
         )
         self._control_thread: Thread | None = None
         self._lifecycle_lock = Lock()
-        self._running = False
+        self._lifecycle_state = _LifecycleState.STOPPED
         self._started_once = False
+        self._stop_future: Future[None] | None = None
+        self._stop_shutdown_ready: Event | None = None
+        self._stop_enqueued = False
+        self._control_exit_cause: str | None = None
         self._accepting = False
         self._lanes: BoundedWorkerLanes | None = None
         self._signal_limits = LaneLimits(signal_workers, signal_workers)
@@ -161,16 +187,55 @@ class CoreExecutionService:
         self._workers: dict[str, _WorkerRecord] = {}
         self._signaled_cancel_commands: set[str] = set()
         self._observation_ids = count(1)
+        self._health_issues: list[ServiceHealthIssue] = []
+
+    @property
+    def _running(self) -> bool:
+        """Compatibility/readback view; lifecycle decisions use the enum."""
+
+        return self._lifecycle_state is _LifecycleState.RUNNING
+
+    def health_issues(self) -> tuple[ServiceHealthIssue, ...]:
+        with self._lifecycle_lock:
+            return tuple(self._health_issues)
+
+    def _record_health_issue(
+        self,
+        category: str,
+        context: WorkerContext | None,
+        error: BaseException,
+    ) -> None:
+        issue = ServiceHealthIssue(
+            category=category,
+            execution_id=(context.execution_id if context is not None else None),
+            error_type=type(error).__name__,
+            detail=str(error),
+        )
+        with self._lifecycle_lock:
+            if len(self._health_issues) >= 128:
+                del self._health_issues[0]
+            self._health_issues.append(issue)
 
     def start(self) -> None:
         with self._lifecycle_lock:
-            if self._running:
+            if self._lifecycle_state is _LifecycleState.RUNNING:
                 return
+            if self._lifecycle_state is _LifecycleState.STOPPING:
+                raise ServiceNotAccepting("Core service shutdown is still in progress")
+            if self._control_thread is not None and self._control_thread.is_alive():
+                raise ServiceControlFailed("prior Core control owner is still alive")
+            if not self._control_queue.empty():
+                raise ServiceControlFailed("stale Core control items remain before start")
             self._lanes = BoundedWorkerLanes(self._lane_limits)
             self._signals = WorkerLane("signals", self._signal_limits)
-            self._running = True
+            self._lifecycle_state = _LifecycleState.RUNNING
             self._started_once = True
+            self._stop_future = None
+            self._stop_shutdown_ready = None
+            self._stop_enqueued = False
+            self._control_exit_cause = None
             self._accepting = True
+            self._signaled_cancel_commands.clear()
             self._control_thread = Thread(
                 target=self._control_loop,
                 name="core-control",
@@ -179,19 +244,67 @@ class CoreExecutionService:
             self._control_thread.start()
 
     def _control_loop(self) -> None:
+        exit_error: BaseException | None = None
+        try:
+            while True:
+                item = self._control_queue.get()
+                try:
+                    if type(item) is _StopRequest:
+                        self._interrupt_unreturned_workers()
+                        self._workers.clear()
+                        item.shutdown_ready.wait()
+                        return
+                    assert type(item) is _ControlCall
+                    if item.ordinary:
+                        self._ordinary_control_permits.release()
+                    if item.future.set_running_or_notify_cancel():
+                        try:
+                            item.future.set_result(item.function())
+                        except BaseException as exc:
+                            item.future.set_exception(exc)
+                finally:
+                    self._control_queue.task_done()
+        except BaseException as exc:
+            exit_error = exc
+        finally:
+            failure = ServiceControlFailed(
+                "Core control owner exited"
+                + (f": {type(exit_error).__name__}" if exit_error is not None else "")
+            )
+            if exit_error is not None:
+                self._record_health_issue("control-owner-exited", None, exit_error)
+            self._fail_pending_control_calls(failure)
+            with self._lifecycle_lock:
+                self._lifecycle_state = _LifecycleState.STOPPED
+                self._accepting = False
+                self._stop_enqueued = False
+                self._control_exit_cause = (
+                    type(exit_error).__name__ if exit_error is not None else "stopped"
+                )
+                stop_future = self._stop_future
+                self._control_thread = None
+                self._lanes = None
+                self._signals = None
+            if stop_future is not None and not stop_future.done():
+                if exit_error is None:
+                    stop_future.set_result(None)
+                else:
+                    stop_future.set_exception(failure)
+
+    def _fail_pending_control_calls(self, failure: ServiceControlFailed) -> None:
         while True:
-            item = self._control_queue.get()
             try:
-                if item is _STOP:
-                    return
-                assert type(item) is _ControlCall
-                if item.ordinary:
-                    self._ordinary_control_permits.release()
-                if item.future.set_running_or_notify_cancel():
-                    try:
-                        item.future.set_result(item.function())
-                    except BaseException as exc:
-                        item.future.set_exception(exc)
+                item = self._control_queue.get_nowait()
+            except Empty:
+                return
+            try:
+                if type(item) is _ControlCall:
+                    if item.ordinary:
+                        self._ordinary_control_permits.release()
+                    if not item.future.done():
+                        item.future.set_exception(failure)
+                elif not item.future.done():
+                    item.future.set_exception(failure)
             finally:
                 self._control_queue.task_done()
 
@@ -202,31 +315,44 @@ class CoreExecutionService:
         allow_stopped: bool = False,
         internal: bool = False,
     ):
-        thread = self._control_thread
-        if thread is not None and current_thread() is thread:
+        if self._control_thread is not None and current_thread() is self._control_thread:
             return function()
+        run_direct = False
+        future: Future[object] | None = None
         with self._lifecycle_lock:
-            running = self._running
-        if not running:
-            if allow_stopped:
-                return function()
-            if self._started_once:
-                raise ServiceNotAccepting("Core service has stopped accepting commands")
-            raise ServiceNotStarted("Core service is not running")
-        future: Future[object] = Future()
-        ordinary = not internal
-        if ordinary and not self._ordinary_control_permits.acquire(blocking=False):
-            raise ControlQueueFull("Core ordinary control capacity exhausted")
-        try:
-            call = _ControlCall(function, future, ordinary)
-            if internal:
-                self._control_queue.put(call)
+            state = self._lifecycle_state
+            if state is _LifecycleState.STOPPED:
+                if allow_stopped:
+                    run_direct = True
+                elif self._started_once:
+                    raise ServiceNotAccepting("Core service has stopped accepting commands")
+                else:
+                    raise ServiceNotStarted("Core service is not running")
+            elif state is _LifecycleState.STOPPING and (
+                not internal or self._stop_enqueued
+            ):
+                raise ServiceNotAccepting("Core service shutdown is in progress")
             else:
-                self._control_queue.put_nowait(call)
-        except Full as exc:
-            if ordinary:
-                self._ordinary_control_permits.release()
-            raise ControlQueueFull("Core ordinary control capacity exhausted") from exc
+                ordinary = not internal
+                if ordinary and not self._ordinary_control_permits.acquire(blocking=False):
+                    raise ControlQueueFull("Core ordinary control capacity exhausted")
+                future = Future()
+                try:
+                    self._control_queue.put_nowait(
+                        _ControlCall(function, future, ordinary)
+                    )
+                except Full as exc:
+                    if ordinary:
+                        self._ordinary_control_permits.release()
+                        raise ControlQueueFull(
+                            "Core ordinary control capacity exhausted"
+                        ) from exc
+                    raise ServiceControlFailed(
+                        "reserved Core internal control capacity exhausted"
+                    ) from exc
+        if run_direct:
+            return function()
+        assert future is not None
         return future.result()
 
     @staticmethod
@@ -399,7 +525,9 @@ class CoreExecutionService:
                         "worker adapter returned without terminal outcome",
                     ),
                 )
-        except (ServiceNotStarted, ServiceNotAccepting, TerminalImmutable):
+        except (ServiceNotStarted, ServiceNotAccepting) as exc:
+            self._record_health_issue("worker-callback-rejected", context, exc)
+        except TerminalImmutable:
             pass
         except BaseException as exc:
             try:
@@ -416,19 +544,24 @@ class CoreExecutionService:
                             f"worker adapter failed: {type(exc).__name__}",
                         ),
                     )
-            except BaseException:
-                pass
+            except BaseException as fallback_error:
+                self._record_health_issue(
+                    "adapter-failure-disposition-failed", context, fallback_error
+                )
         finally:
             try:
                 spec.adapter.close()
-            finally:
-                try:
-                    self._call(
-                        lambda: self._workers.pop(str(context.execution_id), None),
-                        internal=True,
-                    )
-                except CoreServiceError:
-                    pass
+            except BaseException as close_error:
+                self._record_health_issue("adapter-close-failed", context, close_error)
+            try:
+                self._call(
+                    lambda: self._workers.pop(str(context.execution_id), None),
+                    internal=True,
+                )
+            except CoreServiceError as cleanup_error:
+                self._record_health_issue(
+                    "worker-cleanup-rejected", context, cleanup_error
+                )
 
     def query(self, execution_id: ExecutionId) -> ExecutionProjection | None:
         if type(execution_id) is not ExecutionId:
@@ -526,6 +659,10 @@ class CoreExecutionService:
             self.submit_worker_observation(observation)
         except (TerminalImmutable, StaleAttemptFence, ServiceNotStarted):
             return
+        except ServiceNotAccepting as shutdown_error:
+            self._record_health_issue(
+                "cancel-callback-rejected", record.context, shutdown_error
+            )
         except BaseException:
             try:
                 self._emit_system(
@@ -533,8 +670,12 @@ class CoreExecutionService:
                     WorkerObservationKind.CANCEL_FAILED,
                     detail="cancel signal failed",
                 )
-            except BaseException:
-                pass
+            except BaseException as fallback_error:
+                self._record_health_issue(
+                    "cancel-failure-disposition-failed",
+                    record.context,
+                    fallback_error,
+                )
 
     def wait_terminal(
         self,
@@ -555,31 +696,62 @@ class CoreExecutionService:
             time.sleep(poll_interval)
 
     def stop(self, *, drain: bool, timeout: float) -> None:
-        with self._lifecycle_lock:
-            if not self._running:
-                return
-        self._call(lambda: setattr(self, "_accepting", False), internal=True)
         deadline = time.monotonic() + max(0.0, timeout)
-        if self._lanes is not None:
-            self._lanes.shutdown(
-                drain=drain,
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
-        self._call(self._interrupt_unreturned_workers, internal=True)
-        if self._signals is not None:
-            self._signals.shutdown(
-                drain=False,
-                timeout=max(0.0, deadline - time.monotonic()),
-            )
+        if self._control_thread is not None and current_thread() is self._control_thread:
+            raise ServiceControlFailed("Core stop cannot wait on its control owner")
+
+        leader = False
+        lanes: BoundedWorkerLanes | None = None
+        signals: WorkerLane | None = None
         with self._lifecycle_lock:
-            self._running = False
+            if self._lifecycle_state is _LifecycleState.STOPPED:
+                return
+            if self._lifecycle_state is _LifecycleState.RUNNING:
+                self._lifecycle_state = _LifecycleState.STOPPING
+                self._accepting = False
+                self._stop_future = Future()
+                self._stop_shutdown_ready = Event()
+                leader = True
+                lanes = self._lanes
+                signals = self._signals
+                try:
+                    self._control_queue.put_nowait(
+                        _StopRequest(self._stop_future, self._stop_shutdown_ready)
+                    )
+                except Full as exc:
+                    failure = ServiceControlFailed(
+                        "reserved Core shutdown ingress exhausted"
+                    )
+                    self._stop_future.set_exception(failure)
+                    self._stop_shutdown_ready.set()
+                    raise failure from exc
+                self._stop_enqueued = True
+            stop_future = self._stop_future
+            shutdown_ready = self._stop_shutdown_ready
+        assert stop_future is not None
+        assert shutdown_ready is not None
+
+        if leader:
+            try:
+                if lanes is not None:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    finalization_reserve = min(0.05, remaining / 2)
+                    lanes.shutdown(
+                        drain=drain,
+                        timeout=(remaining - finalization_reserve) if drain else 0.0,
+                    )
+                if signals is not None:
+                    signals.shutdown(drain=False, timeout=0.0)
+            finally:
+                shutdown_ready.set()
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 and not stop_future.done():
+            raise TimeoutError("Core service did not stop before its deadline")
         try:
-            self._control_queue.put_nowait(_STOP)
-        except Full:
-            self._control_queue.put(_STOP)
-        thread = self._control_thread
-        if thread is not None:
-            thread.join(max(0.0, deadline - time.monotonic()))
+            stop_future.result(timeout=max(0.0, remaining))
+        except TimeoutError as exc:
+            raise TimeoutError("Core service did not stop before its deadline") from exc
 
     def _interrupt_unreturned_workers(self) -> None:
         for record in tuple(self._workers.values()):

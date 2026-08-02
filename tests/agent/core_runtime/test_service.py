@@ -40,6 +40,7 @@ from agent.core_runtime.service import (
     AdapterSpec,
     ControlQueueFull,
     CoreExecutionService,
+    ServiceControlFailed,
     ServiceNotAccepting,
 )
 from agent.core_runtime.workers import LaneCapacityExceeded, LaneLimits, LaneNotAccepting
@@ -184,6 +185,22 @@ class BlockingCancelAdapter(BlockingAdapter):
             "cancelled",
             TerminalState.CANCELLED,
         )
+
+
+class FailingAdapter(BlockingAdapter):
+    def start(self, context, observation_sink):
+        self.context = context
+        self.sink = observation_sink
+        self.started.set()
+        self.release.wait(5)
+        raise RuntimeError("adapter failed during shutdown")
+
+
+class FailingCancelAdapter(BlockingCancelAdapter):
+    def request_cancel(self, context, reason):
+        self.cancel_started.set()
+        self.release_cancel.wait(5)
+        raise RuntimeError("cancel failed during shutdown")
 
 
 @pytest.fixture()
@@ -510,7 +527,7 @@ def test_stop_uses_reserved_ingress_and_interrupts_saturated_worker(tmp_path):
         )
     )
     ordinary = Thread(target=lambda: core.query(execution_id))
-    stopper = Thread(target=lambda: core.stop(drain=False, timeout=0.2))
+    stopper = Thread(target=lambda: core.stop(drain=False, timeout=1))
     try:
         core.admit(
             _envelope("stop-saturated"),
@@ -531,7 +548,7 @@ def test_stop_uses_reserved_ingress_and_interrupts_saturated_worker(tmp_path):
         while core._control_queue.qsize() != 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert core._control_queue.qsize() == 2
-        with pytest.raises(ControlQueueFull):
+        with pytest.raises(ServiceNotAccepting):
             core.query(execution_id)
         release_control.set()
         stopper.join(2)
@@ -543,5 +560,382 @@ def test_stop_uses_reserved_ingress_and_interrupts_saturated_worker(tmp_path):
         holder.join(2)
         ordinary.join(2)
         stopper.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_accepted_call_is_enqueued_before_stop_sentinel(tmp_path, monkeypatch):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo, control_queue_capacity=1)
+    core.start()
+    reached_enqueue = Event()
+    release_enqueue = Event()
+    original_put_nowait = core._control_queue.put_nowait
+    results = []
+    errors = []
+    stop_errors = []
+
+    def gate_ordinary_enqueue(item):
+        if type(item).__name__ == "_ControlCall":
+            reached_enqueue.set()
+            release_enqueue.wait(5)
+        return original_put_nowait(item)
+
+    monkeypatch.setattr(core._control_queue, "put_nowait", gate_ordinary_enqueue)
+
+    def make_call():
+        try:
+            results.append(core._call(lambda: "accepted"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    def stop_service():
+        try:
+            core.stop(drain=False, timeout=1)
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    caller = Thread(target=make_call, name="late-call")
+    stopper = Thread(target=stop_service, name="stopper")
+    try:
+        caller.start()
+        assert reached_enqueue.wait(1)
+        stopper.start()
+        time.sleep(0.1)
+
+        # Once a call has passed lifecycle acceptance, stop must not be able to
+        # close the lifecycle or place its sentinel ahead of that call.
+        assert core._running is True
+        assert stopper.is_alive()
+
+        release_enqueue.set()
+        caller.join(2)
+        stopper.join(2)
+        assert not caller.is_alive()
+        assert not stopper.is_alive()
+        assert results == ["accepted"]
+        assert errors == []
+        assert stop_errors == []
+    finally:
+        release_enqueue.set()
+        stopper.join(2)
+        caller.join(0.2)
+        if caller.is_alive():
+            # Current RED behavior leaves the call behind a consumed sentinel;
+            # a fresh control thread is used only to make test cleanup bounded.
+            core.start()
+            caller.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_stop_timeout_bounds_initial_control_wait(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo)
+    core.start()
+    control_entered = Event()
+    release_control = Event()
+    stop_errors = []
+
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (control_entered.set(), release_control.wait(5))[1]
+        ),
+        name="control-holder",
+    )
+
+    def stop_with_deadline():
+        try:
+            core.stop(drain=False, timeout=0.05)
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    stopper = Thread(target=stop_with_deadline, name="deadline-stopper")
+    try:
+        holder.start()
+        assert control_entered.wait(1)
+        started = time.monotonic()
+        stopper.start()
+        stopper.join(0.3)
+        elapsed = time.monotonic() - started
+
+        assert not stopper.is_alive()
+        assert elapsed < 0.3
+        assert len(stop_errors) == 1
+        assert isinstance(stop_errors[0], TimeoutError)
+        with pytest.raises(ServiceNotAccepting):
+            core.start()
+
+        release_control.set()
+        holder.join(2)
+        deadline = time.monotonic() + 2
+        while core._control_thread is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_thread is None
+        core.start()
+        assert core._call(lambda: "restarted") == "restarted"
+    finally:
+        release_control.set()
+        holder.join(2)
+        stopper.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_concurrent_stop_callers_share_one_stop_request_and_restart_cleanly(
+    tmp_path, monkeypatch
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo)
+    core.start()
+    control_entered = Event()
+    release_control = Event()
+    stop_requests = []
+    stop_errors = []
+    original_put_nowait = core._control_queue.put_nowait
+
+    def count_stop_requests(item):
+        if type(item).__name__ == "_StopRequest":
+            stop_requests.append(item)
+        return original_put_nowait(item)
+
+    monkeypatch.setattr(core._control_queue, "put_nowait", count_stop_requests)
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (control_entered.set(), release_control.wait(5))[1]
+        )
+    )
+
+    def stop_service():
+        try:
+            core.stop(drain=False, timeout=1)
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    stoppers = [Thread(target=stop_service) for _ in range(2)]
+    try:
+        holder.start()
+        assert control_entered.wait(1)
+        for stopper in stoppers:
+            stopper.start()
+        deadline = time.monotonic() + 1
+        while not stop_requests and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(stop_requests) == 1
+        with pytest.raises(ServiceNotAccepting):
+            core.start()
+
+        release_control.set()
+        holder.join(2)
+        for stopper in stoppers:
+            stopper.join(2)
+            assert not stopper.is_alive()
+        assert stop_errors == []
+        assert core._control_thread is None
+        assert core._control_queue.empty()
+
+        core.start()
+        assert core._call(lambda: "fresh-owner") == "fresh-owner"
+    finally:
+        release_control.set()
+        holder.join(2)
+        for stopper in stoppers:
+            stopper.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("adapter_type", "execution_name", "expected_health_category"),
+    (
+        (BlockingAdapter, "return-during-stop", "worker-callback-rejected"),
+        (
+            FailingAdapter,
+            "exception-during-stop",
+            "adapter-failure-disposition-failed",
+        ),
+    ),
+)
+def test_adapter_fallback_during_stop_is_durably_interrupted_and_cleaned(
+    tmp_path, adapter_type, execution_name, expected_health_category
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo)
+    core.start()
+    blocked = adapter_type()
+    execution_id = ExecutionId(execution_name)
+    control_entered = Event()
+    release_control = Event()
+    stop_errors = []
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (control_entered.set(), release_control.wait(5))[1]
+        )
+    )
+
+    def stop_service():
+        try:
+            core.stop(drain=False, timeout=1)
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    stopper = Thread(target=stop_service)
+    try:
+        core.admit(
+            _envelope(execution_name),
+            AdapterSpec(execution_name, "agent_io", blocked),
+            _command_key(execution_name),
+        )
+        assert blocked.started.wait(1)
+        holder.start()
+        assert control_entered.wait(1)
+        stopper.start()
+        deadline = time.monotonic() + 1
+        while not core._stop_enqueued and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._stop_enqueued
+
+        blocked.release.set()
+        release_control.set()
+        holder.join(2)
+        stopper.join(2)
+        assert not stopper.is_alive()
+        assert stop_errors == []
+        projection = core.query(execution_id)
+        assert projection.terminal_state is TerminalState.INTERRUPTED
+        assert core._workers == {}
+        categories = {issue.category for issue in core.health_issues()}
+        assert expected_health_category in categories
+        assert "worker-cleanup-rejected" in categories
+    finally:
+        blocked.release.set()
+        release_control.set()
+        holder.join(2)
+        stopper.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_cancel_callback_during_stop_is_durably_interrupted(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo)
+    core.start()
+    blocked = FailingCancelAdapter()
+    execution_id = ExecutionId("cancel-during-stop")
+    control_entered = Event()
+    release_control = Event()
+    stop_errors = []
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (control_entered.set(), release_control.wait(5))[1]
+        )
+    )
+
+    def stop_service():
+        try:
+            core.stop(drain=False, timeout=1)
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    stopper = Thread(target=stop_service)
+    try:
+        core.admit(
+            _envelope("cancel-during-stop"),
+            AdapterSpec("cancel-during-stop", "agent_io", blocked),
+            _command_key("cancel-during-stop"),
+        )
+        assert blocked.started.wait(1)
+        core.request_cancel(
+            execution_id,
+            _command_key("cancel-during-stop", "cancel"),
+            RequestId("cancel-during-stop"),
+        )
+        assert blocked.cancel_started.wait(1)
+        holder.start()
+        assert control_entered.wait(1)
+        stopper.start()
+        deadline = time.monotonic() + 1
+        while not core._stop_enqueued and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._stop_enqueued
+
+        blocked.release_cancel.set()
+        release_control.set()
+        holder.join(2)
+        stopper.join(2)
+        assert not stopper.is_alive()
+        assert stop_errors == []
+        projection = core.query(execution_id)
+        assert projection.terminal_state is TerminalState.INTERRUPTED
+        categories = {issue.category for issue in core.health_issues()}
+        assert "cancel-failure-disposition-failed" in categories
+    finally:
+        blocked.release_cancel.set()
+        blocked.release.set()
+        release_control.set()
+        holder.join(2)
+        stopper.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_unexpected_control_exit_fails_pending_call_and_restores_permit(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo, control_queue_capacity=1)
+    core.start()
+    control_entered = Event()
+    release_control = Event()
+    caller_errors = []
+    holder = Thread(
+        target=lambda: core._call(
+            lambda: (control_entered.set(), release_control.wait(5))[1]
+        )
+    )
+
+    def pending_call():
+        try:
+            core._call(lambda: "must-not-run")
+        except BaseException as exc:
+            caller_errors.append(exc)
+
+    caller = Thread(target=pending_call)
+    try:
+        holder.start()
+        assert control_entered.wait(1)
+        core._control_queue.put_nowait(object())
+        caller.start()
+        deadline = time.monotonic() + 1
+        while core._control_queue.qsize() != 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_queue.qsize() == 2
+
+        release_control.set()
+        holder.join(2)
+        caller.join(2)
+        assert not caller.is_alive()
+        assert len(caller_errors) == 1
+        assert isinstance(caller_errors[0], ServiceControlFailed)
+        assert core._control_thread is None
+        assert core._control_queue.empty()
+        assert any(
+            issue.category == "control-owner-exited"
+            for issue in core.health_issues()
+        )
+
+        assert core._ordinary_control_permits.acquire(blocking=False)
+        assert not core._ordinary_control_permits.acquire(blocking=False)
+        core._ordinary_control_permits.release()
+        core.start()
+        assert core._call(lambda: "recovered") == "recovered"
+    finally:
+        release_control.set()
+        holder.join(2)
+        caller.join(2)
         core.stop(drain=False, timeout=0.2)
         db.close()
