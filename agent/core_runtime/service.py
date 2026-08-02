@@ -179,6 +179,7 @@ class CoreExecutionService:
         self._stop_future: Future[None] | None = None
         self._stop_shutdown_ready: Event | None = None
         self._stop_deadline: float | None = None
+        self._stop_retirement_failure: ServiceControlFailed | None = None
         self._stop_enqueued = False
         self._control_exit_cause: str | None = None
         self._accepting = False
@@ -234,6 +235,7 @@ class CoreExecutionService:
             self._stop_future = None
             self._stop_shutdown_ready = None
             self._stop_deadline = None
+            self._stop_retirement_failure = None
             self._stop_enqueued = False
             self._control_exit_cause = None
             self._accepting = True
@@ -256,8 +258,10 @@ class CoreExecutionService:
                         self._interrupt_unreturned_workers()
                         self._workers.clear()
                         item.shutdown_ready.wait()
-                        if item.future.done():
-                            item.future.result()
+                        with self._lifecycle_lock:
+                            retirement_failure = self._stop_retirement_failure
+                        if retirement_failure is not None:
+                            raise retirement_failure
                         normal_retirement_complete = True
                         return
                     assert type(item) is _ControlCall
@@ -372,7 +376,7 @@ class CoreExecutionService:
                         self._ordinary_control_permits.release()
                     if not item.future.done():
                         item.future.set_exception(failure)
-                elif not item.future.done():
+                elif type(item) is not _StopRequest and not item.future.done():
                     item.future.set_exception(failure)
             finally:
                 self._control_queue.task_done()
@@ -817,8 +821,9 @@ class CoreExecutionService:
                 failure = ServiceControlFailed(
                     f"Core owner retirement failed: {type(exc).__name__}"
                 )
-                if not stop_future.done():
-                    stop_future.set_exception(failure)
+                with self._lifecycle_lock:
+                    if self._stop_retirement_failure is None:
+                        self._stop_retirement_failure = failure
                 raise failure from exc
             finally:
                 shutdown_ready.set()

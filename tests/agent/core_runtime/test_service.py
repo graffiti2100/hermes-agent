@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import replace
-from threading import Event, Thread, current_thread
+from threading import Event, Lock, Thread, current_thread
 import time
 
 import pytest
@@ -1278,4 +1279,108 @@ def test_normal_retirement_failure_uses_control_fallback(tmp_path, monkeypatch):
     finally:
         original_shutdown(drain=False, timeout=0.0)
         old_signals.shutdown(drain=False, timeout=0.0)
+        db.close()
+
+
+def test_shared_stop_future_has_one_completion_authority(tmp_path, monkeypatch):
+    import agent.core_runtime.service as service_module
+
+    class RacingFuture(Future):
+        def __init__(self):
+            super().__init__()
+            self._test_lock = Lock()
+            self._done_calls = 0
+            self._second_done = Event()
+            self._finalizer_set = Event()
+            self.set_threads: list[str] = []
+
+        def done(self):
+            if current_thread().name not in {"stop-leader", "core-control"}:
+                return super().done()
+            observed = super().done()
+            with self._test_lock:
+                self._done_calls += 1
+                call_number = self._done_calls
+            if call_number == 1:
+                self._second_done.wait(0.3)
+            else:
+                self._second_done.set()
+            return observed
+
+        def set_exception(self, exception):
+            name = current_thread().name
+            self.set_threads.append(name)
+            if name == "stop-leader":
+                self._finalizer_set.wait(0.3)
+            result = super().set_exception(exception)
+            if name == "core-control":
+                self._finalizer_set.set()
+            return result
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    core = CoreExecutionService(CoreExecutionRepository(db))
+    core.start()
+    old_lanes = core._lanes
+    old_signals = core._signals
+    assert old_lanes is not None
+    assert old_signals is not None
+    original_shutdown = old_lanes.shutdown
+    errors: list[BaseException] = []
+
+    def fail_interruption():
+        raise RuntimeError("injected interruption failure")
+
+    def fail_leader_retirement(*, drain, timeout, _deadline=None):
+        if current_thread().name == "stop-leader":
+            raise RuntimeError("injected leader retirement failure")
+        return original_shutdown(drain=drain, timeout=timeout, _deadline=_deadline)
+
+    monkeypatch.setattr(service_module, "Future", RacingFuture)
+    monkeypatch.setattr(core, "_interrupt_unreturned_workers", fail_interruption)
+    monkeypatch.setattr(old_lanes, "shutdown", fail_leader_retirement)
+
+    def run_stop():
+        try:
+            core.stop(drain=False, timeout=1)
+        except BaseException as exc:
+            errors.append(exc)
+
+    stopper = Thread(target=run_stop, name="stop-leader")
+    stopper.start()
+    stopper.join(2)
+    deadline = time.monotonic() + 1
+    while core._control_thread is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    try:
+        assert not stopper.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], ServiceControlFailed)
+        assert core._stop_future is not None
+        deadline = time.monotonic() + 1
+        while not core._stop_future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._stop_future.done()
+        assert core._stop_future.set_threads == ["core-control"]
+        assert core._lifecycle_state.value == "stopping"
+        assert all(not item.accepting for item in old_lanes.snapshot().values())
+        assert not old_signals.snapshot().accepting
+    finally:
+        original_shutdown(drain=False, timeout=0.0)
+        old_signals.shutdown(drain=False, timeout=0.0)
+        db.close()
+
+
+def test_pending_stop_drain_does_not_complete_shared_future(tmp_path):
+    import agent.core_runtime.service as service_module
+
+    db = SessionDB(db_path=tmp_path / "state.db")
+    core = CoreExecutionService(CoreExecutionRepository(db))
+    shared: Future[None] = Future()
+    core._control_queue.put_nowait(service_module._StopRequest(shared, Event()))
+    try:
+        core._fail_pending_control_calls(ServiceControlFailed("injected finalizer"))
+        assert core._control_queue.empty()
+        assert not shared.done()
+    finally:
+        shared.set_exception(ServiceControlFailed("test cleanup"))
         db.close()
