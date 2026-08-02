@@ -272,6 +272,25 @@ ruff / diff / manifest / protected / 26-file allowlist: pass
 
 The remediation changes no schema, repository/completion authority, FIFO count, reserved-ingress formula, creator/surface, dependency, config, launcher, endpoint, port, or live runtime. A new external review must bind the exact clean candidate; Issue #31 is retained as a failed review, not acceptance.
 
+## Pro Issue #32 shared-finalization completion remediation
+
+GPT-5.6 Pro Issue #32 accepted all isolated Issue #31 paths and retained B1, B2, original B3, Issue #30, repository/fence/terminal/completion/schema/non-migration boundaries, but found that leader failure, control finalization, and pending-stop disposal could concurrently perform non-atomic `done()` then `set_*()` on one shared future.
+
+A deterministic `RacingFuture` test forced leader and finalizer to snapshot `done=False` before either setter. The prior implementation returned raw `InvalidStateError`. The remediation makes the control finalizer the sole finalization completion authority: leader retirement failure is recorded in the generation context and readiness is set without future completion; control reads that typed failure and performs fallback retirement; pending `_StopRequest` drain does not complete the shared future. The finalizer publishes lifecycle/owner/queue truth and then completes the future once.
+
+```text
+RED composed completion race: InvalidStateError
+GREEN composed completion authority + queued-stop disposition: 2 passed
+service suite: 27 passed
+all Core runtime: 124 passed
+canonical Core/C1: 18 files, 284 passed
+governing broad regression: 641 passed, 0 product failures; unchanged aiohttp limitation
+narrower Gateway selection: 95 passed
+ruff / diff / manifest / protected / 26-file allowlist: pass
+```
+
+No queue, authority, schema, dependency, config, creator/surface, endpoint/port, launcher, live runtime, or completion-boundary expansion was introduced. Issue #32 remains a failed review until a fresh exact-candidate Pro review closes it.
+
 ## Protected and non-action evidence
 
 Required zero-diff paths include accepted C1 production modules, reviewed artifacts, all existing creators/surfaces, PWA-facing paths, launchers, config, dependency manifests, Desktop paths, and `hermes_cli/shared_completion.py`.

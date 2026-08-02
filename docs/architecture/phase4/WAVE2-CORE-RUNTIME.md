@@ -18,6 +18,8 @@ The deadline is propagated as one absolute monotonic bound through lane idle wai
 
 Every control-loop exit first closes lifecycle acceptance under the same lock, then attempts durable interruption independently for each unresolved worker, makes each captured lane/signal owner nonaccepting under the shared deadline, and performs the final queue/future/permit disposition regardless of phase failures. Receipt of a stop request is not proof of successful owner retirement: the no-duplicate fast path is enabled only after the leader's readiness barrier completes without a shared retirement failure. If interruption or owner retirement cannot be proven, the service retains owner evidence and remains nonaccepting in disposal-required `STOPPING`; it does not publish `STOPPED` or permit restart. An unexpected owner exit therefore cannot accept a call after its last drain, strand a queued caller, or overlap a stale accepting owner generation after restart.
 
+The control finalizer is the sole completion authority for the generation's shared stop future after finalization begins. A public leader records a typed retirement failure in the generation context and signals readiness without completing that future; pending `_StopRequest` FIFO disposal likewise removes the request without publishing the shared result. After queue, owner, and lifecycle invariants are published, the finalizer completes the future exactly once. This preserves completion meaning and prevents composed leader/finalizer or queued-stop races from leaking `InvalidStateError`.
+
 ## Lifecycle and truth model
 
 Runtime truth keeps three independent dimensions:
