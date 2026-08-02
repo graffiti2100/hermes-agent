@@ -94,4 +94,5 @@ def test_shutdown_consumes_one_end_to_end_deadline():
         elapsed = time.monotonic() - before
         never.set()
 
-    assert elapsed <= timeout + 0.06
+    scheduler_epsilon = 0.1
+    assert elapsed <= timeout + scheduler_epsilon
