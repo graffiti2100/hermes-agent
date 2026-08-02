@@ -210,6 +210,36 @@ manifest validator / protected zero-diff / 26-file allowlist: pass
 
 The remediation changes no schema, event/command/completion authority, creator/surface, dependency, configuration, launcher, endpoint, port, or live database/runtime. A fresh external review must bind the new exact SHA/tree; local GREEN evidence is not represented as external acceptance.
 
+## Pro Issue #30 finalizer/deadline remediation
+
+The compliant GPT-5.6 Pro review in GitHub Issue #30 retained B1, B2, the original B3 saturation property, and the normal stop-lifecycle improvements, but returned `FAIL_WAVE2_BLOCKERS` for three remaining B3-R1 paths. All three were independently reproduced against the repository before production changes:
+
+- a `WorkerLane.shutdown(timeout=0.2)` call took approximately `0.4038s` because `wait_idle()` consumed one timeout and thread joins created a second;
+- a barrier after the unexpected-owner final queue drain allowed a late ordinary call to remain blocked with no disposition;
+- unexpected owner exit left durable terminal state unset, `_workers` populated, and captured lanes/signals accepting before restart.
+
+The remediation propagates one absolute monotonic deadline through `BoundedWorkerLanes` and every `WorkerLane` wait/join while preserving shorter caller phase budgets such as nonblocking retirement. The unconditional control-loop finalizer now closes acceptance and captures the owner generation under the lifecycle lock before any final drain, durably interrupts unresolved workers when repository truth is available, makes captured lanes/signals nonaccepting, clears process-local worker ownership, fails the now-closed queue, and only then publishes `STOPPED`. Normal stop continues to use one FIFO stop request and does not duplicate retirement waits.
+
+Deterministic Issue #30 RED/GREEN evidence:
+
+```text
+RED deadline: requested 0.2s, observed 0.4038s
+RED final-drain race: late caller remained alive
+RED stale generation: terminal_state remained None
+
+focused deadline/finalizer GREEN: 3 passed
+workers + service: 25 passed
+all Core runtime: 117 passed
+canonical Core/C1: 18 files, 277 passed
+governing broad regression: 634 passed, 0 failed; unchanged aiohttp collection limitation
+narrower Gateway selection: 95 passed
+ruff / diff / manifest / protected / 26-file allowlist: pass
+```
+
+The Windows timing assertion permits a documented 100ms scheduler epsilon around a 200ms bound; the old doubled-budget implementation remained above 400ms and deterministically failed. The test passed five sequential focused runs and the 32-worker governing broad run.
+
+The remediation changes no schema, repository/completion authority, physical FIFO count, reserved-ingress calculation, creator/surface, dependency, configuration, launcher, endpoint, port, or live database/runtime. A fresh external review must bind the final exact SHA/tree; no local GREEN result is represented as external acceptance.
+
 ## Protected and non-action evidence
 
 Required zero-diff paths include accepted C1 production modules, reviewed artifacts, all existing creators/surfaces, PWA-facing paths, launchers, config, dependency manifests, Desktop paths, and `hermes_cli/shared_completion.py`.

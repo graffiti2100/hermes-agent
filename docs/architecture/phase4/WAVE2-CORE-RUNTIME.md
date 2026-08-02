@@ -14,6 +14,8 @@ Workers are adapters, not authorities. They receive an immutable `WorkerContext`
 
 Service ownership has an explicit `STOPPED → RUNNING → STOPPING → STOPPED` lifecycle. The lifecycle lock linearizes call acceptance and physical FIFO insertion with the single stop request: an accepted call is ahead of that request, while calls arriving after shutdown starts receive a typed rejection. Concurrent stop callers share one completion future and one stop request. One deadline covers lane/signal shutdown and control completion; timeout returns boundedly while the service remains `STOPPING`, and restart is rejected until the original control owner actually exits. The control-loop finalizer fails any pending futures, restores ordinary permits exactly once, records a bounded typed service-health disposition for unexpected callback/fallback/cleanup/control failures, and only then permits restart.
 
+The deadline is propagated as one absolute monotonic bound through lane idle waits and thread joins; nested shutdown layers may shorten their phase budget but cannot reset it. Every control-loop exit first closes lifecycle acceptance under the same lock, then durably interrupts unresolved worker truth where possible, makes the captured lane/signal generation nonaccepting, clears process-local worker ownership, and performs its final queue drain before publishing `STOPPED`. An unexpected owner exit therefore cannot accept a call after its last drain or overlap a stale accepting owner generation after restart.
+
 ## Lifecycle and truth model
 
 Runtime truth keeps three independent dimensions:
