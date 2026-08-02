@@ -291,6 +291,26 @@ ruff / diff / manifest / protected / 26-file allowlist: pass
 
 No queue, authority, schema, dependency, config, creator/surface, endpoint/port, launcher, live runtime, or completion-boundary expansion was introduced. Issue #32 remains a failed review until a fresh exact-candidate Pro review closes it.
 
+## Pro Issue #33 stale stop-leader generation-fence remediation
+
+GPT-5.6 Pro Issue #33 confirmed the Issue #32 single-generation completion race was closed but found that a delayed old stop leader could write `_stop_retirement_failure` after `STOPPED` and restart because the service-wide field write was not fenced to the leader's captured stop future.
+
+Two deterministic barrier tests establish the exact failure orderings. In both, the old control finalizer first publishes `STOPPED`, a fresh generation starts and accepts an ordinary control call, and the stale old leader is then released. One ordering releases it while the new generation is `RUNNING`; the other releases it after the new generation has entered `STOPPING`. Before remediation both tests observed the stale failure in the current generation.
+
+The leader write is now accepted only under `_lifecycle_lock` when lifecycle state is `STOPPING`, the service's current stop future is the exact future captured by that leader, and no current retirement failure is already present. Rejected stale writes do not alter the old caller's typed `ServiceControlFailed` or captured readiness signal. Both orderings now leave current-generation context empty and permit a clean current-generation stop.
+
+```text
+Issue #33 focused stale-leader orderings: 2 passed
+service suite: 29 passed
+all Core runtime: 126 passed
+canonical Core/C1: 18 files, 286 passed
+governing broad regression: 643 passed, 0 product failures; unchanged aiohttp limitation
+narrower Gateway selection: 95 passed
+ruff / diff / manifest / protected / 26-file allowlist / ancestry / cleanliness: pass
+```
+
+No queue, repository authority, schema, dependency, config, creator/surface, endpoint/port, launcher, live runtime, or completion-boundary expansion was introduced. Issue #33 remains a failed review until a fresh exact-candidate Pro review closes it.
+
 ## Protected and non-action evidence
 
 Required zero-diff paths include accepted C1 production modules, reviewed artifacts, all existing creators/surfaces, PWA-facing paths, launchers, config, dependency manifests, Desktop paths, and `hermes_cli/shared_completion.py`.

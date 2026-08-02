@@ -20,6 +20,8 @@ Every control-loop exit first closes lifecycle acceptance under the same lock, t
 
 The control finalizer is the sole completion authority for the generation's shared stop future after finalization begins. A public leader records a typed retirement failure in the generation context and signals readiness without completing that future; pending `_StopRequest` FIFO disposal likewise removes the request without publishing the shared result. After queue, owner, and lifecycle invariants are published, the finalizer completes the future exactly once. This preserves completion meaning and prevents composed leader/finalizer or queued-stop races from leaking `InvalidStateError`.
 
+A delayed public stop leader may write retirement failure only while the service is still `STOPPING` for the exact shared future captured by that leader. The lifecycle lock serializes this identity fence. Once the generation finalizer has published `STOPPED` or `start()` has installed another future, a stale leader still reports its typed failure to its own caller and signals its captured readiness event, but it cannot mutate the current generation's finalization truth.
+
 ## Lifecycle and truth model
 
 Runtime truth keeps three independent dimensions:
