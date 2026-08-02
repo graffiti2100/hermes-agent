@@ -165,6 +165,9 @@ class WorkerLane:
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        return self._wait_idle_until(deadline)
+
+    def _wait_idle_until(self, deadline: float | None) -> bool:
         with self._idle:
             while self._occupied:
                 if deadline is None:
@@ -189,14 +192,21 @@ class WorkerLane:
                 self._idle.notify_all()
             self._queue.task_done()
 
-    def shutdown(self, *, drain: bool, timeout: float) -> bool:
+    def shutdown(
+        self,
+        *,
+        drain: bool,
+        timeout: float,
+        _deadline: float | None = None,
+    ) -> bool:
+        phase_deadline = time.monotonic() + max(0.0, timeout)
+        deadline = phase_deadline if _deadline is None else min(_deadline, phase_deadline)
         with self._lock:
             self._accepting = False
-        drained = self.wait_idle(timeout) if drain else False
+        drained = self._wait_idle_until(deadline) if drain else False
         if not drained:
             self._discard_queued()
         self._stop.set()
-        deadline = time.monotonic() + max(0.0, timeout)
         for thread in self._threads:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -234,10 +244,19 @@ class BoundedWorkerLanes:
     def snapshot(self) -> dict[str, LaneSnapshot]:
         return {name: lane.snapshot() for name, lane in self._lanes.items()}
 
-    def shutdown(self, *, drain: bool, timeout: float) -> bool:
-        deadline = time.monotonic() + max(0.0, timeout)
+    def shutdown(
+        self,
+        *,
+        drain: bool,
+        timeout: float,
+        _deadline: float | None = None,
+    ) -> bool:
+        phase_deadline = time.monotonic() + max(0.0, timeout)
+        deadline = phase_deadline if _deadline is None else min(_deadline, phase_deadline)
         results = []
         for lane in self._lanes.values():
             remaining = max(0.0, deadline - time.monotonic())
-            results.append(lane.shutdown(drain=drain, timeout=remaining))
+            results.append(
+                lane.shutdown(drain=drain, timeout=remaining, _deadline=deadline)
+            )
         return all(results)

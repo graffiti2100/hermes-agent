@@ -178,6 +178,7 @@ class CoreExecutionService:
         self._started_once = False
         self._stop_future: Future[None] | None = None
         self._stop_shutdown_ready: Event | None = None
+        self._stop_deadline: float | None = None
         self._stop_enqueued = False
         self._control_exit_cause: str | None = None
         self._accepting = False
@@ -232,6 +233,7 @@ class CoreExecutionService:
             self._started_once = True
             self._stop_future = None
             self._stop_shutdown_ready = None
+            self._stop_deadline = None
             self._stop_enqueued = False
             self._control_exit_cause = None
             self._accepting = True
@@ -245,11 +247,13 @@ class CoreExecutionService:
 
     def _control_loop(self) -> None:
         exit_error: BaseException | None = None
+        normal_stop = False
         try:
             while True:
                 item = self._control_queue.get()
                 try:
                     if type(item) is _StopRequest:
+                        normal_stop = True
                         self._interrupt_unreturned_workers()
                         self._workers.clear()
                         item.shutdown_ready.wait()
@@ -271,12 +275,40 @@ class CoreExecutionService:
                 "Core control owner exited"
                 + (f": {type(exit_error).__name__}" if exit_error is not None else "")
             )
+            with self._lifecycle_lock:
+                self._lifecycle_state = _LifecycleState.STOPPING
+                self._accepting = False
+                self._stop_enqueued = True
+                lanes = self._lanes
+                signals = self._signals
+                cleanup_deadline = self._stop_deadline
+                if cleanup_deadline is None:
+                    cleanup_deadline = time.monotonic() + 0.05
             if exit_error is not None:
                 self._record_health_issue("control-owner-exited", None, exit_error)
+            if not normal_stop:
+                try:
+                    self._interrupt_unreturned_workers()
+                except BaseException as cleanup_error:
+                    self._record_health_issue(
+                        "control-owner-interrupt-failed", None, cleanup_error
+                    )
+                if lanes is not None:
+                    lanes.shutdown(
+                        drain=False,
+                        timeout=max(0.0, cleanup_deadline - time.monotonic()),
+                        _deadline=cleanup_deadline,
+                    )
+                if signals is not None:
+                    signals.shutdown(
+                        drain=False,
+                        timeout=max(0.0, cleanup_deadline - time.monotonic()),
+                        _deadline=cleanup_deadline,
+                    )
+            self._workers.clear()
             self._fail_pending_control_calls(failure)
             with self._lifecycle_lock:
                 self._lifecycle_state = _LifecycleState.STOPPED
-                self._accepting = False
                 self._stop_enqueued = False
                 self._control_exit_cause = (
                     type(exit_error).__name__ if exit_error is not None else "stopped"
@@ -285,6 +317,7 @@ class CoreExecutionService:
                 self._control_thread = None
                 self._lanes = None
                 self._signals = None
+                self._stop_deadline = None
             if stop_future is not None and not stop_future.done():
                 if exit_error is None:
                     stop_future.set_result(None)
@@ -711,6 +744,7 @@ class CoreExecutionService:
                 self._accepting = False
                 self._stop_future = Future()
                 self._stop_shutdown_ready = Event()
+                self._stop_deadline = deadline
                 leader = True
                 lanes = self._lanes
                 signals = self._signals
@@ -739,9 +773,10 @@ class CoreExecutionService:
                     lanes.shutdown(
                         drain=drain,
                         timeout=(remaining - finalization_reserve) if drain else 0.0,
+                        _deadline=deadline - finalization_reserve,
                     )
                 if signals is not None:
-                    signals.shutdown(drain=False, timeout=0.0)
+                    signals.shutdown(drain=False, timeout=0.0, _deadline=deadline)
             finally:
                 shutdown_ready.set()
 

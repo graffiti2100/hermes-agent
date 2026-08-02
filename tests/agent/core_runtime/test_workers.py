@@ -77,3 +77,21 @@ def test_shutdown_is_bounded_even_when_daemon_worker_does_not_return():
     assert elapsed < 0.5
     assert lane.worker_threads_are_daemon
     never.set()
+
+
+def test_shutdown_consumes_one_end_to_end_deadline():
+    never = Event()
+    started = Event()
+    lane = WorkerLane("external_io", LaneLimits(1, 0))
+    lane.submit(lambda: (started.set(), never.wait(30)))
+    assert started.wait(1)
+
+    timeout = 0.2
+    before = time.monotonic()
+    try:
+        assert not lane.shutdown(drain=True, timeout=timeout)
+    finally:
+        elapsed = time.monotonic() - before
+        never.set()
+
+    assert elapsed <= timeout + 0.06

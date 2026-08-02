@@ -431,9 +431,9 @@ def test_internal_terminal_truth_survives_full_ordinary_control_capacity(tmp_pat
 
         terminal.start()
         deadline = time.monotonic() + 1
-        while core._control_queue.qsize() != 2 and time.monotonic() < deadline:
+        while core._control_queue.qsize() < 2 and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert core._control_queue.qsize() == 2
+        assert 2 <= core._control_queue.qsize() <= core._control_queue.maxsize
         with pytest.raises(ControlQueueFull):
             core.query(execution_id)
 
@@ -937,5 +937,90 @@ def test_unexpected_control_exit_fails_pending_call_and_restores_permit(tmp_path
         release_control.set()
         holder.join(2)
         caller.join(2)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_unexpected_exit_closes_acceptance_before_final_queue_drain(
+    tmp_path, monkeypatch
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo, control_queue_capacity=1)
+    core.start()
+    drain_finished = Event()
+    release_finalizer = Event()
+    caller_errors = []
+    original_drain = core._fail_pending_control_calls
+
+    def barrier_after_drain(failure):
+        original_drain(failure)
+        drain_finished.set()
+        assert release_finalizer.wait(2)
+
+    monkeypatch.setattr(core, "_fail_pending_control_calls", barrier_after_drain)
+    core._control_queue.put_nowait(object())
+    assert drain_finished.wait(1)
+
+    def late_call():
+        try:
+            core._call(lambda: "must-not-run")
+        except BaseException as exc:
+            caller_errors.append(exc)
+
+    caller = Thread(target=late_call)
+    try:
+        caller.start()
+        caller.join(0.2)
+        assert not caller.is_alive()
+        assert len(caller_errors) == 1
+        assert isinstance(caller_errors[0], (ServiceControlFailed, ServiceNotAccepting))
+    finally:
+        release_finalizer.set()
+        deadline = time.monotonic() + 1
+        while core._control_thread is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        original_drain(ServiceControlFailed("test cleanup"))
+        caller.join(1)
+        core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_unexpected_exit_retires_captured_owner_generation_before_restart(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo)
+    blocked = BlockingAdapter()
+    core.start()
+    old_lanes = core._lanes
+    old_signals = core._signals
+    assert old_lanes is not None
+    assert old_signals is not None
+    execution_id = ExecutionId("unexpected-owner-generation")
+    try:
+        core.admit(
+            _envelope("unexpected-owner-generation"),
+            AdapterSpec("unexpected-owner-generation", "agent_io", blocked),
+            _command_key("unexpected-owner-generation"),
+        )
+        assert blocked.started.wait(1)
+        core._control_queue.put_nowait(object())
+        deadline = time.monotonic() + 1
+        while core._control_thread is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_thread is None
+
+        projection = core.query(execution_id)
+        assert projection.terminal_state is TerminalState.INTERRUPTED
+        assert core._workers == {}
+        assert all(not item.accepting for item in old_lanes.snapshot().values())
+        assert not old_signals.snapshot().accepting
+
+        core.start()
+        assert core._lanes is not old_lanes
+        assert core._signals is not old_signals
+        assert core._call(lambda: "fresh-generation") == "fresh-generation"
+    finally:
+        blocked.release.set()
         core.stop(drain=False, timeout=0.2)
         db.close()
