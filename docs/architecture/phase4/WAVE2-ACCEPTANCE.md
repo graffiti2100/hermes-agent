@@ -236,9 +236,41 @@ narrower Gateway selection: 95 passed
 ruff / diff / manifest / protected / 26-file allowlist: pass
 ```
 
-The Windows timing assertion permits a documented 100ms scheduler epsilon around a 200ms bound; the old doubled-budget implementation remained above 400ms and deterministically failed. The test passed five sequential focused runs and the 32-worker governing broad run.
+The deadline test now uses a deterministic monotonic clock and records the exact idle-wait deadline and join budget: after 50ms is consumed from a 200ms phase, the join receives only 150ms. This directly rejects a fresh 200ms join budget without depending on Windows scheduler latency.
 
 The remediation changes no schema, repository/completion authority, physical FIFO count, reserved-ingress calculation, creator/surface, dependency, configuration, launcher, endpoint, port, or live database/runtime. A fresh external review must bind the final exact SHA/tree; no local GREEN result is represented as external acceptance.
+
+## Pro Issue #31 generation-finalization remediation
+
+The compliant GPT-5.6 Pro review in GitHub Issue #31 accepted the intended Issue #30 paths and retained B1, B2, original B3 saturation, terminal/fence/completion/schema/non-migration boundaries, but returned `FAIL_WAVE2_BLOCKERS` for universal failure containment. Foreground tests independently reproduced each path before production changes:
+
+- a public stop during unexpected-finalizer `STOPPING` reached an untyped `AssertionError` because no shared finalization future/event existed;
+- `_StopRequest` receipt set the normal-retirement flag before interruption/readiness succeeded, allowing an interruption failure to skip fallback retirement while old lanes/signals remained accepting;
+- a lane-retirement exception escaped before the final FIFO drain, leaving a pending ordinary caller blocked and its permit held;
+- one worker repository/query failure prevented a later independently readable worker from receiving durable `INTERRUPTED` truth;
+- a normal leader retirement exception was raw and its readiness event could be mistaken for successful retirement.
+
+The remediation creates/adopts the shared generation finalization context for every `STOPPING` transition, treats readiness as successful only when the shared future carries no leader-retirement failure, contains interruption and each lane/signal retirement phase independently, always dispositions the closed FIFO, and retains nonaccepting owner evidence in disposal-required `STOPPING` when cleanup cannot be proven. Worker interruption now continues record-by-record before raising one typed aggregate failure.
+
+Deterministic Issue #31 RED/GREEN evidence:
+
+```text
+RED unexpected STOPPING follower: AssertionError
+RED premature normal retirement: old lanes remained accepting
+RED retirement exception: pending caller remained blocked
+RED multi-worker interruption: later worker terminal_state remained None
+RED leader retirement failure: raw RuntimeError
+
+focused Issue #31 containment GREEN: 5 passed
+service suite: 25 passed
+all Core runtime: 122 passed
+canonical Core/C1: 18 files, 282 passed
+governing broad regression: 639 passed, 0 failed; unchanged aiohttp collection limitation
+narrower Gateway selection: 95 passed
+ruff / diff / manifest / protected / 26-file allowlist: pass
+```
+
+The remediation changes no schema, repository/completion authority, FIFO count, reserved-ingress formula, creator/surface, dependency, config, launcher, endpoint, port, or live runtime. A new external review must bind the exact clean candidate; Issue #31 is retained as a failed review, not acceptance.
 
 ## Protected and non-action evidence
 
