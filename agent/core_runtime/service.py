@@ -247,16 +247,18 @@ class CoreExecutionService:
 
     def _control_loop(self) -> None:
         exit_error: BaseException | None = None
-        normal_stop = False
+        normal_retirement_complete = False
         try:
             while True:
                 item = self._control_queue.get()
                 try:
                     if type(item) is _StopRequest:
-                        normal_stop = True
                         self._interrupt_unreturned_workers()
                         self._workers.clear()
                         item.shutdown_ready.wait()
+                        if item.future.done():
+                            item.future.result()
+                        normal_retirement_complete = True
                         return
                     assert type(item) is _ControlCall
                     if item.ordinary:
@@ -271,55 +273,89 @@ class CoreExecutionService:
         except BaseException as exc:
             exit_error = exc
         finally:
-            failure = ServiceControlFailed(
-                "Core control owner exited"
-                + (f": {type(exit_error).__name__}" if exit_error is not None else "")
-            )
             with self._lifecycle_lock:
                 self._lifecycle_state = _LifecycleState.STOPPING
                 self._accepting = False
                 self._stop_enqueued = True
+                if self._stop_future is None:
+                    self._stop_future = Future()
+                if self._stop_shutdown_ready is None:
+                    self._stop_shutdown_ready = Event()
                 lanes = self._lanes
                 signals = self._signals
                 cleanup_deadline = self._stop_deadline
                 if cleanup_deadline is None:
                     cleanup_deadline = time.monotonic() + 0.05
+                    self._stop_deadline = cleanup_deadline
+                stop_future = self._stop_future
+
+            cleanup_errors: list[BaseException] = []
             if exit_error is not None:
                 self._record_health_issue("control-owner-exited", None, exit_error)
-            if not normal_stop:
+            if not normal_retirement_complete:
                 try:
                     self._interrupt_unreturned_workers()
                 except BaseException as cleanup_error:
+                    cleanup_errors.append(cleanup_error)
                     self._record_health_issue(
                         "control-owner-interrupt-failed", None, cleanup_error
                     )
                 if lanes is not None:
-                    lanes.shutdown(
-                        drain=False,
-                        timeout=max(0.0, cleanup_deadline - time.monotonic()),
-                        _deadline=cleanup_deadline,
-                    )
+                    try:
+                        lanes.shutdown(
+                            drain=False,
+                            timeout=max(0.0, cleanup_deadline - time.monotonic()),
+                            _deadline=cleanup_deadline,
+                        )
+                    except BaseException as cleanup_error:
+                        cleanup_errors.append(cleanup_error)
+                        self._record_health_issue(
+                            "control-owner-lane-retirement-failed", None, cleanup_error
+                        )
                 if signals is not None:
-                    signals.shutdown(
-                        drain=False,
-                        timeout=max(0.0, cleanup_deadline - time.monotonic()),
-                        _deadline=cleanup_deadline,
-                    )
-            self._workers.clear()
+                    try:
+                        signals.shutdown(
+                            drain=False,
+                            timeout=max(0.0, cleanup_deadline - time.monotonic()),
+                            _deadline=cleanup_deadline,
+                        )
+                    except BaseException as cleanup_error:
+                        cleanup_errors.append(cleanup_error)
+                        self._record_health_issue(
+                            "control-owner-signal-retirement-failed", None, cleanup_error
+                        )
+
+            failure = ServiceControlFailed(
+                "Core control owner exited"
+                + (f": {type(exit_error).__name__}" if exit_error is not None else "")
+                + (
+                    "; cleanup failed: "
+                    + ", ".join(type(error).__name__ for error in cleanup_errors)
+                    if cleanup_errors
+                    else ""
+                )
+            )
             self._fail_pending_control_calls(failure)
+            disposal_required = bool(cleanup_errors)
+            if not disposal_required:
+                self._workers.clear()
             with self._lifecycle_lock:
-                self._lifecycle_state = _LifecycleState.STOPPED
-                self._stop_enqueued = False
                 self._control_exit_cause = (
                     type(exit_error).__name__ if exit_error is not None else "stopped"
                 )
-                stop_future = self._stop_future
                 self._control_thread = None
-                self._lanes = None
-                self._signals = None
-                self._stop_deadline = None
-            if stop_future is not None and not stop_future.done():
-                if exit_error is None:
+                if disposal_required:
+                    self._lifecycle_state = _LifecycleState.STOPPING
+                    self._accepting = False
+                    self._stop_enqueued = True
+                else:
+                    self._lifecycle_state = _LifecycleState.STOPPED
+                    self._stop_enqueued = False
+                    self._lanes = None
+                    self._signals = None
+                    self._stop_deadline = None
+            if not stop_future.done():
+                if exit_error is None and not disposal_required:
                     stop_future.set_result(None)
                 else:
                     stop_future.set_exception(failure)
@@ -777,6 +813,13 @@ class CoreExecutionService:
                     )
                 if signals is not None:
                     signals.shutdown(drain=False, timeout=0.0, _deadline=deadline)
+            except BaseException as exc:
+                failure = ServiceControlFailed(
+                    f"Core owner retirement failed: {type(exc).__name__}"
+                )
+                if not stop_future.done():
+                    stop_future.set_exception(failure)
+                raise failure from exc
             finally:
                 shutdown_ready.set()
 
@@ -789,11 +832,15 @@ class CoreExecutionService:
             raise TimeoutError("Core service did not stop before its deadline") from exc
 
     def _interrupt_unreturned_workers(self) -> None:
+        failures: list[BaseException] = []
         for record in tuple(self._workers.values()):
-            projection = self._repository.query(record.context.execution_id)
-            if projection is None or projection.execution_phase is ExecutionPhase.TERMINAL:
-                continue
             try:
+                projection = self._repository.query(record.context.execution_id)
+                if (
+                    projection is None
+                    or projection.execution_phase is ExecutionPhase.TERMINAL
+                ):
+                    continue
                 self._repository.apply_observation(
                     self._system_observation(
                         record.context,
@@ -807,4 +854,15 @@ class CoreExecutionService:
                     )
                 )
             except (TerminalImmutable, StaleAttemptFence):
-                pass
+                continue
+            except BaseException as exc:
+                failures.append(exc)
+                self._record_health_issue(
+                    "worker-interruption-failed",
+                    record.context,
+                    exc,
+                )
+        if failures:
+            raise ServiceControlFailed(
+                f"failed to interrupt {len(failures)} Core worker(s)"
+            )

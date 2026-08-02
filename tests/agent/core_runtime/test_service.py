@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 import time
 
 import pytest
@@ -1023,4 +1023,259 @@ def test_unexpected_exit_retires_captured_owner_generation_before_restart(tmp_pa
     finally:
         blocked.release.set()
         core.stop(drain=False, timeout=0.2)
+        db.close()
+
+
+def test_stop_during_unexpected_finalizer_gets_bounded_typed_outcome(
+    tmp_path, monkeypatch
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    core = CoreExecutionService(CoreExecutionRepository(db))
+    core.start()
+    finalizer_entered = Event()
+    release_finalizer = Event()
+    errors: list[BaseException] = []
+
+    def blocked_interrupt():
+        finalizer_entered.set()
+        assert release_finalizer.wait(2)
+
+    monkeypatch.setattr(core, "_interrupt_unreturned_workers", blocked_interrupt)
+    core._control_queue.put_nowait(object())
+    assert finalizer_entered.wait(1)
+
+    started = time.monotonic()
+    try:
+        core.stop(drain=False, timeout=0.05)
+    except BaseException as exc:
+        errors.append(exc)
+    elapsed = time.monotonic() - started
+    try:
+        assert elapsed < 0.2
+        assert len(errors) == 1
+        assert isinstance(errors[0], (TimeoutError, ServiceControlFailed))
+        assert not isinstance(errors[0], AssertionError)
+    finally:
+        release_finalizer.set()
+        deadline = time.monotonic() + 1
+        while core._control_thread is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        db.close()
+
+
+def test_stop_request_interruption_failure_retires_unready_generation(
+    tmp_path, monkeypatch
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    core = CoreExecutionService(CoreExecutionRepository(db))
+    core.start()
+    old_lanes = core._lanes
+    old_signals = core._signals
+    assert old_lanes is not None
+    assert old_signals is not None
+    leader_entered_retirement = Event()
+    release_leader = Event()
+    stop_errors: list[BaseException] = []
+    original_shutdown = old_lanes.shutdown
+
+    def fail_interruption():
+        raise RuntimeError("injected interruption failure")
+
+    def controlled_shutdown(*, drain, timeout, _deadline=None):
+        if current_thread().name == "stop-leader":
+            leader_entered_retirement.set()
+            assert release_leader.wait(2)
+        return original_shutdown(drain=drain, timeout=timeout, _deadline=_deadline)
+
+    monkeypatch.setattr(core, "_interrupt_unreturned_workers", fail_interruption)
+    monkeypatch.setattr(old_lanes, "shutdown", controlled_shutdown)
+
+    def run_stop():
+        try:
+            core.stop(drain=False, timeout=1)
+        except BaseException as exc:
+            stop_errors.append(exc)
+
+    stopper = Thread(target=run_stop, name="stop-leader")
+    stopper.start()
+    assert leader_entered_retirement.wait(1)
+    try:
+        deadline = time.monotonic() + 1
+        while core._control_thread is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert all(not item.accepting for item in old_lanes.snapshot().values())
+        assert not old_signals.snapshot().accepting
+    finally:
+        release_leader.set()
+        stopper.join(2)
+        if core._lifecycle_state.value != "stopped":
+            original_shutdown(drain=False, timeout=0.0)
+            old_signals.shutdown(drain=False, timeout=0.0)
+        db.close()
+
+
+def test_retirement_exception_still_disposes_pending_calls_and_permits(
+    tmp_path, monkeypatch
+):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    core = CoreExecutionService(CoreExecutionRepository(db), control_queue_capacity=1)
+    core.start()
+    old_lanes = core._lanes
+    old_signals = core._signals
+    assert old_lanes is not None
+    assert old_signals is not None
+    control_entered = Event()
+    release_control = Event()
+    caller_errors: list[BaseException] = []
+    original_shutdown = old_lanes.shutdown
+    original_drain = core._fail_pending_control_calls
+
+    def hold_control():
+        control_entered.set()
+        assert release_control.wait(2)
+
+    def fail_retirement(*, drain, timeout, _deadline=None):
+        raise RuntimeError("injected retirement failure")
+
+    holder = Thread(target=lambda: core._call(hold_control))
+
+    def pending_call():
+        try:
+            core._call(lambda: "must-not-run")
+        except BaseException as exc:
+            caller_errors.append(exc)
+
+    caller = Thread(target=pending_call)
+    monkeypatch.setattr(old_lanes, "shutdown", fail_retirement)
+    holder.start()
+    assert control_entered.wait(1)
+    core._control_queue.put_nowait(object())
+    caller.start()
+    deadline = time.monotonic() + 1
+    while core._control_queue.qsize() != 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert core._control_queue.qsize() == 2
+    try:
+        release_control.set()
+        holder.join(2)
+        caller.join(0.3)
+        assert not caller.is_alive()
+        assert len(caller_errors) == 1
+        assert isinstance(caller_errors[0], ServiceControlFailed)
+        assert core._ordinary_control_permits.acquire(blocking=False)
+        assert not core._ordinary_control_permits.acquire(blocking=False)
+        core._ordinary_control_permits.release()
+        assert core._lifecycle_state.value == "stopping"
+    finally:
+        release_control.set()
+        holder.join(2)
+        original_drain(ServiceControlFailed("test cleanup"))
+        caller.join(1)
+        original_shutdown(drain=False, timeout=0.0)
+        old_signals.shutdown(drain=False, timeout=0.0)
+        db.close()
+
+
+def test_interruption_failure_does_not_hide_later_worker_truth(tmp_path, monkeypatch):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repo = CoreExecutionRepository(db)
+    core = CoreExecutionService(repo)
+    first = BlockingAdapter()
+    second = BlockingAdapter()
+    first_id = ExecutionId("interrupt-failure-first")
+    second_id = ExecutionId("interrupt-failure-second")
+    core.start()
+    old_lanes = core._lanes
+    old_signals = core._signals
+    assert old_lanes is not None
+    assert old_signals is not None
+    core.admit(
+        _envelope("interrupt-failure-first"),
+        AdapterSpec("interrupt-failure-first", "agent_io", first),
+        _command_key("interrupt-failure-first"),
+    )
+    core.admit(
+        _envelope("interrupt-failure-second"),
+        AdapterSpec("interrupt-failure-second", "agent_io", second),
+        _command_key("interrupt-failure-second"),
+    )
+    assert first.started.wait(1)
+    assert second.started.wait(1)
+    assert len(core._workers) == 2
+    original_query = repo.query
+
+    def fail_first_query(execution_id):
+        if execution_id == first_id and current_thread().name == "core-control":
+            raise RuntimeError("injected first-worker query failure")
+        return original_query(execution_id)
+
+    monkeypatch.setattr(repo, "query", fail_first_query)
+    errors: list[BaseException] = []
+
+    def run_stop():
+        try:
+            core.stop(drain=False, timeout=0.3)
+        except BaseException as exc:
+            errors.append(exc)
+
+    stopper = Thread(target=run_stop)
+    stopper.start()
+    stopper.join(1)
+    try:
+        assert not stopper.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], (TimeoutError, ServiceControlFailed))
+        deadline = time.monotonic() + 1
+        while core._control_thread is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert core._control_thread is None
+        assert original_query(second_id).terminal_state is TerminalState.INTERRUPTED
+        assert all(not item.accepting for item in old_lanes.snapshot().values())
+        assert not old_signals.snapshot().accepting
+    finally:
+        first.release.set()
+        second.release.set()
+        stopper.join(1)
+        db.close()
+
+
+def test_normal_retirement_failure_uses_control_fallback(tmp_path, monkeypatch):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    core = CoreExecutionService(CoreExecutionRepository(db))
+    core.start()
+    old_lanes = core._lanes
+    old_signals = core._signals
+    assert old_lanes is not None
+    assert old_signals is not None
+    original_shutdown = old_lanes.shutdown
+    errors: list[BaseException] = []
+
+    def fail_leader_only(*, drain, timeout, _deadline=None):
+        if current_thread().name == "stop-leader":
+            raise RuntimeError("injected leader retirement failure")
+        return original_shutdown(drain=drain, timeout=timeout, _deadline=_deadline)
+
+    monkeypatch.setattr(old_lanes, "shutdown", fail_leader_only)
+
+    def run_stop():
+        try:
+            core.stop(drain=False, timeout=0.3)
+        except BaseException as exc:
+            errors.append(exc)
+
+    stopper = Thread(target=run_stop, name="stop-leader")
+    stopper.start()
+    stopper.join(1)
+    deadline = time.monotonic() + 1
+    while core._control_thread is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    try:
+        assert not stopper.is_alive()
+        assert len(errors) == 1
+        assert isinstance(errors[0], ServiceControlFailed)
+        assert all(not item.accepting for item in old_lanes.snapshot().values())
+        assert not old_signals.snapshot().accepting
+    finally:
+        original_shutdown(drain=False, timeout=0.0)
+        old_signals.shutdown(drain=False, timeout=0.0)
         db.close()
