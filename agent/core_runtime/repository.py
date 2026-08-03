@@ -101,6 +101,18 @@ class DurableAttempt:
     active: bool
 
 
+@dataclass(frozen=True, slots=True)
+class AtomicProjectionPage:
+    """One execution projection and event slice from one SQLite read snapshot."""
+
+    projection: ExecutionProjection
+    execution_revision: int
+    read_watermark: int
+    latest_important_event_sequence: int
+    events: tuple[dict[str, Any], ...]
+    has_more: bool
+
+
 def _json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -483,8 +495,15 @@ class CoreExecutionRepository:
         )
         return self._projection_from_row(result["row"]), durable_attempt
 
-    def _state_from_row(self, row: dict[str, Any]) -> ExecutionState:
-        commands = self._db.core_list_commands(row["execution_id"])
+    def _state_from_row(
+        self,
+        row: dict[str, Any],
+        *,
+        commands: list[dict[str, Any]] | None = None,
+        events: list[dict[str, Any]] | None = None,
+    ) -> ExecutionState:
+        if commands is None:
+            commands = self._db.core_list_commands(row["execution_id"])
         command_receipts = tuple(
             CommandReceipt(
                 command_key=CommandKey(
@@ -497,7 +516,9 @@ class CoreExecutionRepository:
             for item in commands
         )
         observations: list[ObservationReceipt] = []
-        for event in self._db.core_list_events(row["execution_id"]):
+        if events is None:
+            events = self._db.core_list_events(row["execution_id"])
+        for event in events:
             if not event["event_kind"].startswith("observation:"):
                 continue
             payload = json.loads(event["payload_json"])
@@ -536,6 +557,68 @@ class CoreExecutionRepository:
     ) -> list[dict[str, Any]]:
         return self._db.core_list_events(
             str(execution_id), since_sequence=since_sequence, limit=limit
+        )
+
+    def execution_watermark(self, execution_id: ExecutionId) -> int | None:
+        """Return the current durable event watermark without reading page data."""
+
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        row = self._db.core_get_execution(str(execution_id))
+        if row is None:
+            return None
+        return max(0, int(row["next_event_sequence"]) - 1)
+
+    def read_projection_page(
+        self,
+        execution_id: ExecutionId,
+        *,
+        after_sequence: int,
+        event_kinds: tuple[str, ...],
+        limit: int,
+    ) -> AtomicProjectionPage | None:
+        """Return snapshot and filtered events from one durable read watermark."""
+
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        if type(after_sequence) is not int or after_sequence < 0:
+            raise ValueError("after_sequence must be a non-negative integer")
+        if (
+            type(event_kinds) is not tuple
+            or not event_kinds
+            or not all(type(item) is str and item for item in event_kinds)
+            or len(set(event_kinds)) != len(event_kinds)
+        ):
+            raise ValueError("event_kinds must be a non-empty unique tuple of strings")
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        captured = self._db.core_read_execution_page(
+            str(execution_id),
+            after_sequence=after_sequence,
+            event_kinds=event_kinds,
+            limit=limit,
+        )
+        if captured is None:
+            return None
+        row = captured["execution"]
+        projection = project_execution(
+            self._state_from_row(
+                row,
+                commands=captured["commands"],
+                events=captured["observation_events"],
+            ),
+            latest_event_sequence=captured["read_watermark"],
+        )
+        event_rows = captured["events"]
+        return AtomicProjectionPage(
+            projection=projection,
+            execution_revision=int(row["state_revision"]),
+            read_watermark=captured["read_watermark"],
+            latest_important_event_sequence=captured[
+                "latest_important_event_sequence"
+            ],
+            events=tuple(event_rows[:limit]),
+            has_more=len(event_rows) > limit,
         )
 
     def terminal_created_at(self, execution_id: ExecutionId) -> float:

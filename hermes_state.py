@@ -5735,6 +5735,81 @@ class SessionDB:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def core_read_execution_page(
+        self,
+        execution_id: str,
+        *,
+        after_sequence: int,
+        event_kinds: tuple[str, ...],
+        limit: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Read one execution snapshot and bounded event page atomically.
+
+        The explicit deferred transaction fixes the SQLite read snapshot at the
+        execution-row SELECT.  A concurrent writer may commit in WAL mode, but
+        the commands, observation receipts, watermark, and page below continue
+        to describe the same durable point in time.
+        """
+
+        placeholders = ",".join("?" for _ in event_kinds)
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                execution = self._conn.execute(
+                    "SELECT * FROM core_executions WHERE execution_id=?",
+                    (execution_id,),
+                ).fetchone()
+                if execution is None:
+                    self._conn.commit()
+                    return None
+                read_watermark = max(0, int(execution["next_event_sequence"]) - 1)
+                commands = self._conn.execute(
+                    "SELECT * FROM core_execution_commands WHERE execution_id=? "
+                    "ORDER BY created_at, command_key",
+                    (execution_id,),
+                ).fetchall()
+                observation_events = self._conn.execute(
+                    "SELECT * FROM core_execution_events "
+                    "WHERE execution_id=? AND sequence<=? "
+                    "AND event_kind LIKE 'observation:%' ORDER BY sequence",
+                    (execution_id, read_watermark),
+                ).fetchall()
+                latest_important = self._conn.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) AS sequence "
+                    "FROM core_execution_events WHERE execution_id=? "
+                    "AND sequence<=? AND important=1",
+                    (execution_id, read_watermark),
+                ).fetchone()
+                events = self._conn.execute(
+                    "SELECT * FROM core_execution_events "
+                    "WHERE execution_id=? AND sequence>? AND sequence<=? "
+                    f"AND important=1 AND event_kind IN ({placeholders}) "
+                    "ORDER BY sequence LIMIT ?",
+                    (
+                        execution_id,
+                        after_sequence,
+                        read_watermark,
+                        *event_kinds,
+                        limit + 1,
+                    ),
+                ).fetchall()
+                result = {
+                    "execution": dict(execution),
+                    "commands": [dict(row) for row in commands],
+                    "observation_events": [dict(row) for row in observation_events],
+                    "read_watermark": read_watermark,
+                    "latest_important_event_sequence": int(latest_important["sequence"]),
+                    "events": [dict(row) for row in events],
+                }
+                self._conn.commit()
+                return result
+            except BaseException:
+                try:
+                    self._conn.rollback()
+                except Exception:
+                    pass
+                raise
+
     def core_get_event(self, event_id: str) -> Optional[Dict[str, Any]]:
         """Look up one durable event by its globally unique indexed identity."""
 

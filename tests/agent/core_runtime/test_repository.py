@@ -421,8 +421,10 @@ def test_read_only_open_never_initializes_schema_and_classifies_failures(
 
     schema_less = tmp_path / "schema-less.db"
     sqlite3.connect(schema_less).close()
+    schema_less_before = schema_less.read_bytes()
     result = CoreExecutionRepository.open_read_only(schema_less)
     assert result.status == "schema_missing"
+    assert schema_less.read_bytes() == schema_less_before
     assert sqlite3.connect(schema_less).execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
     ).fetchall() == []
@@ -440,10 +442,106 @@ def test_read_only_open_never_initializes_schema_and_classifies_failures(
 
     corrupt = tmp_path / "corrupt.db"
     corrupt.write_bytes(b"not a sqlite database")
+    corrupt_before = corrupt.read_bytes()
     assert CoreExecutionRepository.open_read_only(corrupt).status == "corrupt"
+    assert corrupt.read_bytes() == corrupt_before
 
     def locked_session_db(*args, **kwargs):
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr("agent.core_runtime.repository.SessionDB", locked_session_db)
     assert CoreExecutionRepository.open_read_only(tmp_path / "state.db").status == "locked"
+
+
+def test_atomic_projection_read_keeps_snapshot_and_events_on_one_watermark(tmp_path):
+    path = tmp_path / "state.db"
+    reader_db = SessionDB(path)
+    writer_db = SessionDB(path)
+    reader = CoreExecutionRepository(reader_db)
+    writer = CoreExecutionRepository(writer_db)
+    envelope = _envelope()
+    reader.admit(envelope, _command(CommandKind.ADMIT))
+    reader.apply_command(_command(CommandKind.QUEUE))
+    reader.allocate_attempt(
+        envelope.execution_id,
+        envelope.execution_fence,
+        lane="agent_io",
+        worker_id="worker-1",
+    )
+    reader.apply_observation(
+        _observation(WorkerObservationKind.STARTING, observation_id="starting")
+    )
+
+    transitioned = False
+
+    def transition_between_snapshot_and_events(sql):
+        nonlocal transitioned
+        if transitioned or "FROM core_execution_events" not in sql:
+            return
+        transitioned = True
+        writer.apply_observation(
+            _observation(WorkerObservationKind.COMPLETED, observation_id="completed")
+        )
+
+    reader_db._conn.set_trace_callback(transition_between_snapshot_and_events)
+    try:
+        captured = reader.read_projection_page(
+            envelope.execution_id,
+            after_sequence=0,
+            event_kinds=(
+                "command:admit",
+                "observation:starting",
+                "observation:completed",
+            ),
+            limit=10,
+        )
+        latest = writer.read_projection_page(
+            envelope.execution_id,
+            after_sequence=0,
+            event_kinds=(
+                "command:admit",
+                "observation:starting",
+                "observation:completed",
+            ),
+            limit=10,
+        )
+    finally:
+        reader_db._conn.set_trace_callback(None)
+        writer_db.close()
+        reader_db.close()
+
+    assert transitioned
+    assert captured is not None
+    assert captured.projection.terminal_state is None
+    assert captured.read_watermark == 4
+    assert [event["sequence"] for event in captured.events] == [1, 4]
+    assert latest is not None
+    assert latest.projection.terminal_state is TerminalState.COMPLETED
+    assert latest.read_watermark == 5
+    assert [event["sequence"] for event in latest.events] == [1, 4, 5]
+
+
+def test_read_only_projection_query_preserves_database_bytes(tmp_path):
+    path = tmp_path / "state.db"
+    writable = CoreExecutionRepository(SessionDB(path))
+    envelope = _envelope()
+    writable.admit(envelope, _command(CommandKind.ADMIT))
+    writable.close()
+    before = path.read_bytes()
+
+    opened = CoreExecutionRepository.open_read_only(path)
+    assert opened.status == "ok"
+    assert opened.repository is not None
+    try:
+        page = opened.repository.read_projection_page(
+            envelope.execution_id,
+            after_sequence=0,
+            event_kinds=("command:admit",),
+            limit=10,
+        )
+        assert page is not None
+        assert page.read_watermark == 1
+    finally:
+        opened.repository.close()
+
+    assert path.read_bytes() == before
