@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
+import math
 import re
 from types import MappingProxyType
 from typing import Callable, Mapping
@@ -61,6 +62,7 @@ _CURSOR_FIELDS = {
 }
 _BASE64URL_SEGMENT = re.compile(r"[A-Za-z0-9_-]+\Z")
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_EXECUTOR_ID = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\Z")
 _MAX_UINT63 = 9_223_372_036_854_775_807
@@ -119,6 +121,10 @@ def _format_timestamp(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace(
         "+00:00", "Z"
     )
+
+
+def _format_epoch_timestamp(value: float) -> str:
+    return _format_timestamp(datetime.fromtimestamp(value, tz=timezone.utc))
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +200,10 @@ class BoundedExecutionProjection:
     thread_key: ThreadKey | None
     parent_execution_id: ExecutionId | None
     child_invocation_id: ChildInvocationId | None
+    created_at: float
+    updated_at: float
+    terminal_at: float | None
+    registered_executor_id: str
     execution_phase: ExecutionPhase
     cancel_phase: CancelPhase
     terminal_state: TerminalState | None
@@ -218,6 +228,23 @@ class BoundedExecutionProjection:
         _optional_exact(self.thread_key, ThreadKey, "thread_key")
         _optional_exact(self.parent_execution_id, ExecutionId, "parent_execution_id")
         _optional_exact(self.child_invocation_id, ChildInvocationId, "child_invocation_id")
+        for label in ("created_at", "updated_at"):
+            value = getattr(self, label)
+            if type(value) is not float or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{label} must be a finite non-negative float")
+        if self.updated_at < self.created_at:
+            raise ValueError("updated_at must not precede created_at")
+        if self.terminal_at is not None and (
+            type(self.terminal_at) is not float
+            or not math.isfinite(self.terminal_at)
+            or not self.created_at <= self.terminal_at <= self.updated_at
+        ):
+            raise ValueError("terminal_at must be bounded by execution timestamps")
+        if (
+            type(self.registered_executor_id) is not str
+            or _EXECUTOR_ID.fullmatch(self.registered_executor_id) is None
+        ):
+            raise ValueError("registered_executor_id is invalid")
         if type(self.execution_phase) is not ExecutionPhase:
             raise TypeError("execution_phase must be an exact ExecutionPhase")
         if type(self.cancel_phase) is not CancelPhase:
@@ -245,6 +272,8 @@ class BoundedExecutionProjection:
             if type(value) is not tuple or not all(type(item) is str for item in value):
                 raise TypeError(f"{label} must be an immutable tuple of strings")
         if self.terminal_state is None:
+            if self.terminal_at is not None:
+                raise ValueError("non-terminal projection cannot expose terminal_at")
             if self.summary is not None or any(
                 (
                     self.verification,
@@ -255,8 +284,11 @@ class BoundedExecutionProjection:
                 )
             ):
                 raise ValueError("non-terminal projection cannot expose terminal outcome fields")
-        elif self.summary is None:
-            raise ValueError("terminal projection requires a protected summary")
+        else:
+            if self.terminal_at is None:
+                raise ValueError("terminal projection requires terminal_at")
+            if self.summary is None:
+                raise ValueError("terminal projection requires a protected summary")
 
     def canonical_value(self) -> tuple[tuple[str, object], ...]:
         return (
@@ -267,6 +299,15 @@ class BoundedExecutionProjection:
             ("thread_key", self.thread_key),
             ("parent_execution_id", self.parent_execution_id),
             ("child_invocation_id", self.child_invocation_id),
+            ("created_at", _format_epoch_timestamp(self.created_at)),
+            ("updated_at", _format_epoch_timestamp(self.updated_at)),
+            (
+                "terminal_at",
+                None
+                if self.terminal_at is None
+                else _format_epoch_timestamp(self.terminal_at),
+            ),
+            ("registered_executor_id", self.registered_executor_id),
             ("execution_phase", self.execution_phase.value),
             ("cancel_phase", self.cancel_phase.value),
             ("terminal_state", None if self.terminal_state is None else self.terminal_state.value),
@@ -519,6 +560,10 @@ class CoreProjectionReader:
             thread_key=envelope.thread_key,
             parent_execution_id=envelope.parent_execution_id,
             child_invocation_id=envelope.child_invocation_id,
+            created_at=captured.created_at,
+            updated_at=captured.updated_at,
+            terminal_at=captured.terminal_at,
+            registered_executor_id=captured.registered_executor_id,
             execution_phase=durable.execution_phase,
             cancel_phase=durable.cancel_phase,
             terminal_state=durable.terminal_state,

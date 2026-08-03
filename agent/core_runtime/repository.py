@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import sqlite3
 import time
@@ -106,11 +107,43 @@ class AtomicProjectionPage:
     """One execution projection and event slice from one SQLite read snapshot."""
 
     projection: ExecutionProjection
+    created_at: float
+    updated_at: float
+    terminal_at: float | None
+    registered_executor_id: str
     execution_revision: int
     read_watermark: int
     latest_important_event_sequence: int
     events: tuple[dict[str, Any], ...]
     has_more: bool
+
+    def __post_init__(self) -> None:
+        for label in ("created_at", "updated_at"):
+            value = getattr(self, label)
+            if type(value) is not float or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{label} must be a finite non-negative float")
+        if self.updated_at < self.created_at:
+            raise ValueError("updated_at must not precede created_at")
+        if self.terminal_at is not None and (
+            type(self.terminal_at) is not float
+            or not math.isfinite(self.terminal_at)
+            or not self.created_at <= self.terminal_at <= self.updated_at
+        ):
+            raise ValueError("terminal_at must be bounded by execution timestamps")
+        identifier = self.registered_executor_id
+        if (
+            type(identifier) is not str
+            or not identifier
+            or len(identifier) > 64
+            or not identifier[0].islower()
+            or any(
+                character not in "abcdefghijklmnopqrstuvwxyz0123456789_.-"
+                for character in identifier
+            )
+        ):
+            raise ValueError("registered_executor_id is invalid")
+        if (self.projection.terminal_state is None) != (self.terminal_at is None):
+            raise ValueError("terminal_at must match terminal projection state")
 
 
 def _json_text(value: Any) -> str:
@@ -612,6 +645,12 @@ class CoreExecutionRepository:
         event_rows = captured["events"]
         return AtomicProjectionPage(
             projection=projection,
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+            terminal_at=(
+                None if row["terminal_at"] is None else float(row["terminal_at"])
+            ),
+            registered_executor_id=str(row["seam"]),
             execution_revision=int(row["state_revision"]),
             read_watermark=captured["read_watermark"],
             latest_important_event_sequence=captured[

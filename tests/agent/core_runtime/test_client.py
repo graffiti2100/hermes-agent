@@ -1,0 +1,471 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+from inspect import signature
+from threading import Event, current_thread
+
+import pytest
+
+from agent.core_client_public import (
+    AdmitRequestV1,
+    ApprovalChoiceV1,
+    CancelReasonCodeV1,
+    CancelRequestV1,
+    CommandKeyV1,
+    ControlHeaderV1,
+    CoreClientErrorV1,
+    CoreErrorCodeV1,
+    ExecutionClassV1,
+    ExecutionEventQueryV1,
+    ExecutionSnapshotV1,
+    ReceiptDispositionV1,
+    RespondApprovalRequestV1,
+    canonical_sha256,
+)
+from agent.core_contracts import (
+    CapabilityManifestRevision,
+    CredentialGrantId,
+    CredentialGrantRevision,
+    ExecutionAttemptId,
+    ExecutionClass,
+    ExecutionId,
+    ExecutionProfileRevision,
+    RequestId,
+    ResourceBindingRevision,
+    RuntimeDomainId,
+)
+from agent.core_runtime.client import (
+    CoreAuthorityState,
+    CoreControlBindingV1,
+    CoreOwnedAllocation,
+    CoreQueryBindingV1,
+)
+from agent.core_runtime.executor_registry import (
+    ExecutorDefinition,
+    ExecutorRegistry,
+    RegisteredExecutorProfile,
+)
+from agent.core_runtime.models import TerminalOutcome, TerminalState, WorkerObservation, WorkerObservationKind
+from agent.core_runtime.projection import CoreProjectionReader, CursorSecurityContext
+from agent.core_runtime.repository import CoreExecutionRepository
+from agent.core_runtime.service import CoreExecutionService
+from hermes_state import SessionDB
+
+
+CONTRACT_DIGEST = "c" * 64
+REVISION_DIGEST = "d" * 64
+
+
+class HoldingAdapter:
+    def __init__(self) -> None:
+        self.started = Event()
+        self.release = Event()
+
+    def start(self, context, observation_sink) -> None:
+        self.context = context
+        self.observation_sink = observation_sink
+        self.started.set()
+        self.release.wait(5)
+
+    def request_cancel(self, context, reason):
+        self.release.set()
+        return WorkerObservation(
+            observation_id=RequestId("cancel-observation"),
+            execution_id=context.execution_id,
+            fence=context.fence,
+            kind=WorkerObservationKind.CANCEL_ACKNOWLEDGED,
+            outcome=TerminalOutcome(TerminalState.CANCELLED, "cancelled"),
+        )
+
+    def close(self) -> None:
+        self.release.set()
+
+
+def _header(
+    registry_digest: str,
+    request_id: str,
+    *,
+    contract_digest: str = CONTRACT_DIGEST,
+    generation: int = 4,
+) -> ControlHeaderV1:
+    return ControlHeaderV1(
+        "1",
+        contract_digest,
+        "domain-1",
+        generation,
+        registry_digest,
+        CommandKeyV1("domain-1", request_id),
+    )
+
+
+def _admit(
+    registry_digest: str,
+    request_id: str = "admit-1",
+    *,
+    payload: dict[str, object] | None = None,
+    contract_digest: str = CONTRACT_DIGEST,
+    generation: int = 4,
+) -> AdmitRequestV1:
+    value = {"prompt": "bounded"} if payload is None else payload
+    return AdmitRequestV1(
+        header=_header(
+            registry_digest,
+            request_id,
+            contract_digest=contract_digest,
+            generation=generation,
+        ),
+        execution_class=ExecutionClassV1.MANAGED_ROOT,
+        thread_key="thread-1",
+        parent_execution_id=None,
+        child_invocation_id=None,
+        registered_executor_id="managed_agent",
+        input=value,
+        payload_fingerprint=canonical_sha256(value),
+    )
+
+
+def _projection_reader(repository: CoreExecutionRepository) -> CoreProjectionReader:
+    return CoreProjectionReader(
+        repository,
+        cursor_security=CursorSecurityContext(
+            runtime_domain_id=RuntimeDomainId("domain-1"),
+            principal_id="principal-1",
+            active_kid="cursor-key-1",
+            keyring={"cursor-key-1": b"test-only-cursor-key"},
+            clock=lambda: datetime(2026, 8, 3, tzinfo=timezone.utc),
+        ),
+    )
+
+
+@pytest.fixture()
+def client_stack(tmp_path):
+    db = SessionDB(db_path=tmp_path / "state.db")
+    repository = CoreExecutionRepository(db)
+    service = CoreExecutionService(repository)
+    captured: list[tuple[object, object, str]] = []
+    adapters: list[HoldingAdapter] = []
+
+    def factory(bound, context):
+        captured.append((bound, context, current_thread().name))
+        adapter = HoldingAdapter()
+        adapters.append(adapter)
+        return adapter
+
+    definition = ExecutorDefinition(
+        registered_executor_id="managed_agent",
+        execution_classes=(ExecutionClass.MANAGED_ROOT,),
+        lane="agent_io",
+        profile=RegisteredExecutorProfile(
+            ExecutionProfileRevision("managed-profile", 2, REVISION_DIGEST),
+            "managed_agent",
+        ),
+        factory_generation=9,
+        factory=factory,
+    )
+    registry = ExecutorRegistry((definition,))
+    authority = CoreAuthorityState(
+        runtime_domain_id="domain-1",
+        contract_digest=CONTRACT_DIGEST,
+        adoption_generation=4,
+        runtime_epoch=6,
+    )
+    serial = iter(range(1, 100))
+
+    def allocate(_bound, _definition):
+        number = next(serial)
+        return CoreOwnedAllocation(
+            execution_id=ExecutionId(f"execution-{number}"),
+            execution_attempt_id=ExecutionAttemptId(f"attempt-{number}"),
+            resource_binding_revision=ResourceBindingRevision(
+                "resources", 1, REVISION_DIGEST
+            ),
+            capability_manifest_revision=CapabilityManifestRevision(
+                "capabilities", 1, REVISION_DIGEST
+            ),
+            credential_grant_revision=CredentialGrantRevision(
+                CredentialGrantId("credential-grant"), 1, REVISION_DIGEST
+            ),
+        )
+
+    control = CoreControlBindingV1(
+        service=service,
+        registry=registry,
+        authority_provider=lambda: authority,
+        allocation_provider=allocate,
+    )
+    service.start()
+    yield db, repository, service, registry, control, captured, adapters, authority
+    for adapter in adapters:
+        adapter.release.set()
+    service.stop(drain=False, timeout=1)
+    db.close()
+
+
+def test_unknown_executor_raw_injection_and_lane_override_fail_closed(client_stack):
+    _db, _repository, _service, registry, control, _captured, _adapters, _authority = client_stack
+    request = replace(
+        _admit(registry.digest), registered_executor_id="unknown_executor"
+    )
+    with pytest.raises(CoreClientErrorV1) as exc_info:
+        control.admit(request)
+    assert exc_info.value.code is CoreErrorCodeV1.INVALID_REQUEST
+
+    assert tuple(signature(control.admit).parameters) == ("request",)
+    base = _admit(registry.digest)
+    with pytest.raises(TypeError):
+        AdmitRequestV1(
+            header=base.header,
+            execution_class=base.execution_class,
+            thread_key=base.thread_key,
+            parent_execution_id=base.parent_execution_id,
+            child_invocation_id=base.child_invocation_id,
+            registered_executor_id=base.registered_executor_id,
+            input=base.input,
+            payload_fingerprint=base.payload_fingerprint,
+            adapter=object(),  # type: ignore[call-arg]
+            lane="external_io",  # type: ignore[call-arg]
+        )
+
+
+def test_factory_receives_only_bound_input_and_core_context_and_registry_owns_profile_lane(
+    client_stack,
+):
+    _db, _repository, _service, registry, control, captured, adapters, _authority = client_stack
+    receipt = control.admit(_admit(registry.digest))
+    assert receipt.disposition is ReceiptDispositionV1.APPLIED
+    assert adapters[0].started.wait(1)
+    bound, context, thread_name = captured[0]
+    assert thread_name == "core-control"
+    assert bound.registered_executor_id == "managed_agent"
+    assert context.lane == "agent_io"
+    assert context.execution_profile_revision.profile_id == "managed-profile"
+    assert context.fence.agent_generation.value == 9
+    assert not hasattr(bound, "adapter")
+    assert not hasattr(bound, "lane")
+    assert not hasattr(context, "credential_material")
+
+
+def test_every_control_validates_contract_registry_and_authority_before_new_work(
+    client_stack,
+):
+    _db, _repository, _service, registry, control, _captured, _adapters, _authority = client_stack
+    bad_admit = _admit(registry.digest, contract_digest="e" * 64)
+    with pytest.raises(CoreClientErrorV1) as contract_error:
+        control.admit(bad_admit)
+    assert contract_error.value.code is CoreErrorCodeV1.CONTRACT_DIGEST_MISMATCH
+
+    cancel = CancelRequestV1(
+        _header("f" * 64, "cancel-1"),
+        "execution-1",
+        CancelReasonCodeV1.USER_REQUESTED,
+        "bounded",
+        None,
+    )
+    with pytest.raises(CoreClientErrorV1) as registry_error:
+        control.cancel(cancel)
+    assert registry_error.value.code is CoreErrorCodeV1.REGISTRY_DIGEST_MISMATCH
+
+    approval = RespondApprovalRequestV1(
+        _header(registry.digest, "approval-1", generation=3),
+        "execution-1",
+        "approval-1",
+        1,
+        ApprovalChoiceV1.ONCE,
+        1,
+    )
+    with pytest.raises(CoreClientErrorV1) as generation_error:
+        control.respond_approval(approval)
+    assert generation_error.value.code is CoreErrorCodeV1.AUTHORITY_GENERATION_STALE
+
+
+def test_public_control_uses_service_fifo_and_stopped_service_rejects(client_stack):
+    _db, _repository, service, registry, control, captured, _adapters, _authority = client_stack
+    control.admit(_admit(registry.digest))
+    assert captured[0][2] == "core-control"
+    service.stop(drain=False, timeout=1)
+    with pytest.raises(CoreClientErrorV1) as exc_info:
+        control.admit(_admit(registry.digest, "after-stop"))
+    assert exc_info.value.code is CoreErrorCodeV1.NOT_ACCEPTING
+
+
+def test_exact_duplicate_precedes_mutable_registry_resolution_and_changed_request_conflicts(
+    client_stack,
+):
+    _db, _repository, _service, registry, control, _captured, _adapters, _authority = client_stack
+    request = _admit(registry.digest)
+    reviewed_digest = registry.digest
+    first = control.admit(request)
+    definition = registry.definitions["managed_agent"]
+    object.__setattr__(definition, "lane", "maintenance")
+
+    duplicate = control.admit(request)
+    assert duplicate.disposition is ReceiptDispositionV1.EXACT_DUPLICATE
+    assert duplicate.command_fingerprint == first.command_fingerprint
+    assert duplicate.execution_id == first.execution_id
+
+    changed = _admit(reviewed_digest, payload={"prompt": "changed"})
+    with pytest.raises(CoreClientErrorV1) as exc_info:
+        control.admit(changed)
+    assert exc_info.value.code is CoreErrorCodeV1.CONFLICT
+    assert exc_info.value.details["reason"] == "command_fingerprint"
+
+
+def test_exact_admit_replay_validates_current_authority_after_fingerprint_match(
+    client_stack,
+):
+    _db, _repository, _service, registry, control, _captured, _adapters, authority = client_stack
+    request = _admit(registry.digest)
+    control.admit(request)
+    object.__setattr__(authority, "adoption_generation", 5)
+
+    changed = _admit(registry.digest, payload={"prompt": "changed"})
+    with pytest.raises(CoreClientErrorV1) as conflict:
+        control.admit(changed)
+    assert conflict.value.code is CoreErrorCodeV1.CONFLICT
+    assert conflict.value.details["reason"] == "command_fingerprint"
+
+    with pytest.raises(CoreClientErrorV1) as stale:
+        control.admit(request)
+    assert stale.value.code is CoreErrorCodeV1.AUTHORITY_GENERATION_STALE
+    assert stale.value.current_adoption_generation == 5
+
+
+def test_exact_cancel_replay_validates_current_authority(client_stack):
+    _db, _repository, _service, registry, control, _captured, adapters, authority = client_stack
+    admitted = control.admit(_admit(registry.digest))
+    assert adapters[0].started.wait(1)
+    request = CancelRequestV1(
+        _header(registry.digest, "cancel-stale"),
+        admitted.execution_id,
+        CancelReasonCodeV1.USER_REQUESTED,
+        "bounded",
+        None,
+    )
+    control.cancel(request)
+    object.__setattr__(authority, "adoption_generation", 5)
+
+    with pytest.raises(CoreClientErrorV1) as stale:
+        control.cancel(request)
+    assert stale.value.code is CoreErrorCodeV1.AUTHORITY_GENERATION_STALE
+    assert stale.value.current_adoption_generation == 5
+
+
+def test_query_binding_is_read_only_credential_free_and_returns_bounded_task2_dtos(
+    client_stack,
+):
+    db, repository, _service, registry, control, _captured, _adapters, authority = client_stack
+    receipt = control.admit(_admit(registry.digest))
+    assert _adapters[0].started.wait(1)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+    changes_before = db._conn.total_changes
+    snapshot = query.get_execution(receipt.execution_id)
+    assert type(snapshot) is ExecutionSnapshotV1
+    assert not hasattr(snapshot, "credential_grant_revision")
+    assert not hasattr(query, "service")
+    assert not hasattr(query, "adapter")
+    assert not hasattr(query, "keyring")
+    assert db._conn.total_changes == changes_before
+
+    page = query.read_events(ExecutionEventQueryV1(receipt.execution_id, None, 10))
+    assert page.snapshot.execution_id == receipt.execution_id
+    with pytest.raises(CoreClientErrorV1) as unsupported:
+        query.get_command_receipt(CommandKeyV1("domain-1", "unknown"))
+    assert unsupported.value.code in {
+        CoreErrorCodeV1.NOT_FOUND,
+        CoreErrorCodeV1.UNAVAILABLE,
+    }
+
+
+def test_query_event_cursor_is_signed_continuable_and_read_only(client_stack):
+    db, repository, _service, registry, control, _captured, adapters, authority = client_stack
+    receipt = control.admit(_admit(registry.digest))
+    assert adapters[0].started.wait(1)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+    changes_before = db._conn.total_changes
+
+    first = query.read_events(ExecutionEventQueryV1(receipt.execution_id, None, 1))
+    assert first.has_more
+    assert first.next_cursor is not None
+    assert first.next_cursor.count(".") == 1
+    continuation = query.read_events(
+        ExecutionEventQueryV1(receipt.execution_id, first.next_cursor, 1)
+    )
+
+    assert continuation.snapshot.execution_id == receipt.execution_id
+    assert db._conn.total_changes == changes_before
+
+
+def test_query_snapshot_uses_atomic_page_metadata_without_second_event_read(
+    client_stack, monkeypatch
+):
+    (
+        _db,
+        repository,
+        service,
+        registry,
+        control,
+        _captured,
+        adapters,
+        authority,
+    ) = client_stack
+    receipt = control.admit(_admit(registry.digest))
+    assert adapters[0].started.wait(1)
+    adapters[0].observation_sink(
+        WorkerObservation(
+            observation_id=RequestId("complete-for-atomic-snapshot"),
+            execution_id=adapters[0].context.execution_id,
+            fence=adapters[0].context.fence,
+            kind=WorkerObservationKind.COMPLETED,
+            outcome=TerminalOutcome(TerminalState.COMPLETED, "atomic snapshot"),
+        )
+    )
+    adapters[0].release.set()
+    service.wait_terminal(ExecutionId(receipt.execution_id), timeout=2)
+
+    created_at = datetime(2026, 8, 3, 1, 2, 3, tzinfo=timezone.utc).timestamp()
+    updated_at = datetime(2026, 8, 3, 4, 5, 6, tzinfo=timezone.utc).timestamp()
+    terminal_at = datetime(2026, 8, 3, 4, 5, 5, tzinfo=timezone.utc).timestamp()
+    original_read = repository.read_projection_page
+    page_reads = 0
+
+    def atomic_page(*args, **kwargs):
+        nonlocal page_reads
+        page_reads += 1
+        page = original_read(*args, **kwargs)
+        assert page is not None
+        return replace(
+            page,
+            created_at=created_at,
+            updated_at=updated_at,
+            terminal_at=terminal_at,
+            registered_executor_id="managed_agent",
+        )
+
+    def forbidden_event_reread(*_args, **_kwargs):
+        raise AssertionError("snapshot must not reread repository events")
+
+    monkeypatch.setattr(repository, "read_projection_page", atomic_page)
+    monkeypatch.setattr(repository, "events", forbidden_event_reread)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+
+    snapshot = query.get_execution(receipt.execution_id)
+    page = query.read_events(ExecutionEventQueryV1(receipt.execution_id, None, 10))
+
+    assert page_reads == 2
+    for value in (snapshot, page.snapshot):
+        assert value.created_at == "2026-08-03T01:02:03.000Z"
+        assert value.updated_at == "2026-08-03T04:05:06.000Z"
+        assert value.terminal_at == "2026-08-03T04:05:05.000Z"

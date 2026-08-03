@@ -274,6 +274,32 @@ def test_projection_exposes_only_bounded_identity_lineage_and_protected_outcome(
     assert not hasattr(projection, "credential_grant_revision")
 
 
+def test_atomic_projection_page_preserves_execution_row_public_metadata(reader_stack):
+    repository, reader = reader_stack
+    envelope = _terminal_execution(repository)
+
+    row = repository._db.core_get_execution(str(envelope.execution_id))
+    captured = repository.read_projection_page(
+        envelope.execution_id,
+        after_sequence=0,
+        event_kinds=("command:admit", "observation:completed"),
+        limit=10,
+    )
+    projection = reader.get(envelope.execution_id)
+
+    assert row is not None
+    assert captured is not None
+    assert projection is not None
+    assert captured.created_at == float(row["created_at"])
+    assert captured.updated_at == float(row["updated_at"])
+    assert captured.terminal_at == float(row["terminal_at"])
+    assert captured.registered_executor_id == "unspecified"
+    assert projection.created_at == captured.created_at
+    assert projection.updated_at == captured.updated_at
+    assert projection.terminal_at == captured.terminal_at
+    assert projection.registered_executor_id == captured.registered_executor_id
+
+
 def test_query_since_sequence_filters_plumbing_and_pages_public_events(reader_stack):
     repository, reader = reader_stack
     envelope = _terminal_execution(repository)

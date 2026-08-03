@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from dataclasses import replace
+from inspect import signature
 from threading import Event, Lock, Thread, current_thread
 import time
 
@@ -331,6 +332,34 @@ def test_duplicate_cancel_command_does_not_signal_adapter_twice(service):
     service.request_cancel(ExecutionId("cancel-idempotent"), command_key, request_id)
     time.sleep(0.05)
     assert blocked.cancel_calls == 1
+    blocked.complete()
+
+
+def test_cancel_command_has_one_canonical_command_identity(service):
+    blocked = BlockingAdapter(acknowledge_cancel=False)
+    service.admit(
+        _envelope("canonical-cancel"),
+        AdapterSpec("canonical-cancel", "agent_io", blocked),
+        _command_key("canonical-cancel"),
+    )
+    assert blocked.started.wait(1)
+    command_key = _command_key("canonical-cancel", "cancel")
+
+    projection = service.request_cancel_command(
+        ExecutionId("canonical-cancel"),
+        command_key,
+        reason="user_requested:bounded",
+    )
+    assert projection.cancel_phase in {
+        CancelPhase.CANCEL_REQUESTED,
+        CancelPhase.CANCELLING,
+        CancelPhase.CANCEL_FAILED,
+    }
+    assert tuple(signature(service.request_cancel_command).parameters) == (
+        "execution_id",
+        "command_key",
+        "reason",
+    )
     blocked.complete()
 
 

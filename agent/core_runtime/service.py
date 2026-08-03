@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum
 from itertools import count
+import json
 from queue import Empty, Full, Queue
 from threading import BoundedSemaphore, Event, Lock, Thread, current_thread
 import time
@@ -72,6 +73,21 @@ class ControlQueueFull(CoreServiceError):
 
 class ServiceControlFailed(CoreServiceError):
     """The serialized control owner failed or could not complete shutdown."""
+
+
+@dataclass(frozen=True, slots=True)
+class DurableControlResult:
+    """Internal durable receipt data persisted in the existing command row."""
+
+    command_key: CommandKey
+    request_fingerprint: str
+    command_kind: CommandKind
+    execution_id: ExecutionId
+    execution_revision: int
+    adoption_generation: int
+    accepted_at: float
+    terminal_state: TerminalState | None
+    exact_duplicate: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,6 +489,8 @@ class CoreExecutionService:
         envelope: ExecutionAdmissionEnvelope,
         spec: AdapterSpec,
         command_key: CommandKey,
+        *,
+        request_fingerprint: str | None = None,
     ) -> ExecutionProjection:
         if not self._accepting or self._lanes is None:
             raise ServiceNotAccepting("Core service is not accepting admissions")
@@ -480,7 +498,11 @@ class CoreExecutionService:
             command_key=command_key,
             execution_id=envelope.execution_id,
             kind=CommandKind.ADMIT,
-            request_fingerprint=self._admission_fingerprint(envelope, spec),
+            request_fingerprint=(
+                self._admission_fingerprint(envelope, spec)
+                if request_fingerprint is None
+                else request_fingerprint
+            ),
         )
         existing = self._repository.query(envelope.execution_id)
         if existing is not None:
@@ -542,6 +564,177 @@ class CoreExecutionService:
         except BaseException:
             reservation.cancel()
             raise
+
+    @staticmethod
+    def _public_result_json(result: DurableControlResult) -> str:
+        return json.dumps(
+            {
+                "adoption_generation": result.adoption_generation,
+                "command_kind": result.command_kind.value,
+                "execution_id": str(result.execution_id),
+                "execution_revision": result.execution_revision,
+                "terminal_state": (
+                    None
+                    if result.terminal_state is None
+                    else result.terminal_state.value
+                ),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    def _command_row_on_control(self, command_key: CommandKey):
+        key_text = canonical_json_bytes(command_key).decode("utf-8")
+        return self._repository._db._conn.execute(
+            "SELECT * FROM core_execution_commands WHERE command_key=?",
+            (key_text,),
+        ).fetchone()
+
+    def _lookup_public_result_on_control(
+        self,
+        command_key: CommandKey,
+        request_fingerprint: str,
+        command_kind: CommandKind,
+    ) -> DurableControlResult | None:
+        row = self._command_row_on_control(command_key)
+        if row is None:
+            return None
+        if (
+            row["request_fingerprint"] != request_fingerprint
+            or row["command_kind"] != command_kind.value
+        ):
+            raise RepositoryConflict("command identity conflicts with durable truth")
+        try:
+            value = json.loads(row["result_json"])
+            if set(value) != {
+                "adoption_generation",
+                "command_kind",
+                "execution_id",
+                "execution_revision",
+                "terminal_state",
+            }:
+                raise ValueError("durable public result is incomplete")
+            if value["command_kind"] != command_kind.value:
+                raise ValueError("durable public command kind changed")
+            terminal = (
+                None
+                if value["terminal_state"] is None
+                else TerminalState(value["terminal_state"])
+            )
+            return DurableControlResult(
+                command_key=command_key,
+                request_fingerprint=request_fingerprint,
+                command_kind=command_kind,
+                execution_id=ExecutionId(value["execution_id"]),
+                execution_revision=value["execution_revision"],
+                adoption_generation=value["adoption_generation"],
+                accepted_at=float(row["created_at"]),
+                terminal_state=terminal,
+                exact_duplicate=True,
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise RepositoryConflict(
+                "durable command has no valid public receipt"
+            ) from exc
+
+    def _persist_public_result_on_control(
+        self, result: DurableControlResult
+    ) -> DurableControlResult:
+        key_text = canonical_json_bytes(result.command_key).decode("utf-8")
+        result_json = self._public_result_json(result)
+
+        def update(conn):
+            changed = conn.execute(
+                "UPDATE core_execution_commands SET result_json=? "
+                "WHERE command_key=? AND result_json='{}'",
+                (result_json, key_text),
+            ).rowcount
+            row = conn.execute(
+                "SELECT result_json FROM core_execution_commands WHERE command_key=?",
+                (key_text,),
+            ).fetchone()
+            if row is None or (changed == 0 and row["result_json"] != result_json):
+                raise RepositoryConflict("durable public receipt conflicts")
+
+        self._repository._db._execute_write(update)
+        return result
+
+    def replay_public_command(
+        self,
+        command_key: CommandKey,
+        request_fingerprint: str,
+        command_kind: CommandKind,
+    ) -> DurableControlResult | None:
+        """Check durable identity before callers resolve mutable registry policy."""
+
+        if type(command_key) is not CommandKey:
+            raise TypeError("command_key must be an exact CommandKey")
+        if type(command_kind) is not CommandKind:
+            raise TypeError("command_kind must be an exact CommandKind")
+        return self._call(
+            lambda: self._lookup_public_result_on_control(
+                command_key, request_fingerprint, command_kind
+            )
+        )
+
+    def admit_registered(
+        self,
+        command_key: CommandKey,
+        request_fingerprint: str,
+        adoption_generation: int,
+        prepare: Callable[[], tuple[ExecutionAdmissionEnvelope, AdapterSpec]],
+    ) -> DurableControlResult:
+        """Resolve and admit one registered executor inside the sole control FIFO."""
+
+        if type(command_key) is not CommandKey:
+            raise TypeError("command_key must be an exact CommandKey")
+        if type(adoption_generation) is not int or adoption_generation < 1:
+            raise ValueError("adoption_generation must be positive")
+        if not callable(prepare):
+            raise TypeError("prepare must be callable")
+
+        def apply() -> DurableControlResult:
+            existing = self._lookup_public_result_on_control(
+                command_key, request_fingerprint, CommandKind.ADMIT
+            )
+            if existing is not None:
+                return existing
+            prepared = prepare()
+            if type(prepared) is not tuple or len(prepared) != 2:
+                raise TypeError("prepare must return an exact envelope/spec tuple")
+            envelope, spec = prepared
+            if (
+                type(envelope) is not ExecutionAdmissionEnvelope
+                or type(spec) is not AdapterSpec
+            ):
+                raise TypeError("prepare returned invalid Core admission values")
+            if envelope.request_id != command_key.request_id:
+                raise ValueError("envelope request_id must equal command_key.request_id")
+            if envelope.execution_fence.owner_generation.value != adoption_generation:
+                raise ValueError("allocation owner generation does not match authority")
+            projection = self._admit_on_control(
+                envelope,
+                spec,
+                command_key,
+                request_fingerprint=request_fingerprint,
+            )
+            row = self._command_row_on_control(command_key)
+            if row is None:
+                raise ServiceControlFailed("admission command receipt was not persisted")
+            return self._persist_public_result_on_control(
+                DurableControlResult(
+                    command_key=command_key,
+                    request_fingerprint=request_fingerprint,
+                    command_kind=CommandKind.ADMIT,
+                    execution_id=envelope.execution_id,
+                    execution_revision=projection.latest_event_sequence,
+                    adoption_generation=adoption_generation,
+                    accepted_at=float(row["created_at"]),
+                    terminal_state=projection.terminal_state,
+                )
+            )
+
+        return self._call(apply)
 
     def _system_observation(
         self,
@@ -668,7 +861,97 @@ class CoreExecutionService:
             raise ValueError("reason must be non-empty")
         return self._call(
             lambda: self._cancel_on_control(
-                execution_id, command_key, request_id, reason
+                execution_id,
+                command_key,
+                reason,
+                request_fingerprint=sha256_bytes(
+                    canonical_json_bytes((request_id, reason))
+                ),
+            )
+        )
+
+    def cancel_registered(
+        self,
+        execution_id: ExecutionId,
+        command_key: CommandKey,
+        request_fingerprint: str,
+        adoption_generation: int,
+        *,
+        reason: str,
+        expected_execution_revision: int | None,
+    ) -> DurableControlResult:
+        """Apply a public cancel through the FIFO using one canonical identity."""
+
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        if type(command_key) is not CommandKey:
+            raise TypeError("command_key must be an exact CommandKey")
+        if type(adoption_generation) is not int or adoption_generation < 1:
+            raise ValueError("adoption_generation must be positive")
+        if expected_execution_revision is not None and (
+            type(expected_execution_revision) is not int
+            or expected_execution_revision < 0
+        ):
+            raise ValueError("expected_execution_revision must be non-negative")
+        if type(reason) is not str or not reason:
+            raise ValueError("reason must be non-empty")
+
+        def apply() -> DurableControlResult:
+            existing = self._lookup_public_result_on_control(
+                command_key, request_fingerprint, CommandKind.REQUEST_CANCEL
+            )
+            if existing is not None:
+                return existing
+            before = self._repository.query(execution_id)
+            if before is None:
+                raise RepositoryConflict(f"execution not found: {execution_id}")
+            if (
+                expected_execution_revision is not None
+                and before.latest_event_sequence != expected_execution_revision
+            ):
+                raise RepositoryConflict("execution revision conflicts with durable truth")
+            projection = self._cancel_on_control(
+                execution_id,
+                command_key,
+                reason,
+                request_fingerprint=request_fingerprint,
+            )
+            row = self._command_row_on_control(command_key)
+            if row is None:
+                raise ServiceControlFailed("cancel command receipt was not persisted")
+            return self._persist_public_result_on_control(
+                DurableControlResult(
+                    command_key=command_key,
+                    request_fingerprint=request_fingerprint,
+                    command_kind=CommandKind.REQUEST_CANCEL,
+                    execution_id=execution_id,
+                    execution_revision=projection.latest_event_sequence,
+                    adoption_generation=adoption_generation,
+                    accepted_at=float(row["created_at"]),
+                    terminal_state=projection.terminal_state,
+                )
+            )
+
+        return self._call(apply)
+
+    def request_cancel_command(
+        self,
+        execution_id: ExecutionId,
+        command_key: CommandKey,
+        *,
+        reason: str = "requested",
+    ) -> ExecutionProjection:
+        """Canonical cancel seam: CommandKey is the sole request identity."""
+
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        if type(command_key) is not CommandKey:
+            raise TypeError("command_key must be an exact CommandKey")
+        if type(reason) is not str or not reason:
+            raise ValueError("reason must be non-empty")
+        return self._call(
+            lambda: self._cancel_on_control(
+                execution_id, command_key, reason
             )
         )
 
@@ -676,8 +959,9 @@ class CoreExecutionService:
         self,
         execution_id: ExecutionId,
         command_key: CommandKey,
-        request_id: RequestId,
         reason: str,
+        *,
+        request_fingerprint: str | None = None,
     ) -> ExecutionProjection:
         if not self._accepting:
             raise ServiceNotAccepting("Core service is not accepting commands")
@@ -686,8 +970,10 @@ class CoreExecutionService:
             command_key=command_key,
             execution_id=execution_id,
             kind=CommandKind.REQUEST_CANCEL,
-            request_fingerprint=sha256_bytes(
-                canonical_json_bytes((request_id, reason))
+            request_fingerprint=(
+                sha256_bytes(canonical_json_bytes((command_key, reason)))
+                if request_fingerprint is None
+                else request_fingerprint
             ),
         )
         before = self._repository.query(execution_id)
