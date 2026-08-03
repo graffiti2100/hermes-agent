@@ -2030,15 +2030,22 @@ export const ja = defineLocale({
       contextUsage: 'コンテキスト使用状況',
       contextUsagePanel: {
         categories: {
-          conversation: '会話',
+          compression_summaries: '圧縮サマリー',
+          conversation: 'ユーザーとアシスタント',
+          delegation_results: '委任結果',
           mcp: 'MCP',
           memory: 'メモリ',
+          other_tool_results: 'その他のツール結果',
           rules: 'ルール',
-          skills: 'スキル',
+          skills: 'スキルカタログ',
+          skill_payloads: '読み込み済みスキル内容',
           subagent_definitions: 'サブエージェント定義',
           system_prompt: 'システムプロンプト',
-          tool_definitions: 'ツール定義'
+          tool_calls: 'ツール呼び出し',
+          tool_definitions: 'ツール定義',
+          unknown_tool_results: '不明なツール結果'
         },
+        compositionEstimate: tokens => `現在の構成推定：約 ${tokens} tokens`,
         empty: 'コンテキストデータはまだありません',
         loading: '内訳を読み込み中…',
         percentFull: percent => `${percent}% 使用中`,

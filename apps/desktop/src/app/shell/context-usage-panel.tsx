@@ -52,6 +52,8 @@ export function ContextUsagePanel({ currentUsage, requestGateway, sessionId }: C
 
   const contextMax = breakdown?.context_max ?? currentUsage.context_max ?? 0
   const contextUsed = breakdown?.context_used ?? currentUsage.context_used ?? 0
+  const contextUsedSource = breakdown?.context_used_source ?? 'estimated'
+  const contextUsedDisplay = `${contextUsedSource === 'estimated' ? '~' : ''}${compactNumber(contextUsed)}`
 
   const contextPercent = Math.max(
     0,
@@ -75,11 +77,17 @@ export function ContextUsagePanel({ currentUsage, requestGateway, sessionId }: C
         <p className="font-medium text-foreground">{copy.title}</p>
 
         <span className="text-[0.6875rem] text-muted-foreground">
-          {copy.tokenSummary(`~${compactNumber(contextUsed)}`, compactNumber(contextMax))}
+          {copy.tokenSummary(contextUsedDisplay, compactNumber(contextMax))}
         </span>
       </div>
 
       <p className="text-[0.6875rem] text-foreground">{copy.percentFull(contextPercent)}</p>
+
+      {breakdown && (
+        <p className="text-[0.6875rem] text-muted-foreground">
+          {copy.compositionEstimate(compactNumber(breakdown.estimated_total))}
+        </p>
+      )}
 
       <ContextUsageBar categories={categories} segmentTotal={segmentTotal} />
 
@@ -92,7 +100,9 @@ export function ContextUsagePanel({ currentUsage, requestGateway, sessionId }: C
               <span className="truncate text-muted-foreground">{category.label}</span>
             </span>
 
-            <span className="shrink-0 tabular-nums text-foreground">{compactNumber(category.tokens)}</span>
+            <span className="shrink-0 tabular-nums text-foreground">
+              {compactNumber(category.tokens)} · {Math.round((category.tokens / segmentTotal) * 1_000) / 10}%
+            </span>
           </li>
         ))}
       </ul>

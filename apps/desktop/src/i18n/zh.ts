@@ -2210,15 +2210,22 @@ export const zh: Translations = {
       contextUsage: '上下文用量',
       contextUsagePanel: {
         categories: {
-          conversation: '对话',
+          compression_summaries: '压缩摘要',
+          conversation: '用户与助手对话',
+          delegation_results: '子代理结果',
           mcp: 'MCP',
           memory: '记忆',
+          other_tool_results: '其他工具结果',
           rules: '规则',
-          skills: '技能',
+          skills: '技能目录',
+          skill_payloads: '已加载技能内容',
           subagent_definitions: '子代理定义',
           system_prompt: '系统提示词',
-          tool_definitions: '工具定义'
+          tool_calls: '工具调用',
+          tool_definitions: '工具定义',
+          unknown_tool_results: '未知工具结果'
         },
+        compositionEstimate: tokens => `当前组成粗估：约 ${tokens} tokens`,
         empty: '暂无上下文数据',
         loading: '正在加载明细…',
         percentFull: percent => `已用 ${percent}%`,

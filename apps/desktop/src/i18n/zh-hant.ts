@@ -1968,15 +1968,22 @@ export const zhHant = defineLocale({
       contextUsage: '上下文使用量',
       contextUsagePanel: {
         categories: {
-          conversation: '對話',
+          compression_summaries: '壓縮摘要',
+          conversation: '使用者與助理對話',
+          delegation_results: '子代理結果',
           mcp: 'MCP',
           memory: '記憶',
+          other_tool_results: '其他工具結果',
           rules: '規則',
-          skills: '技能',
+          skills: '技能目錄',
+          skill_payloads: '已載入技能內容',
           subagent_definitions: '子代理定義',
           system_prompt: '系統提示詞',
-          tool_definitions: '工具定義'
+          tool_calls: '工具呼叫',
+          tool_definitions: '工具定義',
+          unknown_tool_results: '未知工具結果'
         },
+        compositionEstimate: tokens => `目前組成粗估：約 ${tokens} tokens`,
         empty: '尚無上下文資料',
         loading: '正在載入明細…',
         percentFull: percent => `已用 ${percent}%`,

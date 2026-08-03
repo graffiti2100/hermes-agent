@@ -2042,15 +2042,22 @@ export const en: Translations = {
       contextUsage: 'Context usage',
       contextUsagePanel: {
         categories: {
-          conversation: 'Conversation',
+          compression_summaries: 'Compression summaries',
+          conversation: 'User and assistant',
+          delegation_results: 'Delegation results',
           mcp: 'MCP',
           memory: 'Memory',
+          other_tool_results: 'Other tool results',
           rules: 'Rules',
-          skills: 'Skills',
+          skills: 'Skill catalog',
+          skill_payloads: 'Loaded skill content',
           subagent_definitions: 'Subagent definitions',
           system_prompt: 'System prompt',
-          tool_definitions: 'Tool definitions'
+          tool_calls: 'Tool calls',
+          tool_definitions: 'Tool definitions',
+          unknown_tool_results: 'Unknown tool results'
         },
+        compositionEstimate: tokens => `Current composition estimate: ~${tokens} tokens`,
         empty: 'No context data yet',
         loading: 'Loading breakdown…',
         percentFull: percent => `${percent}% Full`,

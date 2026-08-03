@@ -1684,15 +1684,22 @@ export interface Translations {
       contextUsage: string
       contextUsagePanel: {
         categories: {
+          compression_summaries: string
           conversation: string
+          delegation_results: string
           mcp: string
           memory: string
+          other_tool_results: string
           rules: string
           skills: string
+          skill_payloads: string
           subagent_definitions: string
           system_prompt: string
+          tool_calls: string
           tool_definitions: string
+          unknown_tool_results: string
         }
+        compositionEstimate: (tokens: string) => string
         empty: string
         loading: string
         percentFull: (percent: number) => string
