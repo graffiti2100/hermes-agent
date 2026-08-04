@@ -8,11 +8,19 @@ import { translateNow } from '@/i18n'
 import { type GatewayEventPayload, textPart } from '@/lib/chat-messages'
 import { coerceGatewayText, coerceThinkingText, normalizePersonalityValue } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
-import { gatewayEventRequiresSessionId } from '@/lib/gateway-events'
+import {
+  gatewayEventRequiresSessionId,
+  parseCoreCompressionProjection,
+  parseCoreExecutionProjection
+} from '@/lib/gateway-events'
 import { triggerHaptic } from '@/lib/haptics'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { clearClarifyRequest, setClarifyRequest } from '@/store/clarify'
-import { setSessionCompacting } from '@/store/compaction'
+import {
+  applyCompressionProjection,
+  bindCompressionLineage,
+  setSessionCompacting
+} from '@/store/compaction'
 import { refreshBackgroundProcesses } from '@/store/composer-status'
 import { $gateway } from '@/store/gateway'
 import { dispatchNativeNotification } from '@/store/native-notifications'
@@ -105,6 +113,69 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
       if (event.type === 'gateway.ready') {
         return
+      } else if (event.type === 'core.execution.snapshot') {
+        if (!sessionId) {
+          return
+        }
+
+        const core = parseCoreExecutionProjection(payload)
+
+        if (!core) {
+          return
+        }
+
+        const terminal = core.executionPhase === 'terminal'
+
+        if (terminal) {
+          clearAllPrompts(sessionId)
+          clearClarifyRequest(undefined, sessionId)
+          clearActiveSessionTodos(sessionId)
+          setSessionCompacting(sessionId, false)
+        }
+
+        updateSessionState(sessionId, state => ({
+          ...state,
+          awaitingResponse: terminal ? false : state.awaitingResponse,
+          busy: terminal ? false : core.executionPhase === 'running',
+          pendingBranchGroup: terminal ? null : state.pendingBranchGroup,
+          streamId: terminal ? null : state.streamId,
+          turnStartedAt: terminal ? null : state.turnStartedAt
+        }))
+      } else if (
+        event.type === 'core.compression.snapshot' ||
+        event.type === 'core.compression.event'
+      ) {
+        if (!sessionId) {
+          return
+        }
+
+        const raw = (payload ?? {}) as Record<string, unknown>
+        const transportGeneration = raw.transport_generation
+
+        if (!Number.isSafeInteger(transportGeneration)) {
+          return
+        }
+
+        const core = parseCoreCompressionProjection(raw, {
+          source: event.type === 'core.compression.snapshot' ? 'snapshot' : 'event',
+          transportGeneration: transportGeneration as number,
+          uiRuntimeSessionId: sessionId
+        })
+
+        if (!core) {
+          return
+        }
+
+        if (core.source === 'snapshot') {
+          bindCompressionLineage({
+            lineageRootId: core.lineageRootId,
+            subjectTipSessionId: core.subjectTipSessionId,
+            transportGeneration: core.transportGeneration,
+            uiRuntimeSessionId: sessionId
+          })
+        }
+
+        applyCompressionProjection(core)
       } else if (event.type === 'session.info') {
         // Apply session-scoped fields when the event targets the active
         // session, OR when it's a global broadcast and we have no session.
@@ -113,7 +184,9 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         const hasStatePatch = hasSessionInfoStatePatch(statePatch)
         const modelChanged = typeof payload?.model === 'string'
         const providerChanged = typeof payload?.provider === 'string'
-        const runningChanged = typeof payload?.running === 'boolean'
+        const rawInfo = (payload ?? {}) as Record<string, unknown>
+        const durableExecution = parseCoreExecutionProjection(rawInfo.core_execution)
+        const runningChanged = !durableExecution && typeof payload?.running === 'boolean'
 
         if (apply) {
           if (modelChanged) {
@@ -163,6 +236,26 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
           if (typeof payload?.yolo === 'boolean') {
             setYoloActive(payload.yolo)
+          }
+
+          if (durableExecution && sessionId) {
+            const terminal = durableExecution.executionPhase === 'terminal'
+
+            if (terminal) {
+              clearAllPrompts(sessionId)
+              clearClarifyRequest(undefined, sessionId)
+              clearActiveSessionTodos(sessionId)
+              setSessionCompacting(sessionId, false)
+            }
+
+            updateSessionState(sessionId, state => ({
+              ...state,
+              awaitingResponse: terminal ? false : state.awaitingResponse,
+              busy: terminal ? false : durableExecution.executionPhase === 'running',
+              pendingBranchGroup: terminal ? null : state.pendingBranchGroup,
+              streamId: terminal ? null : state.streamId,
+              turnStartedAt: terminal ? null : state.turnStartedAt
+            }))
           }
         }
 

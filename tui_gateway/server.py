@@ -132,6 +132,8 @@ _pending_prompt_payloads: dict[str, tuple[str, dict]] = {}
 _answers: dict[str, str] = {}
 _db = None
 _db_error: str | None = None
+_core_query_client = None
+_core_control_client = None
 _stdout_lock = threading.Lock()
 _cfg_lock = threading.Lock()
 _sessions_lock = threading.RLock()  # reentrant: _close_session_by_id may run under callers that already hold it
@@ -165,6 +167,131 @@ except (ValueError, TypeError):
 _WS_ORPHAN_REAP_GRACE_S = max(0.0, _ws_orphan_reap_grace)
 _DETAIL_SECTION_NAMES = ("thinking", "tools", "subagents", "activity")
 _DETAIL_MODES = frozenset({"hidden", "collapsed", "expanded"})
+
+
+def _configure_core_clients(*, query_client=None, control_client=None) -> None:
+    """Inject reviewed V1 clients without making the TUI an authority owner."""
+    global _core_query_client, _core_control_client
+    _core_query_client = query_client
+    _core_control_client = control_client
+
+
+def _core_snapshot_payload(snapshot) -> dict:
+    def _value(item):
+        return getattr(item, "value", item)
+
+    return {
+        "execution_id": snapshot.execution_id,
+        "execution_class": _value(snapshot.execution_class),
+        "runtime_domain_id": snapshot.runtime_domain_id,
+        "execution_phase": _value(snapshot.execution_phase),
+        "terminal_state": (
+            None if snapshot.terminal_state is None else _value(snapshot.terminal_state)
+        ),
+        "execution_revision": snapshot.execution_revision,
+        "latest_important_event_sequence": snapshot.latest_important_event_sequence,
+    }
+
+
+def _core_event_payload(event) -> dict:
+    return {
+        "event_id": event.event_id,
+        "execution_id": event.execution_id,
+        "sequence": event.sequence,
+        "execution_revision": event.execution_revision,
+        "kind": getattr(event.kind, "value", event.kind),
+        "created_at": event.created_at,
+        "public_data": dict(event.public_data),
+    }
+
+
+def _bind_core_execution(sid: str, execution_id: str):
+    if _core_query_client is None:
+        raise RuntimeError("Core query client is required for managed execution")
+    session = _sessions.get(sid)
+    if session is None:
+        raise KeyError(sid)
+    session["core_execution_id"] = execution_id
+    session["core_event_cursor"] = None
+    session["core_event_sequence"] = 0
+    return _refresh_core_projection(sid)
+
+
+def _cancel_core_execution(sid: str, request):
+    """Issue one fenced Core cancel and recover a lost response by receipt."""
+    from agent.core_client_public import CancelRequestV1
+
+    session = _sessions.get(sid)
+    if session is None:
+        raise KeyError(sid)
+    if _core_control_client is None or _core_query_client is None:
+        raise RuntimeError("Core control/query clients are required for managed cancel")
+    if type(request) is not CancelRequestV1:
+        raise TypeError("managed cancel requires CancelRequestV1")
+    if request.execution_id != session.get("core_execution_id"):
+        raise ValueError("Core cancel execution identity mismatch")
+    try:
+        receipt = _core_control_client.cancel(request)
+    except Exception:
+        receipt = _core_query_client.get_command_receipt(request.header.command_key)
+    if (
+        receipt.execution_id != request.execution_id
+        or receipt.command_key != request.header.command_key
+    ):
+        raise ValueError("Core cancel receipt identity mismatch")
+    _refresh_core_projection(sid)
+    return receipt
+
+
+def _refresh_core_projection(sid: str):
+    session = _sessions.get(sid)
+    if session is None or _core_query_client is None:
+        return None
+    execution_id = session.get("core_execution_id")
+    if not execution_id:
+        return None
+    try:
+        from agent.core_client_public import ExecutionEventQueryV1
+
+        snapshot = _core_query_client.get_execution(execution_id)
+        if snapshot.execution_id != execution_id:
+            raise ValueError("Core snapshot identity mismatch")
+        cursor = session.get("core_event_cursor")
+        last_sequence = int(session.get("core_event_sequence") or 0)
+        page = None
+        for _ in range(100):
+            page = _core_query_client.read_events(
+                ExecutionEventQueryV1(execution_id, cursor, 100)
+            )
+            if page.snapshot.execution_id != execution_id:
+                raise ValueError("Core event page identity mismatch")
+            for event in page.events:
+                if event.sequence <= last_sequence:
+                    continue
+                _emit("core.execution.event", sid, _core_event_payload(event))
+                last_sequence = event.sequence
+            cursor = page.next_cursor
+            if not page.has_more:
+                break
+            if not cursor:
+                raise ValueError("Core event page omitted continuation cursor")
+        else:
+            raise RuntimeError("Core event catch-up exceeded bounded page limit")
+        session["core_snapshot"] = page.snapshot
+        session["core_projection_unknown"] = False
+        _emit("core.execution.snapshot", sid, _core_snapshot_payload(page.snapshot))
+        session["core_event_sequence"] = last_sequence
+        session["core_event_cursor"] = cursor
+        return page.snapshot
+    except Exception:
+        session["core_projection_unknown"] = True
+        return None
+
+
+def _mark_core_transport_unknown(sid: str) -> None:
+    session = _sessions.get(sid)
+    if session is not None and session.get("core_execution_id"):
+        session["core_projection_unknown"] = True
 
 # ── Async RPC dispatch (#12546) ──────────────────────────────────────
 # A handful of handlers block the dispatcher loop in entry.py for seconds
@@ -731,6 +858,7 @@ def _close_sessions_for_transport(
             # _ws_session_is_orphaned recognizes them and the grace-reap can
             # actually fire; a standalone `hermes --tui` keeps real _stdio.
             session["transport"] = _detached_ws_transport
+            _mark_core_transport_unknown(sid)
             detached += 1
             try:
                 _schedule_ws_orphan_reap(sid)
@@ -3377,6 +3505,11 @@ def _session_info(agent, session: dict | None = None) -> dict:
         "usage": _get_usage(agent),
         "profile_name": _current_profile_name(),
     }
+    if (session or {}).get("core_snapshot") is not None:
+        info["core_execution"] = _core_snapshot_payload(session["core_snapshot"])
+        info["core_projection_unknown"] = bool(
+            session.get("core_projection_unknown", False)
+        )
     try:
         from hermes_cli import __version__, __release_date__
 
@@ -5720,6 +5853,8 @@ def _(rid, params: dict) -> dict:
     )
 
     def _reuse_live_payload(sid: str, session: dict) -> dict:
+        if session.get("core_execution_id"):
+            _refresh_core_projection(sid)
         payload = _live_session_payload(
             sid,
             session,

@@ -15,10 +15,11 @@ const SID = 'session-1'
 const todo = (id: string, status: TodoItem['status']): TodoItem => ({ content: `task ${id}`, id, status })
 
 let handleEvent: ((event: RpcEvent) => void) | null = null
+let sessionStates = new Map<string, ClientSessionState>()
 
 function Harness() {
   const activeSessionIdRef = useRef<string | null>(SID)
-  const sessionStateByRuntimeIdRef = useRef(new Map<string, ClientSessionState>())
+  const sessionStateByRuntimeIdRef = useRef(sessionStates)
   const queryClientRef = useRef(new QueryClient())
 
   const stream = useMessageStream({
@@ -54,6 +55,7 @@ const complete = () => act(() => handleEvent!({ payload: { text: 'done' }, sessi
 describe('useMessageStream turn-end todo cleanup', () => {
   beforeEach(() => {
     handleEvent = null
+    sessionStates = new Map<string, ClientSessionState>()
     clearSessionTodos(SID)
   })
 
@@ -89,5 +91,32 @@ describe('useMessageStream turn-end todo cleanup', () => {
     act(() => handleEvent!({ payload: { message: 'boom' }, session_id: SID, type: 'error' }))
 
     expect($todosBySession.get()[SID]).toBeUndefined()
+  })
+
+  it('accepts durable Core terminal truth without an assistant payload', async () => {
+    await mountStream()
+    act(() => handleEvent!({ payload: {}, session_id: SID, type: 'message.start' }))
+    expect(sessionStates.get(SID)).toMatchObject({ awaitingResponse: true, busy: true })
+
+    act(() =>
+      handleEvent!({
+        payload: {
+          execution_id: 'exec-1',
+          execution_phase: 'terminal',
+          execution_revision: 7,
+          latest_important_event_sequence: 6,
+          terminal_state: 'completed'
+        },
+        session_id: SID,
+        type: 'core.execution.snapshot'
+      })
+    )
+
+    expect(sessionStates.get(SID)).toMatchObject({
+      awaitingResponse: false,
+      busy: false,
+      streamId: null,
+      turnStartedAt: null
+    })
   })
 })

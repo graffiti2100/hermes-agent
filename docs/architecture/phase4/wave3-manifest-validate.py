@@ -11,9 +11,17 @@ import sys
 
 
 EXPECTED_SCHEMA = "hermes.wave3-reviewed-creator-manifest/v1"
-EXPECTED_DIGEST = "97a1dfd3c51d55257d0b3fcf1db5ab5914dde4bfc9b0df410fa0b056d6345180"
+EXPECTED_DIGEST = "c2e44d49a477d48c11d88942c69e099d65dd32d99a916be29174760c7ab888dc"
 PROJECTION = ("creator_id", "creator_kind", "required_ack", "source_ref")
-EXCLUDED_PARTS = {".git", ".venv", "venv", "docs", "tests", "website"}
+EXCLUDED_PARTS = {
+    ".git",
+    ".venv",
+    "venv",
+    "docs",
+    "node_modules",
+    "tests",
+    "website",
+}
 M1_FACTORY_ROWS = {
     "CR-03": ("batch_runner.py", "creator.batch"),
     "CR-12": ("hermes_cli/oneshot.py", "creator.oneshot"),

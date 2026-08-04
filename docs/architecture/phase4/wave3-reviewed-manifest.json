@@ -1,7 +1,7 @@
 {
   "schema": "hermes.wave3-reviewed-creator-manifest/v1",
   "framing": "canonical JSON array, UTF-8, sorted keys, no whitespace",
-  "registry_digest": "97a1dfd3c51d55257d0b3fcf1db5ab5914dde4bfc9b0df410fa0b056d6345180",
+  "registry_digest": "c2e44d49a477d48c11d88942c69e099d65dd32d99a916be29174760c7ab888dc",
   "row_order": "creator_id ascending ASCII",
   "row_projection": ["creator_id", "creator_kind", "required_ack", "source_ref"],
   "rows": [
@@ -22,9 +22,9 @@
     {"creator_id":"CR-15","creator_kind":"standalone_isolated","required_ack":false,"source_ref":"run_agent.py:5994","execution_class":"STANDALONE_ISOLATED","stage":"M1","action":"registered isolated factory"},
     {"creator_id":"CR-16","creator_kind":"diagnostic","required_ack":false,"source_ref":"scripts/tool_search_livetest.py:386","execution_class":"DIAGNOSTIC","stage":"M1","action":"registered diagnostic factory with temporary home"},
     {"creator_id":"CR-17","creator_kind":"managed_child","required_ack":true,"source_ref":"tools/delegate_tool.py:1301","execution_class":"MANAGED_CHILD","stage":"M3","action":"Core child identity, attempt fence and exactly-once continuation"},
-    {"creator_id":"CR-18","creator_kind":"managed_root","required_ack":true,"source_ref":"tui_gateway/server.py:4561","execution_class":"MANAGED_ROOT","stage":"M6","action":"TUI Core client; Desktop projection consumer"},
-    {"creator_id":"CR-19","creator_kind":"detached_job","required_ack":true,"source_ref":"tui_gateway/server.py:10323","execution_class":"DETACHED_JOB","stage":"M2","action":"detached Core job and durable completion"},
-    {"creator_id":"CR-20","creator_kind":"preview_sandbox","required_ack":false,"source_ref":"tui_gateway/server.py:10434","execution_class":"PREVIEW_SANDBOX","stage":"M2","action":"registered preview sandbox factory"},
+    {"creator_id":"CR-18","creator_kind":"managed_root","required_ack":true,"source_ref":"tui_gateway/server.py:4694","execution_class":"MANAGED_ROOT","stage":"M6","action":"TUI Core client; Desktop projection consumer"},
+    {"creator_id":"CR-19","creator_kind":"detached_job","required_ack":true,"source_ref":"tui_gateway/server.py:10459","execution_class":"DETACHED_JOB","stage":"M2","action":"detached Core job and durable completion"},
+    {"creator_id":"CR-20","creator_kind":"preview_sandbox","required_ack":false,"source_ref":"tui_gateway/server.py:10578","execution_class":"PREVIEW_SANDBOX","stage":"M2","action":"registered preview sandbox factory"},
     {"creator_id":"RET-01","creator_kind":"retired","required_ack":false,"source_ref":"agent/curator.py` absent at accepted HEAD","execution_class":"RETIRED_ABSENT","stage":"M9","action":"preserve structural absence"},
     {"creator_id":"SEAM-01","creator_kind":"seam","required_ack":false,"source_ref":"cli.py:834-837` lazy `AIAgent` alias","execution_class":"INHERITED_FROM_CALLER","stage":"M0","action":"replace with reviewed factory seam; unknown constructor gate"}
   ]

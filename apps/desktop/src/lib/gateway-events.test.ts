@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
-import { gatewayEventRequiresSessionId } from './gateway-events'
+import {
+  gatewayEventRequiresSessionId,
+  parseCoreCompressionProjection,
+  parseCoreExecutionProjection
+} from './gateway-events'
 
 describe('gateway event routing', () => {
   it('drops only unscoped subagent events (genuinely background work)', () => {
@@ -23,5 +27,60 @@ describe('gateway event routing', () => {
     expect(gatewayEventRequiresSessionId('preview.restart.progress')).toBe(false)
     expect(gatewayEventRequiresSessionId('session.info')).toBe(false)
     expect(gatewayEventRequiresSessionId(undefined)).toBe(false)
+  })
+
+  it('parses exact durable execution terminal truth without assistant payload', () => {
+    expect(
+      parseCoreExecutionProjection({
+        execution_id: 'exec-1',
+        execution_phase: 'terminal',
+        execution_revision: 9,
+        latest_important_event_sequence: 8,
+        terminal_state: 'completed'
+      })
+    ).toEqual({
+      executionId: 'exec-1',
+      executionPhase: 'terminal',
+      executionRevision: 9,
+      latestImportantEventSequence: 8,
+      terminalState: 'completed'
+    })
+  })
+
+  it('parses compression identity dimensions without conflating runtime and tips', () => {
+    expect(
+      parseCoreCompressionProjection(
+        {
+          compression_event_sequence: 5,
+          compression_generation: 3,
+          compression_operation_id: 'exec-compress-3',
+          execution_state_revision: 8,
+          lineage_root_id: 'lineage-1',
+          result_tip_session_id: 'tip-b',
+          state: 'succeeded',
+          subject_tip_session_id: 'tip-a',
+          terminal_revision: 8
+        },
+        { source: 'snapshot', transportGeneration: 4, uiRuntimeSessionId: 'runtime-ui' }
+      )
+    ).toMatchObject({
+      compressionGeneration: 3,
+      compressionOperationId: 'exec-compress-3',
+      lineageRootId: 'lineage-1',
+      resultTipSessionId: 'tip-b',
+      subjectTipSessionId: 'tip-a',
+      transportGeneration: 4,
+      uiRuntimeSessionId: 'runtime-ui'
+    })
+  })
+
+  it('rejects malformed or incomplete Core projection payloads', () => {
+    expect(parseCoreExecutionProjection({ execution_id: 'exec-1' })).toBeNull()
+    expect(
+      parseCoreCompressionProjection(
+        { compression_operation_id: 'exec-1' },
+        { source: 'event', transportGeneration: 1, uiRuntimeSessionId: 'runtime-ui' }
+      )
+    ).toBeNull()
   })
 })
