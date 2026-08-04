@@ -1,7 +1,7 @@
 {
   "schema": "hermes.wave3-reviewed-creator-manifest/v1",
   "framing": "canonical JSON array, UTF-8, sorted keys, no whitespace",
-  "registry_digest": "4c8a34cb98d66c9e6e1ec8d5d3fd09a4bd9a74819b6bf878c5f8d1aedf74bb34",
+  "registry_digest": "9f202631208755aa3963aece7eb07376c6aafc0c6503226d8177ff83b0c716f5",
   "row_order": "creator_id ascending ASCII",
   "row_projection": ["creator_id", "creator_kind", "required_ack", "source_ref"],
   "rows": [
@@ -9,7 +9,7 @@
     {"creator_id":"CR-02","creator_kind":"retired","required_ack":false,"source_ref":"agent/background_review.py:668","execution_class":"LEGACY_INACTIVE","stage":"M9","action":"remove constructor, import, trigger and result path"},
     {"creator_id":"CR-03","creator_kind":"standalone_isolated","required_ack":false,"source_ref":"batch_runner.py:325","execution_class":"STANDALONE_ISOLATED","stage":"M1","action":"registered isolated factory; reject managed IDs/home"},
     {"creator_id":"CR-04","creator_kind":"detached_job","required_ack":true,"source_ref":"cron/scheduler.py:2874","execution_class":"DETACHED_JOB","stage":"M2","action":"detached Core job adapter and durable completion"},
-    {"creator_id":"CR-05","creator_kind":"managed_root","required_ack":true,"source_ref":"gateway/platforms/api_server.py:1345","execution_class":"MANAGED_ROOT","stage":"M4","action":"managed-root shadow then coordinated Core authority"},
+    {"creator_id":"CR-05","creator_kind":"managed_root","required_ack":true,"source_ref":"gateway/platforms/api_server.py:1376","execution_class":"MANAGED_ROOT","stage":"M4","action":"managed-root shadow then coordinated Core authority"},
     {"creator_id":"CR-06","creator_kind":"maintenance_job","required_ack":true,"source_ref":"gateway/run.py:10874","execution_class":"MAINTENANCE_JOB","stage":"M8","action":"explicit Core maintenance command; remove local constructor"},
     {"creator_id":"CR-07","creator_kind":"detached_job","required_ack":true,"source_ref":"gateway/run.py:12947","execution_class":"DETACHED_JOB","stage":"M2","action":"detached Core job and durable typed completion"},
     {"creator_id":"CR-08","creator_kind":"managed_root","required_ack":true,"source_ref":"gateway/run.py:17855","execution_class":"MANAGED_ROOT","stage":"M7","action":"last primary managed-root adoption"},

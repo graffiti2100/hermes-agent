@@ -11,7 +11,7 @@ import sys
 
 
 EXPECTED_SCHEMA = "hermes.wave3-reviewed-creator-manifest/v1"
-EXPECTED_DIGEST = "4c8a34cb98d66c9e6e1ec8d5d3fd09a4bd9a74819b6bf878c5f8d1aedf74bb34"
+EXPECTED_DIGEST = "9f202631208755aa3963aece7eb07376c6aafc0c6503226d8177ff83b0c716f5"
 PROJECTION = ("creator_id", "creator_kind", "required_ack", "source_ref")
 EXCLUDED_PARTS = {".git", ".venv", "venv", "docs", "tests", "website"}
 M1_FACTORY_ROWS = {

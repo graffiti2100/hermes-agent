@@ -45,7 +45,7 @@ from .repository import CoreExecutionRepository, TerminalImmutable
 
 
 CONTRACT_DIGEST = "a7601130ef348b09c29fa42f78edbf8ea99bf28b843cf2d52a1d748c590482b7"
-REGISTRY_DIGEST = "4c8a34cb98d66c9e6e1ec8d5d3fd09a4bd9a74819b6bf878c5f8d1aedf74bb34"
+REGISTRY_DIGEST = "9f202631208755aa3963aece7eb07376c6aafc0c6503226d8177ff83b0c716f5"
 RUNTIME_DOMAIN = RuntimeDomainId("local-delegation-v1")
 _PROCESS_EPOCH = (uuid.uuid4().int % 2_000_000_000) + 1
 

@@ -43,7 +43,7 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     from aiohttp import web
@@ -61,6 +61,24 @@ from gateway.platforms.base import (
     validate_media_delivery_path,
 )
 from agent.redact import redact_sensitive_text
+from agent.core_client_public import (
+    AdmitRequestV1,
+    AdoptionModeV1,
+    ApprovalQueryV1,
+    CancelRequestV1,
+    CommandKeyV1,
+    CompressionQueryV1,
+    CoreClientErrorV1,
+    CoreControlClientV1,
+    CoreQueryClientV1,
+    ExecutionEventQueryV1,
+    RespondApprovalRequestV1,
+    ThreadExecutionQueryV1,
+    canonical_json_bytes,
+    canonical_sha256,
+    decode_canonical_json,
+    dto_from_dict,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -842,7 +860,14 @@ class APIServerAdapter(BasePlatformAdapter):
     # ``async_delivery_supported()``.
     supports_async_delivery: bool = False
 
-    def __init__(self, config: PlatformConfig):
+    def __init__(
+        self,
+        config: PlatformConfig,
+        *,
+        core_query_client: CoreQueryClientV1 | None = None,
+        core_control_client: CoreControlClientV1 | None = None,
+        core_shadow_recorder: Callable[[dict[str, object]], object] | None = None,
+    ):
         super().__init__(config, Platform.API_SERVER)
         extra = config.extra or {}
         self._host: str = extra.get("host", os.getenv("API_SERVER_HOST", DEFAULT_HOST))
@@ -890,6 +915,12 @@ class APIServerAdapter(BasePlatformAdapter):
         # resolves requests by session key, while API clients address the
         # in-flight run by run_id.
         self._run_approval_sessions: Dict[str, str] = {}
+        # Wave 3 clients are bootstrap-injected.  None is the inert production
+        # default and preserves LEGACY_AUTHORITY without constructing Core
+        # runtime/repository objects in this surface.
+        self._core_query_client = core_query_client
+        self._core_control_client = core_control_client
+        self._core_shadow_recorder = core_shadow_recorder
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
         # Concurrency cap shared across all agent-serving endpoints
         # (/v1/chat/completions, /v1/responses, /v1/runs). Read from
@@ -4127,6 +4158,291 @@ class APIServerAdapter(BasePlatformAdapter):
             self._inflight_agent_runs -= 1
 
     # ------------------------------------------------------------------
+    # /v1/core — stable injected Core V1 transport
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _core_json_response(value: object, *, status: int = 200) -> "web.Response":
+        return web.Response(
+            body=canonical_json_bytes(value),
+            status=status,
+            content_type="application/json",
+            charset="utf-8",
+        )
+
+    @staticmethod
+    def _core_error_status(error: CoreClientErrorV1) -> int:
+        return {
+            "invalid_request": 400,
+            "unauthenticated": 401,
+            "forbidden": 403,
+            "unsupported_contract": 426,
+            "not_found": 404,
+            "capacity_exhausted": 429,
+            "authority_transition": 503,
+            "not_accepting": 503,
+            "unavailable": 503,
+        }.get(error.code.value, 409)
+
+    def _core_failure_response(self, exc: Exception) -> "web.Response":
+        if isinstance(exc, CoreClientErrorV1):
+            return self._core_json_response(exc, status=self._core_error_status(exc))
+        logger.debug("[api_server] rejected Core V1 request: %s", exc)
+        return self._core_json_response(
+            {
+                "code": "invalid_request",
+                "command_key": None,
+                "contract_version": "1",
+                "current_adoption_generation": None,
+                "details": {"field": None, "reason": "format"},
+                "execution_id": None,
+                "message": "Invalid Core V1 request",
+                "retryable": False,
+                "same_command_key": "never",
+            },
+            status=400,
+        )
+
+    def _core_unavailable_response(self) -> "web.Response":
+        return self._core_json_response(
+            {
+                "code": "unavailable",
+                "command_key": None,
+                "contract_version": "1",
+                "current_adoption_generation": None,
+                "details": {"reason": "service", "retry_after_ms": 1000},
+                "execution_id": None,
+                "message": "Core client is not available",
+                "retryable": True,
+                "same_command_key": "required",
+            },
+            status=503,
+        )
+
+    def _check_core_auth(self, request: "web.Request") -> "web.Response | None":
+        if self._check_auth(request) is None:
+            return None
+        return self._core_json_response(
+            {
+                "code": "unauthenticated",
+                "command_key": None,
+                "contract_version": "1",
+                "current_adoption_generation": None,
+                "details": {},
+                "execution_id": None,
+                "message": "Authentication required",
+                "retryable": False,
+                "same_command_key": "not_applicable",
+            },
+            status=401,
+        )
+
+    @staticmethod
+    def _exact_query(request: "web.Request", allowed: frozenset[str]) -> dict[str, str]:
+        if request.can_read_body:
+            raise ValueError("GET requests must not contain a body")
+        if any(key not in allowed for key in request.query):
+            raise ValueError("unknown query parameter")
+        result: dict[str, str] = {}
+        for key in request.query:
+            values = request.query.getall(key)
+            if len(values) != 1 or not values[0]:
+                raise ValueError("query parameters must be singular and non-empty")
+            result[key] = values[0]
+        return result
+
+    async def _read_core_dto(self, request: "web.Request", cls: type[Any]) -> Any:
+        if request.content_type != "application/json":
+            raise ValueError("Core control requests require application/json")
+        payload = await request.read()
+        if len(payload) > 131_072:
+            raise ValueError("Core request exceeds the V1 body bound")
+        decode_canonical_json(payload)
+        value = json.loads(payload.decode("utf-8"))
+        return dto_from_dict(cls, value)
+
+    async def _handle_core_capabilities(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            return self._core_json_response(await asyncio.to_thread(self._core_query_client.capabilities))
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_get_execution(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            self._exact_query(request, frozenset())
+            result = await asyncio.to_thread(
+                self._core_query_client.get_execution,
+                request.match_info["execution_id"],
+            )
+            return self._core_json_response(result)
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_list_executions(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            query = self._exact_query(request, frozenset(("thread_key", "cursor", "limit")))
+            dto = ThreadExecutionQueryV1(
+                thread_key=query["thread_key"],
+                cursor=query.get("cursor"),
+                limit=int(query.get("limit", "50")),
+            )
+            return self._core_json_response(await asyncio.to_thread(self._core_query_client.list_thread, dto))
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_events(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            query = self._exact_query(request, frozenset(("cursor", "limit")))
+            dto = ExecutionEventQueryV1(
+                execution_id=request.match_info["execution_id"],
+                cursor=query.get("cursor"),
+                limit=int(query.get("limit", "50")),
+            )
+            return self._core_json_response(await asyncio.to_thread(self._core_query_client.read_events, dto))
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_approvals(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            query = self._exact_query(request, frozenset(("state", "cursor", "limit")))
+            dto = ApprovalQueryV1(
+                execution_id=request.match_info["execution_id"],
+                state=query.get("state", "pending"),
+                cursor=query.get("cursor"),
+                limit=int(query.get("limit", "50")),
+            )
+            return self._core_json_response(await asyncio.to_thread(self._core_query_client.list_approvals, dto))
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_compression(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            query = self._exact_query(request, frozenset(("lineage_root_id",)))
+            dto = CompressionQueryV1(lineage_root_id=query["lineage_root_id"])
+            result = await asyncio.to_thread(self._core_query_client.get_current_compression, dto)
+            return self._core_json_response(result)
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_command_receipt(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            self._exact_query(request, frozenset())
+            key = CommandKeyV1(
+                runtime_domain_id=request.match_info["runtime_domain_id"],
+                request_id=request.match_info["request_id"],
+            )
+            result = await asyncio.to_thread(self._core_query_client.get_command_receipt, key)
+            return self._core_json_response(result)
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_control(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_control_client is None:
+            return self._core_unavailable_response()
+        kind = request.match_info["command_kind"]
+        definitions = {
+            "admit": (AdmitRequestV1, self._core_control_client.admit),
+            "cancel": (CancelRequestV1, self._core_control_client.cancel),
+            "respond-approval": (RespondApprovalRequestV1, self._core_control_client.respond_approval),
+        }
+        if kind not in definitions:
+            return self._core_failure_response(ValueError("unknown Core command"))
+        try:
+            cls, method = definitions[kind]
+            dto = await self._read_core_dto(request, cls)
+            result = await asyncio.to_thread(method, dto)
+            status = 201 if kind == "admit" and result.disposition.value == "applied" else 200
+            return self._core_json_response(result, status=status)
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    def _register_core_routes(self, app: "web.Application") -> None:
+        app.router.add_get("/v1/core/capabilities", self._handle_core_capabilities)
+        app.router.add_get("/v1/core/executions", self._handle_core_list_executions)
+        app.router.add_get("/v1/core/executions/{execution_id}", self._handle_core_get_execution)
+        app.router.add_get("/v1/core/executions/{execution_id}/events", self._handle_core_events)
+        app.router.add_get("/v1/core/executions/{execution_id}/approvals", self._handle_core_approvals)
+        app.router.add_get("/v1/core/compressions/current", self._handle_core_compression)
+        app.router.add_get(
+            "/v1/core/commands/{runtime_domain_id}/{request_id}",
+            self._handle_core_command_receipt,
+        )
+        app.router.add_post("/v1/core/commands/{command_kind}", self._handle_core_control)
+
+    async def _record_api_shadow(
+        self,
+        *,
+        run_id: str,
+        payload_fingerprint: str,
+        state: str,
+        legacy_phase: str,
+        legacy_terminal_state: str | None,
+    ) -> None:
+        if self._core_query_client is None or self._core_shadow_recorder is None:
+            return
+        try:
+            capabilities = await asyncio.to_thread(self._core_query_client.capabilities)
+            if capabilities.adoption_mode is not AdoptionModeV1.CORE_SHADOW:
+                return
+            evidence: dict[str, object] = {
+                "correlation_id": run_id,
+                "legacy_run_id": run_id,
+                "runtime_domain_id": capabilities.runtime_domain_id,
+                "observed_adoption_generation": capabilities.adoption_generation,
+                "contract_digest": capabilities.contract_digest,
+                "registry_digest": capabilities.registry_digest,
+                "payload_fingerprint": payload_fingerprint,
+                "state": state,
+                "legacy_phase": legacy_phase,
+                "legacy_cancel_phase": "requested" if legacy_phase == "stopping" else "none",
+                "legacy_terminal_state": legacy_terminal_state,
+            }
+            await asyncio.to_thread(self._core_shadow_recorder, evidence)
+        except Exception as exc:
+            # Shadow cannot alter legacy execution truth.  The durable recorder
+            # owns promotion-blocking health evidence; this surface only logs a
+            # bounded failure and continues the single legacy execution.
+            logger.warning("[api_server] Core shadow observation failed for %s: %s", run_id, type(exc).__name__)
+
+    # ------------------------------------------------------------------
     # /v1/runs — structured event streaming
     # ------------------------------------------------------------------
 
@@ -4273,6 +4589,13 @@ class APIServerAdapter(BasePlatformAdapter):
 
         run_id = f"run_{uuid.uuid4().hex}"
         session_id = body.get("session_id") or stored_session_id or run_id
+        shadow_payload_fingerprint = canonical_sha256(
+            {
+                "legacy_run_id": run_id,
+                "session_id": session_id,
+                "user_message_sha256": hashlib.sha256(user_message.encode("utf-8")).hexdigest(),
+            }
+        )
         # Approval queues gate host-side tool execution and must be isolated
         # per API run.  Client-provided session IDs and memory session keys are
         # conversation/memory scopes, not authorization namespaces: multiple
@@ -4310,6 +4633,13 @@ class APIServerAdapter(BasePlatformAdapter):
             session_id=session_id,
             model=body.get("model", self._model_name),
         )
+        await self._record_api_shadow(
+            run_id=run_id,
+            payload_fingerprint=shadow_payload_fingerprint,
+            state="observed",
+            legacy_phase="queued",
+            legacy_terminal_state=None,
+        )
 
         # Per-client model routing for /v1/runs (see model_routes).
         route = self._resolve_route(body.get("model"))
@@ -4317,6 +4647,13 @@ class APIServerAdapter(BasePlatformAdapter):
         async def _run_and_close():
             try:
                 self._set_run_status(run_id, "running")
+                await self._record_api_shadow(
+                    run_id=run_id,
+                    payload_fingerprint=shadow_payload_fingerprint,
+                    state="running",
+                    legacy_phase="running",
+                    legacy_terminal_state=None,
+                )
                 agent = self._create_agent(
                     ephemeral_system_prompt=ephemeral_system_prompt,
                     session_id=session_id,
@@ -4430,6 +4767,13 @@ class APIServerAdapter(BasePlatformAdapter):
                         session_id=effective_session_id,
                         last_event="run.failed",
                     )
+                    await self._record_api_shadow(
+                        run_id=run_id,
+                        payload_fingerprint=shadow_payload_fingerprint,
+                        state="terminal",
+                        legacy_phase="terminal",
+                        legacy_terminal_state="failed",
+                    )
                 else:
                     final_response = result.get("final_response", "") if isinstance(result, dict) else ""
                     q.put_nowait({
@@ -4448,20 +4792,23 @@ class APIServerAdapter(BasePlatformAdapter):
                         session_id=effective_session_id,
                         last_event="run.completed",
                     )
+                    await self._record_api_shadow(
+                        run_id=run_id,
+                        payload_fingerprint=shadow_payload_fingerprint,
+                        state="terminal",
+                        legacy_phase="terminal",
+                        legacy_terminal_state="completed",
+                    )
             except asyncio.CancelledError:
+                # Cancellation of this local asyncio wrapper cannot preempt the
+                # executor thread and therefore cannot establish terminal
+                # cancellation.  Preserve an explicitly unknown/nonterminal
+                # cache state; durable Core/legacy worker truth must settle it.
                 self._set_run_status(
                     run_id,
-                    "cancelled",
-                    last_event="run.cancelled",
+                    "unknown",
+                    last_event="run.transport_interrupted",
                 )
-                try:
-                    q.put_nowait({
-                        "event": "run.cancelled",
-                        "run_id": run_id,
-                        "timestamp": time.time(),
-                    })
-                except Exception:
-                    pass
                 raise
             except Exception as exc:
                 logger.exception("[api_server] run %s failed", run_id)
@@ -4470,6 +4817,13 @@ class APIServerAdapter(BasePlatformAdapter):
                     "failed",
                     error=_redact_api_error_text(exc),
                     last_event="run.failed",
+                )
+                await self._record_api_shadow(
+                    run_id=run_id,
+                    payload_fingerprint=shadow_payload_fingerprint,
+                    state="terminal",
+                    legacy_phase="terminal",
+                    legacy_terminal_state="failed",
                 )
                 try:
                     q.put_nowait({
@@ -4730,17 +5084,15 @@ class APIServerAdapter(BasePlatformAdapter):
                 pass
 
         if task is not None and not task.done():
-            task.cancel()
             # Bounded wait: run_conversation() executes in the default
             # executor thread which task.cancel() cannot preempt — we rely on
             # agent.interrupt() above to break the loop. Cap the wait so a
             # slow/unresponsive interrupt can't hang this handler.
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
             except asyncio.TimeoutError:
-                logger.warning(
-                    "[api_server] stop for run %s timed out after 5s; "
-                    "agent may still be finishing the current step",
+                logger.debug(
+                    "[api_server] stop for run %s remains nonterminal; worker is still live",
                     run_id,
                 )
             except (asyncio.CancelledError, Exception):
@@ -4887,6 +5239,7 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
+            self._register_core_routes(self._app)
             # Store the adapter after native routes are registered. Local Hermes-Relay
             # bootstrap shims use this key as a feature-detection hook; registering
             # native routes first lets those shims no-op instead of shadowing the
