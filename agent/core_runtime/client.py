@@ -714,7 +714,11 @@ class CoreQueryBindingV1:
     def get_current_compression(self, query: CompressionQueryV1):
         if type(query) is not CompressionQueryV1:
             raise TypeError("query must be exactly CompressionQueryV1")
-        self._unsupported("compression lineage is unavailable until Task 4")
+        from .compression import CoreCompressionCoordinator
+
+        return CoreCompressionCoordinator(self.__repository._db).query(
+            query.lineage_root_id
+        )
 
     def get_command_receipt(self, command_key: CommandKeyV1):
         if type(command_key) is not CommandKeyV1:

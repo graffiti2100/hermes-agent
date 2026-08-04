@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+from pathlib import Path
 import textwrap
 from unittest.mock import MagicMock, call
 
@@ -101,8 +102,11 @@ def test_every_post_compression_session_id_assignment_persists():
     would compress correctly, the gateway would update its in-memory
     session_id, then drop it on next gateway restart.
     """
-    source = inspect.getsource(gateway_run)
-    assignments = _session_id_assignments_followed_by_save(source)
+    root = Path(__file__).resolve().parents[2]
+    assignments = []
+    for relative in (("gateway", "run.py"), ("gateway", "slash_commands.py")):
+        source = root.joinpath(*relative).read_text(encoding="utf-8")
+        assignments.extend(_session_id_assignments_followed_by_save(source))
     assert assignments, (
         "No ``session_entry.session_id = ...`` assignments found in gateway/run.py — "
         "either the structure changed or the AST walker is broken."

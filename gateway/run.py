@@ -10888,8 +10888,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
                     _hyg_meta = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
 
+                    _hyg_core_binding = None
+                    _hyg_core_terminal = False
                     try:
                         from run_agent import AIAgent
+                        from agent.core_client_public import CompressionStateV1
+                        from agent.core_runtime.compression import (
+                            CompressionOutcome,
+                            admit_gateway_compression_if_authoritative,
+                        )
 
                         _hyg_model, _hyg_runtime = self._resolve_session_agent_runtime(
                             source=source,
@@ -10912,7 +10919,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             ]
 
                             if len(_hyg_msgs) >= 4:
-                                _hyg_agent = AIAgent(
+                                _hyg_request = hashlib.sha256(
+                                    (
+                                        f"{session_entry.session_id}\0{_msg_count}\0"
+                                        f"{str(_hyg_msgs[-1].get('timestamp') or '')}"
+                                    ).encode("utf-8")
+                                ).hexdigest()[:24]
+                                _hyg_core_binding = (
+                                    admit_gateway_compression_if_authoritative(
+                                        getattr(self._session_db, "_db", self._session_db),
+                                        subject_tip_session_id=session_entry.session_id,
+                                        request_id=f"hygiene-compress-{_hyg_request}",
+                                    )
+                                )
+                                agent_factory = AIAgent
+                                _hyg_agent = agent_factory(
                                     **_hyg_runtime,
                                     model=_hyg_model,
                                     max_iterations=4,
@@ -10932,6 +10953,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                     _hyg_agent._end_session_on_close = False
                                     _hyg_agent._print_fn = lambda *a, **kw: None
 
+                                    if _hyg_core_binding is not None:
+                                        _hyg_core_binding[0].mark_running(
+                                            _hyg_core_binding[1]
+                                        )
                                     loop = asyncio.get_running_loop()
                                     _compressed, _ = await loop.run_in_executor(
                                         None,
@@ -10951,17 +10976,27 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         getattr(_hyg_agent, "_last_compaction_in_place", False)
                                     )
                                     if _hyg_rotated:
-                                        # Rotation creates a fresh child and still
-                                        # requires an explicit write before the
-                                        # live entry is repointed.
-                                        if not self.session_store.rewrite_transcript(
-                                            _hyg_new_sid, _compressed
-                                        ):
-                                            raise RuntimeError(
-                                                f"failed to persist hygiene-compressed transcript for {_hyg_new_sid}"
+                                        if _hyg_core_binding is not None:
+                                            _hyg_core_binding[0].persist_and_succeed(
+                                                _hyg_core_binding[1],
+                                                result_tip_session_id=_hyg_new_sid,
+                                                compressed_messages=_compressed,
+                                                session_store=self.session_store,
+                                                session_entry=session_entry,
+                                                in_place=False,
                                             )
-                                        session_entry.session_id = _hyg_new_sid
-                                        self.session_store._save()
+                                            _hyg_core_terminal = True
+                                        else:
+                                            # Finite legacy writer retained only
+                                            # until the coordinated retirement CAS.
+                                            if not self.session_store.rewrite_transcript(
+                                                _hyg_new_sid, _compressed
+                                            ):
+                                                raise RuntimeError(
+                                                    f"failed to persist hygiene-compressed transcript for {_hyg_new_sid}"
+                                                )
+                                            session_entry.session_id = _hyg_new_sid
+                                            self.session_store._save()
                                         await asyncio.to_thread(
                                             self._sync_telegram_topic_binding,
                                             source, session_entry,
@@ -10994,6 +11029,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             "of overwriting it with the summary (#21301).",
                                             session_entry.session_id,
                                         )
+
+                                    if _hyg_core_binding is not None:
+                                        if _hyg_in_place and not _hyg_rotated:
+                                            _hyg_core_binding[0].persist_and_succeed(
+                                                _hyg_core_binding[1],
+                                                result_tip_session_id=_hyg_new_sid,
+                                                compressed_messages=_compressed,
+                                                session_store=self.session_store,
+                                                session_entry=session_entry,
+                                                in_place=True,
+                                            )
+                                            _hyg_core_terminal = True
+                                        elif _hyg_rotated:
+                                            pass
+                                        else:
+                                            _hyg_core_binding[0].terminal(
+                                                _hyg_core_binding[1],
+                                                state=CompressionStateV1.FAILED,
+                                                outcome=CompressionOutcome(
+                                                    "internal",
+                                                    "hygiene compressor produced no durable transcript change",
+                                                ),
+                                            )
+                                            _hyg_core_terminal = True
 
                                     logger.info(
                                         "Session hygiene: compressed %s → %s msgs, "
@@ -11071,7 +11130,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         _hyg_agent, context="session hygiene"
                                     )
 
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as e:
+                        if _hyg_core_binding is not None and not _hyg_core_terminal:
+                            try:
+                                _hyg_core_binding[0].terminal(
+                                    _hyg_core_binding[1],
+                                    state=CompressionStateV1.FAILED,
+                                    outcome=CompressionOutcome(
+                                        "internal", f"{type(e).__name__}: {e}"
+                                    ),
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "Core hygiene compression reconciliation failed",
+                                    exc_info=True,
+                                )
                         logger.warning(
                             "Session hygiene auto-compress failed: %s", e
                         )

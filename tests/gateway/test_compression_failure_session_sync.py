@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import gateway.run as gateway_run
 from gateway.config import Platform
 from gateway.session import SessionSource
+from hermes_state import SessionDB
 
 
 SESSION_KEY = "agent:main:telegram:dm:12345"
@@ -87,14 +88,13 @@ class _Adapter:
         return None
 
 
-def _runner(session_store):
+def _runner(session_store, db):
     runner = object.__new__(gateway_run.GatewayRunner)
     runner.adapters = {Platform.TELEGRAM: _Adapter()}
     runner.config = SimpleNamespace(streaming=None, group_sessions_per_user=True, thread_sessions_per_user=False)
     runner.hooks = SimpleNamespace(loaded_hooks=False, emit=AsyncMock())
     runner.session_store = session_store
-    runner._session_db = MagicMock()
-    runner._session_db.get_telegram_topic_binding_by_session.return_value = None
+    runner._session_db = db
     runner._agent_cache = {}
     runner._agent_cache_lock = threading.Lock()
     runner._running_agents = {}
@@ -156,11 +156,13 @@ def _run_compression_failure_turn(runner, source, *, run_generation=None):
     )
 
 
-def test_failed_turn_still_syncs_compression_session_split(monkeypatch):
+def test_failed_turn_still_syncs_compression_session_split(monkeypatch, tmp_path):
     _install_compression_failure_agent(monkeypatch)
 
     session_store = _SessionStore()
-    runner = _runner(session_store)
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("session-before-compression", "gateway")
+    runner = _runner(session_store, db)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="12345", chat_type="dm", user_id="user-1")
 
     result = _run_compression_failure_turn(runner, source)
@@ -179,7 +181,7 @@ def test_failed_turn_still_syncs_compression_session_split(monkeypatch):
     )
 
 
-def test_stale_run_does_not_overwrite_new_session_after_compression(monkeypatch):
+def test_stale_run_does_not_overwrite_new_session_after_compression(monkeypatch, tmp_path):
     """A /stop + /new can invalidate a run while its compression is still unwinding.
 
     The stale run may still return with a rotated agent.session_id, but it must
@@ -190,7 +192,9 @@ def test_stale_run_does_not_overwrite_new_session_after_compression(monkeypatch)
     _install_compression_failure_agent(monkeypatch)
 
     session_store = _SessionStore()
-    runner = _runner(session_store)
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("session-before-compression", "gateway")
+    runner = _runner(session_store, db)
     runner._session_run_generation[SESSION_KEY] = 2
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="12345", chat_type="dm", user_id="user-1")
 
@@ -205,7 +209,7 @@ def test_stale_run_does_not_overwrite_new_session_after_compression(monkeypatch)
     assert getattr(runner._sync_telegram_topic_binding, "call_count") == 0
 
 
-def test_session_split_sync_skips_when_binding_already_moved(monkeypatch):
+def test_session_split_sync_skips_when_binding_already_moved(monkeypatch, tmp_path):
     """A live session binding is identity-guarded, not blindly overwritten.
 
     This catches the exact race where an old run starts with session A, /new
@@ -216,7 +220,9 @@ def test_session_split_sync_skips_when_binding_already_moved(monkeypatch):
 
     session_store = _SessionStore()
     session_store.entry.session_id = "fresh-session-after-new"
-    runner = _runner(session_store)
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("session-before-compression", "gateway")
+    runner = _runner(session_store, db)
     runner._session_run_generation[SESSION_KEY] = 1
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="12345", chat_type="dm", user_id="user-1")
 

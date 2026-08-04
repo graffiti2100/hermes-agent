@@ -56,7 +56,7 @@ from .shadow import ShadowObservation, ShadowState
 
 
 CONTRACT_DIGEST = "a7601130ef348b09c29fa42f78edbf8ea99bf28b843cf2d52a1d748c590482b7"
-REGISTRY_DIGEST = "35adb8f1d04f69dc135d7909ae7b338d7804fe4c9ea7901310dc8e2841bf1a3c"
+REGISTRY_DIGEST = "067a18fa55f517da31a32a84d44d77e02bd478061aad2a19a14454a5f8303931"
 RUNTIME_DOMAIN = RuntimeDomainId("gateway-managed-root-v1")
 _LEDGER_UNSET = object()
 _CREATORS = frozenset(("creator.gateway_messaging", "creator.feishu_comment"))

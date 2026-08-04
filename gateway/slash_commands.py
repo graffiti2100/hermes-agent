@@ -3116,6 +3116,8 @@ class GatewaySlashCommandsMixin:
                 lines.append(_agg_note)
             return "\n".join(lines)
 
+        _core_binding = None
+        _core_terminal = False
         try:
             from run_agent import AIAgent
             from agent.manual_compression_feedback import summarize_manual_compression
@@ -3150,6 +3152,25 @@ class GatewaySlashCommandsMixin:
                 if m.get("role") in {"user", "assistant", "tool"}
             ]
 
+            from agent.core_runtime.compression import (
+                CompressionOutcome,
+                admit_gateway_compression_if_authoritative,
+            )
+            from agent.core_client_public import CompressionStateV1
+
+            _logical_id = str(getattr(event, "message_id", None) or "").strip()
+            if not _logical_id:
+                _logical_id = hashlib.sha256(
+                    f"{session_key}\0{_raw_args}\0{session_entry.session_id}".encode(
+                        "utf-8"
+                    )
+                ).hexdigest()[:24]
+            _core_binding = admit_gateway_compression_if_authoritative(
+                getattr(self._session_db, "_db", self._session_db),
+                subject_tip_session_id=session_entry.session_id,
+                request_id=f"session-compress-{_logical_id}",
+            )
+
             # Boundary-aware split: only the head is summarized; the most
             # recent `keep_last` exchanges are preserved verbatim. The
             # split snaps the tail to a user-turn start so the rejoined
@@ -3178,7 +3199,8 @@ class GatewaySlashCommandsMixin:
             if platform_key is not None:
                 runtime_kwargs["platform"] = platform_key
             runtime_kwargs["gateway_session_key"] = session_key
-            tmp_agent = AIAgent(
+            agent_factory = AIAgent
+            tmp_agent = agent_factory(
                 **runtime_kwargs,
                 model=model,
                 max_iterations=4,
@@ -3207,8 +3229,19 @@ class GatewaySlashCommandsMixin:
 
                 compressor = tmp_agent.context_compressor
                 if not compressor.has_content_to_compress(head):
+                    if _core_binding is not None:
+                        _core_binding[0].terminal(
+                            _core_binding[1],
+                            state=CompressionStateV1.FAILED,
+                            outcome=CompressionOutcome(
+                                "input", "no content was eligible for compression"
+                            ),
+                        )
+                        _core_terminal = True
                     return t("gateway.compress.nothing_to_do")
 
+                if _core_binding is not None:
+                    _core_binding[0].mark_running(_core_binding[1])
                 loop = asyncio.get_running_loop()
                 compressed, _ = await loop.run_in_executor(
                     None,
@@ -3235,15 +3268,26 @@ class GatewaySlashCommandsMixin:
                 # subsequent hard rewrite would delete its active=0/compacted=1
                 # archive rows and break folded-transcript expansion.
                 if rotated:
-                    if not self.session_store.rewrite_transcript(
-                        new_session_id, compressed
-                    ):
-                        raise RuntimeError(
-                            f"failed to persist compressed transcript for "
-                            f"session {new_session_id}"
+                    if _core_binding is not None:
+                        _core_binding[0].persist_and_succeed(
+                            _core_binding[1],
+                            result_tip_session_id=new_session_id,
+                            compressed_messages=compressed,
+                            session_store=self.session_store,
+                            session_entry=session_entry,
+                            in_place=False,
                         )
-                    session_entry.session_id = new_session_id
-                    self.session_store._save()
+                        _core_terminal = True
+                    else:
+                        if not self.session_store.rewrite_transcript(
+                            new_session_id, compressed
+                        ):
+                            raise RuntimeError(
+                                f"failed to persist compressed transcript for "
+                                f"session {new_session_id}"
+                            )
+                        session_entry.session_id = new_session_id
+                        self.session_store._save()
                     await asyncio.to_thread(
                         self._sync_telegram_topic_binding,
                         source, session_entry, reason="compress-command",
@@ -3255,6 +3299,28 @@ class GatewaySlashCommandsMixin:
                         "preserving original transcript instead of overwriting "
                         "it (#44794)."
                     )
+                if _core_binding is not None:
+                    if _in_place and not rotated:
+                        _core_binding[0].persist_and_succeed(
+                            _core_binding[1],
+                            result_tip_session_id=new_session_id,
+                            compressed_messages=compressed,
+                            session_store=self.session_store,
+                            session_entry=session_entry,
+                            in_place=True,
+                        )
+                        _core_terminal = True
+                    elif rotated:
+                        pass
+                    else:
+                        _core_binding[0].terminal(
+                            _core_binding[1],
+                            state=CompressionStateV1.FAILED,
+                            outcome=CompressionOutcome(
+                                "internal", "compressor produced no durable transcript change"
+                            ),
+                        )
+                        _core_terminal = True
                 # Reset stored token count — transcript changed, old value is stale
                 self.session_store.update_session(
                     session_entry.session_key, last_prompt_tokens=0
@@ -3309,7 +3375,18 @@ class GatewaySlashCommandsMixin:
                     )
                 )
             return "\n".join(lines)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
+            if _core_binding is not None and not _core_terminal:
+                try:
+                    _core_binding[0].terminal(
+                        _core_binding[1],
+                        state=CompressionStateV1.FAILED,
+                        outcome=CompressionOutcome("internal", f"{type(e).__name__}: {e}"),
+                    )
+                except Exception:
+                    logger.warning("Core compression failure reconciliation failed", exc_info=True)
             logger.warning("Manual compress failed: %s", e)
             return t("gateway.compress.failed", error=e)
 

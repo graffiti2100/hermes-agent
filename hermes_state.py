@@ -1133,6 +1133,68 @@ CREATE TABLE IF NOT EXISTS core_approval_set_revisions (
     approval_set_revision INTEGER NOT NULL CHECK (approval_set_revision >= 0)
 );
 
+CREATE TABLE IF NOT EXISTS core_compression_lineages (
+    runtime_domain_id TEXT NOT NULL,
+    lineage_root_id TEXT NOT NULL,
+    current_tip_session_id TEXT NOT NULL,
+    latest_generation INTEGER NOT NULL DEFAULT 0 CHECK (latest_generation >= 0),
+    next_generation INTEGER NOT NULL DEFAULT 1 CHECK (next_generation >= 1),
+    active_execution_id TEXT REFERENCES core_executions(execution_id),
+    read_watermark INTEGER NOT NULL DEFAULT 0 CHECK (read_watermark >= 0),
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY(runtime_domain_id, lineage_root_id),
+    CHECK(next_generation = latest_generation + 1)
+);
+
+CREATE TABLE IF NOT EXISTS core_compression_operations (
+    execution_id TEXT PRIMARY KEY REFERENCES core_executions(execution_id),
+    runtime_domain_id TEXT NOT NULL,
+    lineage_root_id TEXT NOT NULL,
+    compression_generation INTEGER NOT NULL CHECK(compression_generation >= 1),
+    admit_command_key TEXT NOT NULL UNIQUE,
+    request_fingerprint TEXT NOT NULL,
+    subject_tip_session_id TEXT NOT NULL,
+    result_tip_session_id TEXT,
+    predecessor_tip_session_id TEXT,
+    successor_tip_session_id TEXT,
+    state TEXT NOT NULL CHECK(state IN (
+      'requested','running','cancelling','succeeded','failed','cancelled','interrupted'
+    )),
+    compression_event_sequence INTEGER NOT NULL DEFAULT 0,
+    execution_state_revision INTEGER NOT NULL,
+    terminal_revision INTEGER NOT NULL DEFAULT 0,
+    terminal_outcome_fingerprint TEXT,
+    admitted_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    terminal_at REAL,
+    UNIQUE(runtime_domain_id, lineage_root_id, compression_generation),
+    FOREIGN KEY(runtime_domain_id, lineage_root_id)
+      REFERENCES core_compression_lineages(runtime_domain_id, lineage_root_id),
+    CHECK (
+      (state='succeeded' AND result_tip_session_id IS NOT NULL
+       AND predecessor_tip_session_id IS NOT NULL AND successor_tip_session_id IS NOT NULL)
+      OR
+      (state!='succeeded' AND result_tip_session_id IS NULL
+       AND predecessor_tip_session_id IS NULL AND successor_tip_session_id IS NULL)
+    )
+);
+
+CREATE TABLE IF NOT EXISTS core_compression_tip_transitions (
+    runtime_domain_id TEXT NOT NULL,
+    lineage_root_id TEXT NOT NULL,
+    compression_generation INTEGER NOT NULL,
+    execution_id TEXT NOT NULL UNIQUE REFERENCES core_compression_operations(execution_id),
+    transition_kind TEXT NOT NULL CHECK(transition_kind IN ('in_place','rotation')),
+    predecessor_tip_session_id TEXT NOT NULL,
+    successor_tip_session_id TEXT NOT NULL,
+    terminal_revision INTEGER NOT NULL CHECK(terminal_revision >= 1),
+    transition_event_sequence INTEGER NOT NULL,
+    committed_at REAL NOT NULL,
+    PRIMARY KEY(runtime_domain_id, lineage_root_id, compression_generation)
+);
+
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
@@ -1165,6 +1227,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_core_attempts_one_active
     ON core_execution_attempts(execution_id) WHERE active = 1;
 CREATE INDEX IF NOT EXISTS idx_core_events_since
     ON core_execution_events(execution_id, sequence);
+CREATE UNIQUE INDEX IF NOT EXISTS core_compression_one_active_per_lineage
+    ON core_compression_operations(runtime_domain_id, lineage_root_id)
+    WHERE state IN ('requested','running','cancelling');
 CREATE INDEX IF NOT EXISTS idx_core_adoption_creators_required
     ON core_adoption_creators(runtime_domain_id, adoption_generation, required_ack, creator_id);
 CREATE INDEX IF NOT EXISTS idx_core_drain_non_retired

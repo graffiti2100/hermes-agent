@@ -146,6 +146,9 @@ def test_fresh_database_has_v19_core_tables_and_indexes(tmp_path):
             "core_approvals",
             "core_approval_versions",
             "core_approval_set_revisions",
+            "core_compression_lineages",
+            "core_compression_operations",
+            "core_compression_tip_transitions",
         }
         version = db._conn.execute("SELECT version FROM schema_version").fetchone()
         assert version["version"] == 19
@@ -171,6 +174,9 @@ def test_v18_predecessor_upgrades_to_v19_with_version_marker_last(tmp_path):
             "core_adoption_domains",
             "core_shadow_executions",
             "core_approvals",
+            "core_compression_lineages",
+            "core_compression_operations",
+            "core_compression_tip_transitions",
         ):
             assert upgraded._conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?",

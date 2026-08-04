@@ -11,7 +11,7 @@ import sys
 
 
 EXPECTED_SCHEMA = "hermes.wave3-reviewed-creator-manifest/v1"
-EXPECTED_DIGEST = "35adb8f1d04f69dc135d7909ae7b338d7804fe4c9ea7901310dc8e2841bf1a3c"
+EXPECTED_DIGEST = "067a18fa55f517da31a32a84d44d77e02bd478061aad2a19a14454a5f8303931"
 PROJECTION = ("creator_id", "creator_kind", "required_ack", "source_ref")
 EXCLUDED_PARTS = {
     ".git",
@@ -46,6 +46,10 @@ M7_FACTORY_ROWS = {
         "creator.feishu_comment",
     ),
 }
+M8_FACTORY_ROWS = {
+    "CR-06": ("gateway/run.py", "creator.gateway_hygiene"),
+    "CR-09": ("gateway/slash_commands.py", "creator.session_compress"),
+}
 SEAM_FACTORY = ("cli.py", "creator.cli_alias")
 
 
@@ -68,12 +72,14 @@ def _production_calls(
     list[tuple[str, str | None]],
     list[tuple[str, str | None]],
     list[tuple[str, str | None]],
+    list[tuple[str, str | None]],
 ]:
     calls: set[str] = set()
     factory_calls: list[tuple[str, str | None]] = []
     detached_calls: list[tuple[str, str | None]] = []
     child_calls: list[tuple[str, str | None]] = []
     managed_root_calls: list[tuple[str, str | None]] = []
+    compression_calls: list[tuple[str, str | None]] = []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root)
         if any(part in EXCLUDED_PARTS for part in relative.parts):
@@ -106,7 +112,20 @@ def _production_calls(
                     value = node.args[0].value
                     alias = value if isinstance(value, str) else None
                 managed_root_calls.append((relative.as_posix(), alias))
-    return calls, factory_calls, detached_calls, child_calls, managed_root_calls
+            if name == "admit_gateway_compression_if_authoritative":
+                alias = {
+                    "gateway/run.py": "creator.gateway_hygiene",
+                    "gateway/slash_commands.py": "creator.session_compress",
+                }.get(relative.as_posix())
+                compression_calls.append((relative.as_posix(), alias))
+    return (
+        calls,
+        factory_calls,
+        detached_calls,
+        child_calls,
+        managed_root_calls,
+        compression_calls,
+    )
 
 
 def validate(root: Path, manifest_path: Path) -> list[str]:
@@ -146,6 +165,7 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         and row["creator_id"] not in M2_FACTORY_ROWS
         and row["creator_id"] not in M3_FACTORY_ROWS
         and row["creator_id"] not in M7_FACTORY_ROWS
+        and row["creator_id"] not in M8_FACTORY_ROWS
     }
     (
         actual_calls,
@@ -153,6 +173,7 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         actual_detached_calls,
         actual_child_calls,
         actual_managed_root_calls,
+        actual_compression_calls,
     ) = _production_calls(root)
     factory_implementation_calls = {
         call
@@ -195,6 +216,13 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
             "managed root factory mismatch; "
             f"expected={expected_managed_root_calls}; "
             f"actual={sorted(actual_managed_root_calls)}"
+        )
+    expected_compression_calls = sorted(M8_FACTORY_ROWS.values())
+    if sorted(actual_compression_calls) != expected_compression_calls:
+        errors.append(
+            "compression factory mismatch; "
+            f"expected={expected_compression_calls}; "
+            f"actual={sorted(actual_compression_calls)}"
         )
 
     cli = (root / "cli.py").read_text(encoding="utf-8")
