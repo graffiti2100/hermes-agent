@@ -28,6 +28,9 @@ M2_FACTORY_ROWS = {
     "CR-19": ("tui_gateway/server.py", "creator.tui_background"),
     "CR-20": ("tui_gateway/server.py", "creator.preview_restart"),
 }
+M3_FACTORY_ROWS = {
+    "CR-17": ("tools/delegate_tool.py", "creator.delegated_child"),
+}
 SEAM_FACTORY = ("cli.py", "creator.cli_alias")
 
 
@@ -45,11 +48,15 @@ def _canonical_digest(rows: list[dict[str, object]]) -> str:
 def _production_calls(
     root: Path,
 ) -> tuple[
-    set[str], list[tuple[str, str | None]], list[tuple[str, str | None]]
+    set[str],
+    list[tuple[str, str | None]],
+    list[tuple[str, str | None]],
+    list[tuple[str, str | None]],
 ]:
     calls: set[str] = set()
     factory_calls: list[tuple[str, str | None]] = []
     detached_calls: list[tuple[str, str | None]] = []
+    child_calls: list[tuple[str, str | None]] = []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root)
         if any(part in EXCLUDED_PARTS for part in relative.parts):
@@ -74,7 +81,9 @@ def _production_calls(
                     value = node.args[0].value
                     alias = value if isinstance(value, str) else None
                 detached_calls.append((relative.as_posix(), alias))
-    return calls, factory_calls, detached_calls
+            if name == "create_managed_child_agent":
+                child_calls.append((relative.as_posix(), "creator.delegated_child"))
+    return calls, factory_calls, detached_calls, child_calls
 
 
 def validate(root: Path, manifest_path: Path) -> list[str]:
@@ -112,17 +121,21 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         for row in direct_rows
         if row["creator_id"] not in M1_FACTORY_ROWS
         and row["creator_id"] not in M2_FACTORY_ROWS
+        and row["creator_id"] not in M3_FACTORY_ROWS
     }
-    actual_calls, actual_factory_calls, actual_detached_calls = _production_calls(root)
+    actual_calls, actual_factory_calls, actual_detached_calls, actual_child_calls = (
+        _production_calls(root)
+    )
     factory_implementation_calls = {
         call
         for call in actual_calls
         if call.startswith("agent/creator_factory.py:")
         or call.startswith("agent/core_runtime/detached.py:")
+        or call.startswith("agent/core_runtime/delegation.py:")
     }
-    if len(factory_implementation_calls) != 2:
+    if len(factory_implementation_calls) != 3:
         errors.append(
-            "registered factories must own exactly two direct AIAgent constructions"
+            "registered factories must own exactly three direct AIAgent constructions"
         )
     actual_calls -= factory_implementation_calls
     if actual_calls != expected_calls:
@@ -141,6 +154,12 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         errors.append(
             "detached factory mismatch; "
             f"expected={expected_detached_calls}; actual={sorted(actual_detached_calls)}"
+        )
+    expected_child_calls = sorted(M3_FACTORY_ROWS.values())
+    if sorted(actual_child_calls) != expected_child_calls:
+        errors.append(
+            "managed child factory mismatch; "
+            f"expected={expected_child_calls}; actual={sorted(actual_child_calls)}"
         )
 
     cli = (root / "cli.py").read_text(encoding="utf-8")

@@ -419,8 +419,18 @@ def test_batch_completion_durable_identity_is_stable_across_replay(tmp_path, mon
         "completed_at": 2.0,
         "is_batch": True,
     }
+    child_terminal = {
+        "execution_id": "child-execution-1",
+        "parent_execution_id": "parent-execution-1",
+        "child_invocation_id": "child-call-1",
+        "terminal_revision": 1,
+    }
     combined = {
-        "results": [{"status": "completed", "summary": "ok"}],
+        "results": [{
+            "status": "completed",
+            "summary": "ok",
+            "core_terminal": child_terminal,
+        }],
         "total_duration_seconds": 1.0,
     }
 
@@ -432,6 +442,7 @@ def test_batch_completion_durable_identity_is_stable_across_replay(tmp_path, mon
     durable = SharedCompletionManager(db).get(event_id)
     assert durable is not None
     assert durable.envelope.outcome_reference["results"] == combined["results"]
+    assert durable.envelope.outcome_reference["results"][0]["core_terminal"] == child_terminal
     db.close()
 
 
@@ -825,5 +836,4 @@ def test_gateway_cli_origin_event_left_unrouted():
     evt = _make_async_evt(session_key="")
     runner._enrich_async_delegation_routing(evt)
     assert "platform" not in evt
-
 

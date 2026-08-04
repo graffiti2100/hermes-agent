@@ -263,6 +263,13 @@ def _persist_batch_completion(
     spawn_turn_id = str(record.get("spawn_turn_id") or "")
     if not all((origin_session_id, origin_generation, spawn_turn_id)):
         return None
+    if any(
+        str(result.get("core_terminal_error") or "")
+        for result in combined.get("results") or []
+        if isinstance(result, dict)
+    ):
+        logger.error("Async delegation child Core terminalization failed")
+        return None
 
     delegation_id = str(record.get("delegation_id") or "")
     completion_event_id = f"async_delegation:{delegation_id}:terminal:1"

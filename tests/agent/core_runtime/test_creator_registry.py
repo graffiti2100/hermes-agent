@@ -67,6 +67,12 @@ def test_m2_detached_factory_alias_registry_is_exact_and_closed():
     }
 
 
+def test_m3_managed_child_factory_alias_registry_is_exact_and_closed():
+    from agent.core_runtime.delegation import registered_managed_child_creators
+
+    assert registered_managed_child_creators() == ("creator.delegated_child",)
+
+
 def test_changed_or_unknown_constructor_fails_validation(tmp_path):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     manifest["rows"][0]["source_ref"] = "acp_adapter/session.py:999999"

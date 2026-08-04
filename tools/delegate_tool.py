@@ -1073,8 +1073,8 @@ def _build_child_agent(
     model on OpenRouter while the parent runs on Nous Portal).
     """
     from run_agent import AIAgent
+    from agent.core_runtime.delegation import create_managed_child_agent
     import uuid as _uuid
-
     # ── Role resolution ─────────────────────────────────────────────────
     # Honor the caller's role only when BOTH the kill switch and the
     # child's depth allow it.  This is the single point where role
@@ -1298,7 +1298,17 @@ def _build_child_agent(
         # openrouter/pareto-code), so we keep it inherited even when the
         # provider is overridden — it's a no-op on any other model.
 
-    child = AIAgent(
+    child = create_managed_child_agent(
+        parent_agent=parent_agent,
+        owner_session_id=str(getattr(parent_agent, "session_id", "") or ""),
+        owner_session_generation=str(
+            getattr(parent_agent, "_core_owner_generation", None)
+            or getattr(parent_agent, "session_id", "")
+            or ""
+        ),
+        child_invocation_id=subagent_id,
+        ledger_db=None,
+        agent_factory=AIAgent,
         base_url=effective_base_url,
         api_key=effective_api_key,
         model=effective_model,
@@ -2013,6 +2023,20 @@ def _run_single_child(
             else:
                 _err = str(_timeout_exc)
 
+            core_terminal_error = None
+            terminalize_child = getattr(child, "terminalize_managed_child", None)
+            if callable(terminalize_child):
+                try:
+                    terminalize_child(
+                        {
+                            "status": "timeout" if is_timeout else "error",
+                            "failed": True,
+                            "error": _err,
+                        }
+                    )
+                except Exception as exc:
+                    core_terminal_error = f"{type(exc).__name__}: {exc}"
+
             cleanup_request = (
                 {"task_index": task_index, "fn": _cleanup_child}
                 if is_timeout
@@ -2036,6 +2060,8 @@ def _run_single_child(
                 "_cleanup_request": cleanup_request,
                 "_child_role": getattr(child, "_delegate_role", None),
                 "diagnostic_path": diagnostic_path,
+                "core_terminal": getattr(child, "core_terminal_reference", None),
+                "core_terminal_error": core_terminal_error,
             }
         finally:
             # Shut down executor without waiting — if the child thread
@@ -2156,6 +2182,7 @@ def _run_single_child(
                 )
                 else 0.0
             ),
+            "core_terminal": getattr(child, "core_terminal_reference", None),
         }
         if status == "failed":
             entry["error"] = result.get("error", "Subagent did not produce a response.")
@@ -2278,6 +2305,7 @@ def _run_single_child(
             "api_calls": 0,
             "duration_seconds": duration,
             "_child_role": getattr(child, "_delegate_role", None),
+            "core_terminal": getattr(child, "core_terminal_reference", None),
         }
 
     finally:
