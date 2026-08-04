@@ -23,7 +23,7 @@ def test_registered_gateway_and_feishu_roots_replace_direct_constructors():
     gateway = ROOT / "gateway" / "run.py"
     feishu = ROOT / "plugins" / "platforms" / "feishu" / "feishu_comment.py"
 
-    assert len(_direct_calls(gateway, "AIAgent")) == 1  # M8 hygiene creator remains
+    assert _direct_calls(gateway, "AIAgent") == []  # M8 routes hygiene through Core
     assert _direct_calls(feishu, "AIAgent") == []
     assert len(_direct_calls(gateway, "create_managed_root_agent")) == 1
     assert len(_direct_calls(feishu, "create_managed_root_agent")) == 1
