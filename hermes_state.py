@@ -122,7 +122,7 @@ T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 # Cap on user-controlled FTS5 query input before regex/sanitizer processing.
 # Search queries do not need to be arbitrarily large, and bounding them keeps
@@ -925,6 +925,214 @@ CREATE TABLE IF NOT EXISTS core_execution_events (
     PRIMARY KEY(execution_id, sequence)
 );
 
+CREATE TABLE IF NOT EXISTS core_adoption_domains (
+    runtime_domain_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('LEGACY_AUTHORITY','CORE_SHADOW','CORE_AUTHORITY')),
+    transition_phase TEXT NOT NULL CHECK (transition_phase IN ('stable','freezing','draining','blocked')),
+    adoption_generation INTEGER NOT NULL CHECK (adoption_generation > 0),
+    contract_digest TEXT NOT NULL,
+    registry_digest TEXT NOT NULL,
+    owner_instance_id TEXT,
+    runtime_epoch INTEGER NOT NULL DEFAULT 0 CHECK (runtime_epoch >= 0),
+    owner_lease_expires_at TEXT,
+    owner_revision INTEGER NOT NULL DEFAULT 0 CHECK (owner_revision >= 0),
+    legacy_source_generation INTEGER,
+    legacy_capture_digest TEXT,
+    promotion_blocker_count INTEGER NOT NULL DEFAULT 0 CHECK (promotion_blocker_count >= 0),
+    approval_set_revision INTEGER NOT NULL DEFAULT 0 CHECK (approval_set_revision >= 0),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    updated_at TEXT NOT NULL,
+    CHECK (
+        (mode='LEGACY_AUTHORITY' AND transition_phase='stable') OR
+        (mode='CORE_SHADOW' AND transition_phase IN ('stable','freezing','draining','blocked')) OR
+        (mode='CORE_AUTHORITY' AND transition_phase IN ('stable','blocked'))
+    ),
+    CHECK (
+        (owner_instance_id IS NULL AND owner_lease_expires_at IS NULL) OR
+        (owner_instance_id IS NOT NULL AND owner_lease_expires_at IS NOT NULL)
+    ),
+    CHECK (legacy_source_generation IS NULL OR legacy_source_generation < adoption_generation)
+);
+
+CREATE TABLE IF NOT EXISTS core_owner_handoffs (
+    runtime_domain_id TEXT PRIMARY KEY REFERENCES core_adoption_domains(runtime_domain_id),
+    handoff_id TEXT UNIQUE NOT NULL,
+    current_owner_instance_id TEXT NOT NULL,
+    current_runtime_epoch INTEGER NOT NULL,
+    current_owner_revision INTEGER NOT NULL,
+    candidate_owner_instance_id TEXT NOT NULL,
+    requested_by_principal_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','consumed','revoked','expired')),
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    consumed_at TEXT,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    CHECK (
+        (state='consumed' AND consumed_at IS NOT NULL) OR
+        (state!='consumed' AND consumed_at IS NULL)
+    )
+);
+
+CREATE TABLE IF NOT EXISTS core_legacy_authority_adapters (
+    authority_kind TEXT NOT NULL,
+    adapter_version INTEGER NOT NULL CHECK (adapter_version >= 1),
+    creator_id TEXT NOT NULL,
+    registry_digest TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    PRIMARY KEY(authority_kind, adapter_version, creator_id, registry_digest)
+);
+
+CREATE TABLE IF NOT EXISTS core_adoption_creators (
+    runtime_domain_id TEXT NOT NULL,
+    adoption_generation INTEGER NOT NULL,
+    creator_id TEXT NOT NULL,
+    creator_kind TEXT NOT NULL,
+    required_ack INTEGER NOT NULL CHECK (required_ack IN (0,1)),
+    source_ref TEXT NOT NULL,
+    registry_digest TEXT NOT NULL,
+    PRIMARY KEY(runtime_domain_id, adoption_generation, creator_id),
+    FOREIGN KEY(runtime_domain_id) REFERENCES core_adoption_domains(runtime_domain_id)
+);
+
+CREATE TABLE IF NOT EXISTS core_adoption_fence_acks (
+    runtime_domain_id TEXT NOT NULL,
+    target_adoption_generation INTEGER NOT NULL,
+    source_adoption_generation INTEGER NOT NULL,
+    creator_id TEXT NOT NULL,
+    creator_instance_id TEXT NOT NULL,
+    creator_fence TEXT NOT NULL,
+    last_legacy_admission_serial INTEGER NOT NULL,
+    admitted_set_digest TEXT NOT NULL,
+    admitted_execution_count INTEGER NOT NULL,
+    acknowledged_at TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    PRIMARY KEY(runtime_domain_id, target_adoption_generation, creator_id),
+    FOREIGN KEY(runtime_domain_id, target_adoption_generation, creator_id)
+      REFERENCES core_adoption_creators(runtime_domain_id, adoption_generation, creator_id)
+);
+
+CREATE TABLE IF NOT EXISTS core_legacy_drain_executions (
+    runtime_domain_id TEXT NOT NULL,
+    target_adoption_generation INTEGER NOT NULL,
+    legacy_execution_id TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    creator_instance_id TEXT NOT NULL,
+    captured_source_generation INTEGER NOT NULL,
+    legacy_execution_fence TEXT NOT NULL,
+    authority_kind TEXT NOT NULL,
+    adapter_version INTEGER NOT NULL,
+    adapter_registry_digest TEXT NOT NULL,
+    durable_control_locator TEXT NOT NULL,
+    can_query INTEGER NOT NULL CHECK (can_query IN (0,1)),
+    can_cancel INTEGER NOT NULL CHECK (can_cancel IN (0,1)),
+    can_respond_approval INTEGER NOT NULL CHECK (can_respond_approval IN (0,1)),
+    state TEXT NOT NULL CHECK (state IN ('captured','running','waiting_for_user','cancelling','terminal_unreconciled','terminal_reconciled','retired')),
+    terminal_state TEXT,
+    terminal_identity TEXT,
+    terminal_revision INTEGER,
+    completion_reconciled_at TEXT,
+    transcript_receipt TEXT,
+    push_receipt TEXT,
+    retirement_disposition TEXT,
+    retired_at TEXT,
+    revision INTEGER NOT NULL,
+    captured_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(runtime_domain_id, target_adoption_generation, legacy_execution_id),
+    UNIQUE(runtime_domain_id, target_adoption_generation, creator_id, legacy_execution_id),
+    FOREIGN KEY(authority_kind, adapter_version, creator_id, adapter_registry_digest)
+      REFERENCES core_legacy_authority_adapters(authority_kind, adapter_version, creator_id, registry_digest)
+);
+
+CREATE TABLE IF NOT EXISTS core_shadow_executions (
+    correlation_id TEXT PRIMARY KEY,
+    legacy_run_id TEXT NOT NULL,
+    runtime_domain_id TEXT NOT NULL,
+    observed_adoption_generation INTEGER NOT NULL,
+    contract_digest TEXT NOT NULL,
+    registry_digest TEXT NOT NULL,
+    payload_fingerprint TEXT NOT NULL,
+    proposed_execution_id TEXT,
+    legacy_started_at TEXT,
+    legacy_terminal_at TEXT,
+    retention_expires_at TEXT,
+    shadow_state TEXT NOT NULL CHECK (shadow_state IN ('observed','running','terminal','mismatch')),
+    legacy_phase TEXT NOT NULL,
+    legacy_cancel_phase TEXT NOT NULL,
+    legacy_terminal_state TEXT,
+    immutable_fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS core_shadow_events (
+    correlation_id TEXT NOT NULL REFERENCES core_shadow_executions(correlation_id),
+    sequence INTEGER NOT NULL,
+    observation_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL CHECK (event_kind IN ('start','observation','terminal')),
+    evidence_json TEXT NOT NULL,
+    evidence_fingerprint TEXT NOT NULL,
+    legacy_observed_at TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(correlation_id, sequence),
+    UNIQUE(correlation_id, observation_id)
+);
+
+CREATE TABLE IF NOT EXISTS core_shadow_mismatches (
+    mismatch_id TEXT PRIMARY KEY,
+    correlation_id TEXT NOT NULL REFERENCES core_shadow_executions(correlation_id),
+    category TEXT NOT NULL,
+    expected_fingerprint TEXT NOT NULL,
+    observed_fingerprint TEXT NOT NULL,
+    public_detail TEXT NOT NULL,
+    mismatch_state TEXT NOT NULL CHECK (mismatch_state IN ('open','resolved')),
+    first_observed_at TEXT NOT NULL,
+    last_observed_at TEXT NOT NULL,
+    retention_expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS core_approvals (
+    approval_id TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL REFERENCES core_executions(execution_id),
+    execution_attempt_id TEXT NOT NULL,
+    owner_generation INTEGER NOT NULL,
+    agent_generation INTEGER NOT NULL,
+    approval_revision INTEGER NOT NULL,
+    execution_revision INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','resolved','invalidated')),
+    choices_json TEXT NOT NULL,
+    choices_fingerprint TEXT NOT NULL,
+    public_detail TEXT NOT NULL,
+    resolved_choice TEXT,
+    response_command_key TEXT,
+    response_fingerprint TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    UNIQUE(execution_id, approval_id)
+);
+
+CREATE TABLE IF NOT EXISTS core_approval_versions (
+    runtime_domain_id TEXT NOT NULL,
+    approval_set_revision INTEGER NOT NULL CHECK (approval_set_revision > 0),
+    approval_id TEXT NOT NULL,
+    approval_revision INTEGER NOT NULL CHECK (approval_revision > 0),
+    execution_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','resolved','invalidated')),
+    choices_json TEXT NOT NULL,
+    public_detail TEXT NOT NULL,
+    resolved_choice TEXT,
+    reason TEXT,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY(runtime_domain_id, approval_set_revision),
+    UNIQUE(approval_id, approval_revision)
+);
+
+CREATE TABLE IF NOT EXISTS core_approval_set_revisions (
+    runtime_domain_id TEXT PRIMARY KEY,
+    approval_set_revision INTEGER NOT NULL CHECK (approval_set_revision >= 0)
+);
+
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY,
     holder TEXT NOT NULL,
@@ -957,6 +1165,182 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_core_attempts_one_active
     ON core_execution_attempts(execution_id) WHERE active = 1;
 CREATE INDEX IF NOT EXISTS idx_core_events_since
     ON core_execution_events(execution_id, sequence);
+CREATE INDEX IF NOT EXISTS idx_core_adoption_creators_required
+    ON core_adoption_creators(runtime_domain_id, adoption_generation, required_ack, creator_id);
+CREATE INDEX IF NOT EXISTS idx_core_drain_non_retired
+    ON core_legacy_drain_executions(runtime_domain_id, target_adoption_generation, state, creator_id);
+CREATE INDEX IF NOT EXISTS idx_core_shadow_mismatches_open
+    ON core_shadow_mismatches(correlation_id, mismatch_state);
+CREATE INDEX IF NOT EXISTS idx_core_approval_versions_approval
+    ON core_approval_versions(approval_id, approval_revision);
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_execution_insert
+BEFORE INSERT ON core_executions
+WHEN NEW.runtime_domain_id IS NOT NULL
+ AND EXISTS (SELECT 1 FROM core_adoption_domains WHERE runtime_domain_id=NEW.runtime_domain_id)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_adoption_domains d
+   WHERE d.runtime_domain_id=NEW.runtime_domain_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+     AND CAST(json_extract(NEW.admission_envelope_json,
+       '$.execution_fence.owner_generation.value') AS INTEGER)=d.adoption_generation
+     AND CAST(json_extract(NEW.admission_envelope_json,
+       '$.execution_fence.runtime_epoch.value') AS INTEGER)=d.runtime_epoch
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_execution_update
+BEFORE UPDATE ON core_executions
+WHEN NEW.runtime_domain_id IS NOT NULL
+ AND EXISTS (SELECT 1 FROM core_adoption_domains WHERE runtime_domain_id=NEW.runtime_domain_id)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_adoption_domains d
+   WHERE d.runtime_domain_id=NEW.runtime_domain_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_attempt_insert
+BEFORE INSERT ON core_execution_attempts
+WHEN EXISTS (
+  SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+    ON d.runtime_domain_id=e.runtime_domain_id
+  WHERE e.execution_id=NEW.execution_id
+)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+     ON d.runtime_domain_id=e.runtime_domain_id
+   WHERE e.execution_id=NEW.execution_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND NEW.owner_generation=d.adoption_generation
+     AND NEW.runtime_epoch=d.runtime_epoch
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_attempt_update
+BEFORE UPDATE ON core_execution_attempts
+WHEN EXISTS (
+  SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+    ON d.runtime_domain_id=e.runtime_domain_id
+  WHERE e.execution_id=NEW.execution_id
+)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+     ON d.runtime_domain_id=e.runtime_domain_id
+   WHERE e.execution_id=NEW.execution_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND NEW.owner_generation=d.adoption_generation
+     AND NEW.runtime_epoch=d.runtime_epoch
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_command_insert
+BEFORE INSERT ON core_execution_commands
+WHEN EXISTS (SELECT 1 FROM core_adoption_domains WHERE runtime_domain_id=NEW.runtime_domain_id)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_adoption_domains d
+   WHERE d.runtime_domain_id=NEW.runtime_domain_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_event_insert
+BEFORE INSERT ON core_execution_events
+WHEN EXISTS (
+  SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+    ON d.runtime_domain_id=e.runtime_domain_id
+  WHERE e.execution_id=NEW.execution_id
+)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+     ON d.runtime_domain_id=e.runtime_domain_id
+   WHERE e.execution_id=NEW.execution_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_approval_insert
+BEFORE INSERT ON core_approvals
+WHEN EXISTS (
+  SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+    ON d.runtime_domain_id=e.runtime_domain_id
+  WHERE e.execution_id=NEW.execution_id
+)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+     ON d.runtime_domain_id=e.runtime_domain_id
+   WHERE e.execution_id=NEW.execution_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND NEW.owner_generation=d.adoption_generation
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_approval_update
+BEFORE UPDATE ON core_approvals
+WHEN EXISTS (
+  SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+    ON d.runtime_domain_id=e.runtime_domain_id
+  WHERE e.execution_id=NEW.execution_id
+)
+ AND NOT EXISTS (
+   SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+     ON d.runtime_domain_id=e.runtime_domain_id
+   WHERE e.execution_id=NEW.execution_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND NEW.owner_generation=d.adoption_generation
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
+
+CREATE TRIGGER IF NOT EXISTS core_authority_guard_completion_insert
+BEFORE INSERT ON completion_events
+WHEN NEW.producer_kind='core_runtime'
+ AND EXISTS (
+   SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+     ON d.runtime_domain_id=e.runtime_domain_id WHERE e.execution_id=NEW.work_id
+ )
+ AND NOT EXISTS (
+   SELECT 1 FROM core_executions e JOIN core_adoption_domains d
+     ON d.runtime_domain_id=e.runtime_domain_id
+   WHERE e.execution_id=NEW.work_id
+     AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
+     AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
+       d.owner_instance_id,d.runtime_epoch,d.owner_revision,
+       d.contract_digest,d.registry_digest)=1
+ )
+BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
 """
 
 # Indexes that reference columns added in later schema versions must be
@@ -1076,6 +1460,7 @@ class SessionDB:
         self._fts_enabled = False
         self._trigram_available = False
         self._fts_unavailable_warned = False
+        self._core_authority_binding = None
         self._conn = None
         try:
             if read_only:
@@ -1113,6 +1498,9 @@ class SessionDB:
                     isolation_level=None,
                 )
                 self._conn.row_factory = sqlite3.Row
+                self._conn.create_function(
+                    "core_authority_matches", 7, self._core_authority_matches
+                )
                 apply_wal_with_fallback(self._conn, db_label="state.db")
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._init_schema()
@@ -1156,7 +1544,59 @@ class SessionDB:
             # Tests that need to reset the state can call
             # ``hermes_state._set_last_init_error(None)`` explicitly.
             _set_last_init_error(f"{type(exc).__name__}: {exc}")
+            if self._conn is not None:
+                try:
+                    self._conn.rollback()
+                finally:
+                    self._conn.close()
+                    self._conn = None
             raise
+
+    def _core_authority_matches(
+        self,
+        runtime_domain_id,
+        adoption_generation,
+        owner_instance_id,
+        runtime_epoch,
+        owner_revision,
+        contract_digest,
+        registry_digest,
+    ):
+        """SQLite trigger UDF bound to one process-local fenced owner tuple."""
+
+        binding = self._core_authority_binding
+        if binding is None:
+            return 0
+        return int(
+            binding["runtime_domain_id"] == runtime_domain_id
+            and binding["adoption_generation"] == adoption_generation
+            and binding["owner_instance_id"] == owner_instance_id
+            and binding["runtime_epoch"] == runtime_epoch
+            and binding["owner_revision"] == owner_revision
+            and binding["contract_digest"] == contract_digest
+            and binding["registry_digest"] == registry_digest
+        )
+
+    def bind_core_authority(self, binding) -> None:
+        """Install a complete immutable owner binding for same-transaction triggers."""
+
+        owner = getattr(binding, "owner_instance_id", None)
+        if not owner:
+            raise ValueError("binding must name a current owner")
+        self._core_authority_binding = {
+            "runtime_domain_id": binding.runtime_domain_id,
+            "adoption_generation": binding.adoption_generation,
+            "owner_instance_id": owner,
+            "runtime_epoch": binding.runtime_epoch,
+            "owner_revision": binding.owner_revision,
+            "contract_digest": binding.contract_digest,
+            "registry_digest": binding.registry_digest,
+        }
+
+    def clear_core_authority(self) -> None:
+        """Immediately close this connection's authoritative mutation gate."""
+
+        self._core_authority_binding = None
 
     # ── Core write helper ──
 
@@ -1291,7 +1731,7 @@ class SessionDB:
             # Run even when the virtual table exists so any dropped or missing
             # triggers are recreated after a previous no-FTS5 runtime disabled
             # them to keep message writes working.
-            cursor.executescript(ddl)
+            self._execute_schema_script(cursor, ddl)
             return True
         except sqlite3.OperationalError as exc:
             if not self._is_fts5_unavailable_error(exc):
@@ -1508,6 +1948,27 @@ class SessionDB:
                             "reconcile %s.%s: %s", table_name, col_name, exc,
                         )
 
+    @staticmethod
+    def _execute_schema_script(cursor: sqlite3.Cursor, script: str) -> None:
+        """Execute a SQL script without sqlite3.executescript's implicit COMMIT.
+
+        ``sqlite3.complete_statement`` preserves trigger bodies while every
+        statement remains inside the caller-owned transaction.  This is
+        required for v18-to-v19 adoption DDL: a late constraint/index failure
+        must roll back every preceding v19 table and the version marker.
+        """
+
+        statement_lines: list[str] = []
+        for line in script.splitlines():
+            statement_lines.append(line)
+            candidate = "\n".join(statement_lines).strip()
+            if candidate and sqlite3.complete_statement(candidate):
+                cursor.execute(candidate)
+                statement_lines.clear()
+        remainder = "\n".join(statement_lines).strip()
+        if remainder:
+            raise sqlite3.OperationalError("incomplete schema SQL statement")
+
     def _init_schema(self):
         """Create tables and FTS if they don't exist, reconcile columns.
 
@@ -1523,7 +1984,8 @@ class SessionDB:
         """
         cursor = self._conn.cursor()
 
-        cursor.executescript(SCHEMA_SQL)
+        cursor.execute("BEGIN IMMEDIATE")
+        self._execute_schema_script(cursor, SCHEMA_SQL)
 
         # ── Declarative column reconciliation ──────────────────────────
         # Diff live tables against SCHEMA_SQL and ADD any missing columns.
@@ -1547,7 +2009,7 @@ class SessionDB:
 
         # Deferred indexes that reference the reconciler-added ``active``
         # column (idx_messages_session_active) — same ordering constraint.
-        cursor.executescript(DEFERRED_INDEX_SQL)
+        self._execute_schema_script(cursor, DEFERRED_INDEX_SQL)
 
         fts5_available = self._sqlite_supports_fts5(cursor)
         fts_migrations_complete = True
@@ -6147,7 +6609,7 @@ class SessionDB:
                 return {"status": "duplicate" if exact else "conflict"}
 
             current = conn.execute(
-                "SELECT state_revision, next_event_sequence FROM core_executions "
+                "SELECT state_revision, next_event_sequence, runtime_domain_id FROM core_executions "
                 "WHERE execution_id=?",
                 (execution_id,),
             ).fetchone()
@@ -6211,6 +6673,63 @@ class SessionDB:
                     event["created_at"],
                 ),
             )
+            if state["terminal_state"] is not None:
+                pending = conn.execute(
+                    "SELECT * FROM core_approvals WHERE execution_id=? AND state='pending' "
+                    "ORDER BY approval_id",
+                    (execution_id,),
+                ).fetchall()
+                if pending:
+                    domain_id = current["runtime_domain_id"]
+                    conn.execute(
+                        "INSERT INTO core_approval_set_revisions"
+                        "(runtime_domain_id,approval_set_revision) VALUES (?,0) "
+                        "ON CONFLICT(runtime_domain_id) DO NOTHING",
+                        (domain_id,),
+                    )
+                    for approval in pending:
+                        conn.execute(
+                            "UPDATE core_approvals SET state='invalidated',"
+                            "approval_revision=approval_revision+1,resolved_choice=NULL,"
+                            "resolved_at=? WHERE approval_id=? AND state='pending'",
+                            (state["terminal_at"], approval["approval_id"]),
+                        )
+                        invalidated = conn.execute(
+                            "SELECT * FROM core_approvals WHERE approval_id=?",
+                            (approval["approval_id"],),
+                        ).fetchone()
+                        conn.execute(
+                            "UPDATE core_approval_set_revisions SET "
+                            "approval_set_revision=approval_set_revision+1 "
+                            "WHERE runtime_domain_id=?",
+                            (domain_id,),
+                        )
+                        set_revision = int(conn.execute(
+                            "SELECT approval_set_revision FROM core_approval_set_revisions "
+                            "WHERE runtime_domain_id=?",
+                            (domain_id,),
+                        ).fetchone()[0])
+                        conn.execute(
+                            "UPDATE core_adoption_domains SET approval_set_revision=? "
+                            "WHERE runtime_domain_id=?",
+                            (set_revision, domain_id),
+                        )
+                        conn.execute(
+                            "INSERT INTO core_approval_versions "
+                            "(runtime_domain_id,approval_set_revision,approval_id,approval_revision,"
+                            "execution_id,state,choices_json,public_detail,resolved_choice,reason,recorded_at) "
+                            "VALUES (?,?,?,?,?,'invalidated',?,?,NULL,'terminal',?)",
+                            (
+                                domain_id,
+                                set_revision,
+                                invalidated["approval_id"],
+                                invalidated["approval_revision"],
+                                execution_id,
+                                invalidated["choices_json"],
+                                invalidated["public_detail"],
+                                state["terminal_at"],
+                            ),
+                        )
             if state["terminal_state"] is not None and event.get(
                 "execution_attempt_id"
             ):

@@ -102,6 +102,40 @@ class DurableAttempt:
     active: bool
 
 
+class ApprovalConflict(RepositoryConflict):
+    """Approval identity, revision, state, or response bytes conflict."""
+
+
+@dataclass(frozen=True, slots=True)
+class DurableApproval:
+    approval_id: str
+    execution_id: ExecutionId
+    execution_attempt_id: ExecutionAttemptId
+    owner_generation: int
+    agent_generation: int
+    approval_revision: int
+    execution_revision: int
+    state: str
+    choices: tuple[str, ...]
+    public_detail: str
+    resolved_choice: str | None = None
+    response_command_key: CommandKey | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalVersion:
+    runtime_domain_id: RuntimeDomainId
+    approval_set_revision: int
+    approval_id: str
+    approval_revision: int
+    execution_id: ExecutionId
+    state: str
+    choices: tuple[str, ...]
+    public_detail: str
+    resolved_choice: str | None
+    reason: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class AtomicProjectionPage:
     """One execution projection and event slice from one SQLite read snapshot."""
@@ -658,6 +692,478 @@ class CoreExecutionRepository:
             ],
             events=tuple(event_rows[:limit]),
             has_more=len(event_rows) > limit,
+        )
+
+    @staticmethod
+    def _approval_from_row(row, *, command_key: CommandKey | None = None) -> DurableApproval:
+        return DurableApproval(
+            approval_id=row["approval_id"],
+            execution_id=ExecutionId(row["execution_id"]),
+            execution_attempt_id=ExecutionAttemptId(row["execution_attempt_id"]),
+            owner_generation=int(row["owner_generation"]),
+            agent_generation=int(row["agent_generation"]),
+            approval_revision=int(row["approval_revision"]),
+            execution_revision=int(row["execution_revision"]),
+            state=row["state"],
+            choices=tuple(json.loads(row["choices_json"])),
+            public_detail=row["public_detail"],
+            resolved_choice=row["resolved_choice"],
+            response_command_key=command_key,
+        )
+
+    @staticmethod
+    def _append_approval_version(conn, *, runtime_domain_id: str, approval, reason: str | None):
+        conn.execute(
+            "INSERT INTO core_approval_set_revisions(runtime_domain_id,approval_set_revision) "
+            "VALUES (?,0) ON CONFLICT(runtime_domain_id) DO NOTHING",
+            (runtime_domain_id,),
+        )
+        conn.execute(
+            "UPDATE core_approval_set_revisions SET approval_set_revision=approval_set_revision+1 "
+            "WHERE runtime_domain_id=?",
+            (runtime_domain_id,),
+        )
+        revision = int(conn.execute(
+            "SELECT approval_set_revision FROM core_approval_set_revisions "
+            "WHERE runtime_domain_id=?",
+            (runtime_domain_id,),
+        ).fetchone()[0])
+        conn.execute(
+            "UPDATE core_adoption_domains SET approval_set_revision=? "
+            "WHERE runtime_domain_id=?",
+            (revision, runtime_domain_id),
+        )
+        conn.execute(
+            "INSERT INTO core_approval_versions "
+            "(runtime_domain_id,approval_set_revision,approval_id,approval_revision,"
+            "execution_id,state,choices_json,public_detail,resolved_choice,reason,recorded_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            (
+                runtime_domain_id,
+                revision,
+                approval["approval_id"],
+                approval["approval_revision"],
+                approval["execution_id"],
+                approval["state"],
+                approval["choices_json"],
+                approval["public_detail"],
+                approval["resolved_choice"],
+                reason,
+            ),
+        )
+        return revision
+
+    def create_approval(
+        self,
+        *,
+        execution_id: ExecutionId,
+        approval_id: str,
+        fence: ExecutionFence,
+        choices: tuple[str, ...],
+        public_detail: str,
+    ) -> DurableApproval:
+        if type(execution_id) is not ExecutionId or type(fence) is not ExecutionFence:
+            raise TypeError("execution_id and fence must be exact C1 values")
+        if type(approval_id) is not str or not approval_id:
+            raise ValueError("approval_id must be non-empty")
+        if type(choices) is not tuple or not choices or not all(
+            type(item) is str and item for item in choices
+        ):
+            raise ValueError("choices must be a non-empty tuple")
+        choices_json = json.dumps(choices, ensure_ascii=False, separators=(",", ":"))
+        choices_fingerprint = sha256_bytes(choices_json.encode("utf-8"))
+
+        def write(conn):
+            execution = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?",
+                (str(execution_id),),
+            ).fetchone()
+            if execution is None:
+                raise RepositoryNotFound(str(execution_id))
+            if execution["terminal_state"] is not None:
+                raise ApprovalConflict("terminal execution cannot create approval")
+            attempt = conn.execute(
+                "SELECT * FROM core_execution_attempts WHERE execution_id=? AND active=1",
+                (str(execution_id),),
+            ).fetchone()
+            if attempt is None:
+                raise StaleAttemptFence("execution has no active attempt")
+            if (
+                attempt["execution_attempt_id"] != str(fence.execution_attempt_id)
+                or attempt["runtime_epoch"] != fence.runtime_epoch.value
+                or attempt["owner_generation"] != fence.owner_generation.value
+                or attempt["agent_generation"] != fence.agent_generation.value
+            ):
+                raise StaleAttemptFence("approval fence is stale")
+            existing = conn.execute(
+                "SELECT * FROM core_approvals WHERE approval_id=?",
+                (approval_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["execution_id"] != str(execution_id)
+                    or existing["execution_attempt_id"] != str(fence.execution_attempt_id)
+                    or existing["choices_fingerprint"] != choices_fingerprint
+                    or existing["public_detail"] != public_detail
+                ):
+                    raise ApprovalConflict("approval identity conflicts")
+                return self._approval_from_row(existing)
+            now = conn.execute(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO core_approvals "
+                "(approval_id,execution_id,execution_attempt_id,owner_generation,agent_generation,"
+                "approval_revision,execution_revision,state,choices_json,choices_fingerprint,"
+                "public_detail,created_at) VALUES (?,?,?,?,?,1,?,'pending',?,?,?,?)",
+                (
+                    approval_id,
+                    str(execution_id),
+                    str(fence.execution_attempt_id),
+                    fence.owner_generation.value,
+                    fence.agent_generation.value,
+                    int(execution["state_revision"]),
+                    choices_json,
+                    choices_fingerprint,
+                    public_detail,
+                    now,
+                ),
+            )
+            inserted = conn.execute(
+                "SELECT * FROM core_approvals WHERE approval_id=?", (approval_id,)
+            ).fetchone()
+            self._append_approval_version(
+                conn,
+                runtime_domain_id=execution["runtime_domain_id"],
+                approval=inserted,
+                reason="created",
+            )
+            return self._approval_from_row(inserted)
+
+        return self._db._execute_write(write)
+
+    def respond_approval(
+        self,
+        *,
+        execution_id: ExecutionId,
+        approval_id: str,
+        approval_revision: int,
+        expected_execution_revision: int,
+        command_key: CommandKey,
+        choice: str,
+    ) -> DurableApproval:
+        if type(command_key) is not CommandKey:
+            raise TypeError("command_key must be an exact CommandKey")
+        fingerprint = sha256_bytes(
+            canonical_json_bytes(
+                (
+                    execution_id,
+                    approval_id,
+                    approval_revision,
+                    expected_execution_revision,
+                    command_key,
+                    choice,
+                )
+            )
+        )
+        command_text = canonical_json_bytes(command_key).decode("utf-8")
+
+        def write(conn):
+            approval = conn.execute(
+                "SELECT * FROM core_approvals WHERE approval_id=? AND execution_id=?",
+                (approval_id, str(execution_id)),
+            ).fetchone()
+            if approval is None:
+                raise RepositoryNotFound(approval_id)
+            if approval["state"] == "resolved":
+                if (
+                    approval["response_command_key"] == command_text
+                    and approval["response_fingerprint"] == fingerprint
+                    and approval["resolved_choice"] == choice
+                ):
+                    return self._approval_from_row(approval, command_key=command_key)
+                raise ApprovalConflict("approval response conflicts")
+            execution = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?",
+                (str(execution_id),),
+            ).fetchone()
+            if execution is None or execution["terminal_state"] is not None:
+                raise ApprovalConflict("terminal or missing execution cannot resolve approval")
+            if approval["state"] != "pending":
+                raise ApprovalConflict("approval is not pending")
+            if approval["approval_revision"] != approval_revision:
+                raise ApprovalConflict("approval revision is stale")
+            if execution["state_revision"] != expected_execution_revision:
+                raise ApprovalConflict("execution revision is stale")
+            if choice not in json.loads(approval["choices_json"]):
+                raise ApprovalConflict("choice is not allowed")
+            now = conn.execute(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            ).fetchone()[0]
+            changed = conn.execute(
+                "UPDATE core_approvals SET state='resolved', resolved_choice=?, "
+                "response_command_key=?, response_fingerprint=?, resolved_at=?, "
+                "approval_revision=approval_revision+1 "
+                "WHERE approval_id=? AND state='pending' AND approval_revision=?",
+                (choice, command_text, fingerprint, now, approval_id, approval_revision),
+            ).rowcount
+            if changed != 1:
+                raise ApprovalConflict("approval response CAS lost")
+            resolved = conn.execute(
+                "SELECT * FROM core_approvals WHERE approval_id=?", (approval_id,)
+            ).fetchone()
+            self._append_approval_version(
+                conn,
+                runtime_domain_id=execution["runtime_domain_id"],
+                approval=resolved,
+                reason="responded",
+            )
+            return self._approval_from_row(
+                resolved,
+                command_key=command_key,
+            )
+
+        return self._db._execute_write(write)
+
+    def approval_set_revision(self, runtime_domain_id: RuntimeDomainId) -> int:
+        if type(runtime_domain_id) is not RuntimeDomainId:
+            raise TypeError("runtime_domain_id must be an exact RuntimeDomainId")
+        with self._db._lock:
+            row = self._db._conn.execute(
+                "SELECT approval_set_revision FROM core_approval_set_revisions "
+                "WHERE runtime_domain_id=?",
+                (str(runtime_domain_id),),
+            ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def list_approvals(self, execution_id: ExecutionId) -> tuple[DurableApproval, ...]:
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        with self._db._lock:
+            rows = self._db._conn.execute(
+                "SELECT * FROM core_approvals WHERE execution_id=? ORDER BY approval_id",
+                (str(execution_id),),
+            ).fetchall()
+        return tuple(self._approval_from_row(row) for row in rows)
+
+    def list_approval_versions(
+        self, runtime_domain_id: RuntimeDomainId
+    ) -> tuple[ApprovalVersion, ...]:
+        if type(runtime_domain_id) is not RuntimeDomainId:
+            raise TypeError("runtime_domain_id must be an exact RuntimeDomainId")
+        with self._db._lock:
+            rows = self._db._conn.execute(
+                "SELECT * FROM core_approval_versions WHERE runtime_domain_id=? "
+                "ORDER BY approval_set_revision",
+                (str(runtime_domain_id),),
+            ).fetchall()
+        return tuple(
+            ApprovalVersion(
+                runtime_domain_id=RuntimeDomainId(row["runtime_domain_id"]),
+                approval_set_revision=int(row["approval_set_revision"]),
+                approval_id=row["approval_id"],
+                approval_revision=int(row["approval_revision"]),
+                execution_id=ExecutionId(row["execution_id"]),
+                state=row["state"],
+                choices=tuple(json.loads(row["choices_json"])),
+                public_detail=row["public_detail"],
+                resolved_choice=row["resolved_choice"],
+                reason=row["reason"],
+            )
+            for row in rows
+        )
+
+    def record_shadow(self, observation):
+        """Backward-compatible first shadow evidence write."""
+
+        self.record_shadow_start(observation)
+        return observation
+
+    def record_shadow_start(self, observation):
+        return self._record_shadow(observation, event_kind="start", require_existing=False)
+
+    def record_shadow_observation(self, observation):
+        return self._record_shadow(observation, event_kind="observation", require_existing=True)
+
+    def record_shadow_terminal(self, observation):
+        return self._record_shadow(observation, event_kind="terminal", require_existing=True)
+
+    def _record_shadow(self, observation, *, event_kind: str, require_existing: bool):
+        """Persist one ordered evidence item in shadow-only tables."""
+
+        from .shadow import ShadowObservation, ShadowReceipt, ShadowState
+
+        if type(observation) is not ShadowObservation:
+            raise TypeError("observation must be an exact ShadowObservation")
+        if event_kind == "terminal" and observation.state is not ShadowState.TERMINAL:
+            raise ValueError("terminal evidence must have terminal state")
+        if event_kind == "start" and observation.state is ShadowState.TERMINAL:
+            raise ValueError("start evidence cannot be terminal")
+        observation_id = observation.observation_id or "root"
+        fingerprint = observation.fingerprint()
+        root_fingerprint = observation.root_fingerprint()
+
+        def write(conn):
+            root = conn.execute(
+                "SELECT * FROM core_shadow_executions WHERE correlation_id=?",
+                (observation.correlation_id,),
+            ).fetchone()
+            if root is None and require_existing:
+                raise RepositoryConflict("shadow root does not exist")
+            if root is not None and root["immutable_fingerprint"] != root_fingerprint:
+                raise RepositoryConflict("shadow correlation conflicts with durable evidence")
+            existing_event = conn.execute(
+                "SELECT * FROM core_shadow_events WHERE correlation_id=? AND observation_id=?",
+                (observation.correlation_id, observation_id),
+            ).fetchone()
+            if existing_event is not None:
+                if (
+                    existing_event["event_kind"] != event_kind
+                    or existing_event["evidence_fingerprint"] != fingerprint
+                ):
+                    raise RepositoryConflict("shadow observation identity conflicts")
+                return ShadowReceipt(
+                    observation.correlation_id,
+                    observation_id,
+                    int(existing_event["sequence"]),
+                    fingerprint,
+                    True,
+                )
+            if root is not None and root["shadow_state"] == ShadowState.TERMINAL.value:
+                raise RepositoryConflict("terminal shadow evidence is immutable")
+            now = conn.execute(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            ).fetchone()[0]
+            if root is None:
+                conn.execute(
+                    "INSERT INTO core_shadow_executions "
+                    "(correlation_id,legacy_run_id,runtime_domain_id,observed_adoption_generation,"
+                    "contract_digest,registry_digest,payload_fingerprint,proposed_execution_id,"
+                    "shadow_state,legacy_phase,legacy_cancel_phase,legacy_terminal_state,"
+                    "legacy_started_at,legacy_terminal_at,retention_expires_at,"
+                    "immutable_fingerprint,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        observation.correlation_id,
+                        observation.legacy_run_id,
+                        observation.runtime_domain_id,
+                        observation.observed_adoption_generation,
+                        observation.contract_digest,
+                        observation.registry_digest,
+                        observation.payload_fingerprint,
+                        observation.proposed_execution_id,
+                        observation.state.value,
+                        observation.legacy_phase,
+                        observation.legacy_cancel_phase,
+                        observation.legacy_terminal_state,
+                        observation.legacy_observed_at,
+                        observation.legacy_observed_at if event_kind == "terminal" else None,
+                        None,
+                        root_fingerprint,
+                        now,
+                        now,
+                    ),
+                )
+                sequence = 1
+            else:
+                sequence = int(conn.execute(
+                    "SELECT COALESCE(MAX(sequence),0)+1 FROM core_shadow_events "
+                    "WHERE correlation_id=?",
+                    (observation.correlation_id,),
+                ).fetchone()[0])
+                conn.execute(
+                    "UPDATE core_shadow_executions SET shadow_state=?,legacy_phase=?,"
+                    "legacy_cancel_phase=?,legacy_terminal_state=?,legacy_terminal_at=?,"
+                    "updated_at=? WHERE correlation_id=?",
+                    (
+                        observation.state.value,
+                        observation.legacy_phase,
+                        observation.legacy_cancel_phase,
+                        observation.legacy_terminal_state,
+                        observation.legacy_observed_at if event_kind == "terminal" else None,
+                        now,
+                        observation.correlation_id,
+                    ),
+                )
+            conn.execute(
+                "INSERT INTO core_shadow_events "
+                "(correlation_id,sequence,observation_id,event_kind,evidence_json,"
+                "evidence_fingerprint,legacy_observed_at,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    observation.correlation_id,
+                    sequence,
+                    observation_id,
+                    event_kind,
+                    _json_text(observation.canonical_value()),
+                    fingerprint,
+                    observation.legacy_observed_at,
+                    now,
+                ),
+            )
+            if observation.state is ShadowState.MISMATCH:
+                mismatch_id = f"{observation.correlation_id}:{observation_id}"
+                conn.execute(
+                    "INSERT INTO core_shadow_mismatches "
+                    "(mismatch_id,correlation_id,category,expected_fingerprint,"
+                    "observed_fingerprint,public_detail,mismatch_state,first_observed_at,"
+                    "last_observed_at,retention_expires_at) VALUES (?,?,?,?,?,?,'open',?,?,"
+                    "strftime('%Y-%m-%dT%H:%M:%fZ','now','+90 days'))",
+                    (
+                        mismatch_id,
+                        observation.correlation_id,
+                        observation.mismatch_category,
+                        observation.expected_fingerprint,
+                        observation.observed_fingerprint,
+                        observation.mismatch_public_detail,
+                        now,
+                        now,
+                    ),
+                )
+            return ShadowReceipt(
+                observation.correlation_id,
+                observation_id,
+                sequence,
+                fingerprint,
+            )
+
+        return self._db._execute_write(write)
+
+    def count_open_shadow_mismatches(self, runtime_domain_id: str) -> int:
+        with self._db._lock:
+            return int(self._db._conn.execute(
+                "SELECT COUNT(*) FROM core_shadow_mismatches m "
+                "JOIN core_shadow_executions s ON s.correlation_id=m.correlation_id "
+                "WHERE s.runtime_domain_id=? AND m.mismatch_state='open'",
+                (str(runtime_domain_id),),
+            ).fetchone()[0])
+
+    def list_shadow_observations(self, runtime_domain_id: str):
+        """Return shadow evidence only; no authoritative query includes these rows."""
+
+        from .shadow import ShadowObservation, ShadowState
+
+        with self._db._lock:
+            rows = self._db._conn.execute(
+                "SELECT * FROM core_shadow_executions WHERE runtime_domain_id=? "
+                "ORDER BY correlation_id",
+                (runtime_domain_id,),
+            ).fetchall()
+        return tuple(
+            ShadowObservation(
+                correlation_id=row["correlation_id"],
+                legacy_run_id=row["legacy_run_id"],
+                runtime_domain_id=row["runtime_domain_id"],
+                observed_adoption_generation=row["observed_adoption_generation"],
+                contract_digest=row["contract_digest"],
+                registry_digest=row["registry_digest"],
+                payload_fingerprint=row["payload_fingerprint"],
+                state=ShadowState(row["shadow_state"]),
+                legacy_phase=row["legacy_phase"],
+                legacy_cancel_phase=row["legacy_cancel_phase"],
+                legacy_terminal_state=row["legacy_terminal_state"],
+                proposed_execution_id=row["proposed_execution_id"],
+            )
+            for row in rows
         )
 
     def terminal_created_at(self, execution_id: ExecutionId) -> float:

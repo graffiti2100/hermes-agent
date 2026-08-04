@@ -829,6 +829,80 @@ class CoreExecutionService:
                     "worker-cleanup-rejected", context, cleanup_error
                 )
 
+    def create_approval(
+        self,
+        *,
+        execution_id: ExecutionId,
+        approval_id: str,
+        fence: ExecutionFence,
+        choices: tuple[str, ...],
+        public_detail: str,
+    ):
+        """Create/replay one durable approval through the sole control FIFO."""
+
+        return self._call(
+            lambda: self._repository.create_approval(
+                execution_id=execution_id,
+                approval_id=approval_id,
+                fence=fence,
+                choices=choices,
+                public_detail=public_detail,
+            )
+        )
+
+    def respond_approval(
+        self,
+        *,
+        execution_id: ExecutionId,
+        approval_id: str,
+        approval_revision: int,
+        expected_execution_revision: int,
+        command_key: CommandKey,
+        choice: str,
+    ):
+        """Resolve/replay one approval through the sole canonical command identity."""
+
+        return self._call(
+            lambda: self._repository.respond_approval(
+                execution_id=execution_id,
+                approval_id=approval_id,
+                approval_revision=approval_revision,
+                expected_execution_revision=expected_execution_revision,
+                command_key=command_key,
+                choice=choice,
+            )
+        )
+
+    def record_shadow(self, observation):
+        """Serialize one shadow-only evidence write through the Core control FIFO."""
+
+        from .shadow import ShadowObservation
+
+        if type(observation) is not ShadowObservation:
+            raise TypeError("observation must be an exact ShadowObservation")
+        return self._call(lambda: self._repository.record_shadow(observation))
+
+    def record_shadow_start(self, observation):
+        from .shadow import ShadowObservation
+
+        if type(observation) is not ShadowObservation:
+            raise TypeError("observation must be an exact ShadowObservation")
+        return self._call(lambda: self._repository.record_shadow_start(observation))
+
+    def record_shadow_observation(self, observation):
+        from .shadow import ShadowObservation
+
+        if type(observation) is not ShadowObservation:
+            raise TypeError("observation must be an exact ShadowObservation")
+        return self._call(lambda: self._repository.record_shadow_observation(observation))
+
+    def record_shadow_terminal(self, observation):
+        from .shadow import ShadowObservation
+
+        if type(observation) is not ShadowObservation:
+            raise TypeError("observation must be an exact ShadowObservation")
+        return self._call(lambda: self._repository.record_shadow_terminal(observation))
+
     def query(self, execution_id: ExecutionId) -> ExecutionProjection | None:
         if type(execution_id) is not ExecutionId:
             raise TypeError("execution_id must be an exact ExecutionId")

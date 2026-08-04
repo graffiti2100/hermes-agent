@@ -119,10 +119,10 @@ def repository(tmp_path):
     db.close()
 
 
-def test_fresh_database_has_v18_core_tables_and_indexes(tmp_path):
+def test_fresh_database_has_v19_core_tables_and_indexes(tmp_path):
     db = SessionDB(db_path=tmp_path / "state.db")
     try:
-        assert SCHEMA_VERSION == 18
+        assert SCHEMA_VERSION == 19
         tables = {
             row["name"]
             for row in db._conn.execute(
@@ -134,29 +134,84 @@ def test_fresh_database_has_v18_core_tables_and_indexes(tmp_path):
             "core_execution_attempts",
             "core_execution_commands",
             "core_execution_events",
+            "core_adoption_domains",
+            "core_owner_handoffs",
+            "core_legacy_authority_adapters",
+            "core_adoption_creators",
+            "core_adoption_fence_acks",
+            "core_legacy_drain_executions",
+            "core_shadow_executions",
+            "core_shadow_events",
+            "core_shadow_mismatches",
+            "core_approvals",
+            "core_approval_versions",
+            "core_approval_set_revisions",
         }
         version = db._conn.execute("SELECT version FROM schema_version").fetchone()
-        assert version["version"] == 18
+        assert version["version"] == 19
     finally:
         db.close()
 
 
-def test_existing_v17_database_upgrades_declaratively(tmp_path):
+def test_v18_predecessor_upgrades_to_v19_with_version_marker_last(tmp_path):
     path = tmp_path / "state.db"
-    db = SessionDB(db_path=path)
-    db._conn.execute("UPDATE schema_version SET version=17")
-    db.close()
+    predecessor = sqlite3.connect(path)
+    predecessor.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    predecessor.execute("INSERT INTO schema_version(version) VALUES (18)")
+    predecessor.commit()
+    predecessor.close()
 
     upgraded = SessionDB(db_path=path)
     try:
         assert upgraded._conn.execute(
             "SELECT version FROM schema_version"
-        ).fetchone()["version"] == 18
-        assert upgraded._conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='core_executions'"
-        ).fetchone() is not None
+        ).fetchone()["version"] == 19
+        for table in (
+            "core_executions",
+            "core_adoption_domains",
+            "core_shadow_executions",
+            "core_approvals",
+        ):
+            assert upgraded._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone() is not None
     finally:
         upgraded.close()
+
+
+def test_v18_to_v19_schema_failure_rolls_back_all_new_tables(tmp_path):
+    path = tmp_path / "state.db"
+    predecessor = sqlite3.connect(path)
+    predecessor.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    predecessor.execute("INSERT INTO schema_version(version) VALUES (18)")
+    predecessor.commit()
+    predecessor.close()
+
+    class FailingV19SessionDB(SessionDB):
+        @staticmethod
+        def _execute_schema_script(cursor, script):
+            statement_lines = []
+            for line in script.splitlines():
+                statement_lines.append(line)
+                candidate = "\n".join(statement_lines).strip()
+                if candidate and sqlite3.complete_statement(candidate):
+                    cursor.execute(candidate)
+                    statement_lines.clear()
+                    if "CREATE TABLE IF NOT EXISTS core_owner_handoffs" in candidate:
+                        raise sqlite3.OperationalError("injected v19 DDL failure")
+
+    with pytest.raises(sqlite3.OperationalError):
+        FailingV19SessionDB(db_path=path)
+
+    readback = sqlite3.connect(path)
+    try:
+        assert readback.execute("SELECT version FROM schema_version").fetchone()[0] == 18
+        assert readback.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_owner_handoffs'"
+        ).fetchone() is None
+    finally:
+        readback.close()
 
 
 def test_admission_is_idempotent_and_conflicting_payload_fails_closed(repository):
