@@ -22,6 +22,30 @@ from rich.markup import escape as _escape
 class CLIAgentSetupMixin:
     """Agent construction + session-resume display methods for ``HermesCLI``."""
 
+    def _prepare_core_managed_adoption(self, session_meta):
+        """Return a revalidated managed adoption, or ``None`` for legacy metadata."""
+        from agent.core_client_public import (
+            adopt_managed_root,
+            managed_root_identity_from_session_meta,
+        )
+
+        identity = managed_root_identity_from_session_meta(session_meta)
+        if identity is None:
+            return None
+        return adopt_managed_root(
+            getattr(self, "_core_managed_root_factory", None), identity
+        )
+
+    def _install_core_managed_adoption(self, adoption) -> None:
+        self.agent = adoption.agent
+        self._core_managed_identity = adoption.identity
+        self._core_execution_snapshot = adoption.snapshot
+
+    def _clear_core_managed_adoption(self) -> None:
+        self.agent = None
+        self._core_managed_identity = None
+        self._core_execution_snapshot = None
+
     def _ensure_runtime_credentials(self) -> bool:
         """
         Ensure runtime credentials are resolved before agent use.
@@ -269,6 +293,16 @@ class CLIAgentSetupMixin:
                     _cprint(f"\033[1;31mSession not found: {self.session_id}{_RST}")
                     _cprint(f"{_DIM}Use a session ID from a previous CLI run (hermes sessions list).{_RST}")
                 return False
+            try:
+                managed_adoption = self._prepare_core_managed_adoption(session_meta)
+            except Exception as exc:
+                ChatConsole().print(
+                    f"[bold red]Managed session rejected: {_escape(str(exc))}[/]"
+                )
+                return False
+            if managed_adoption is not None:
+                self._install_core_managed_adoption(managed_adoption)
+                return True
             # If the requested session is the (empty) head of a compression
             # chain, walk to the descendant that actually holds the messages.
             # See #15000 and SessionDB.resolve_resume_session_id.
@@ -466,6 +500,17 @@ class CLIAgentSetupMixin:
                 "(hermes sessions list).[/]"
             )
             return False
+
+        try:
+            managed_adoption = self._prepare_core_managed_adoption(session_meta)
+        except Exception as exc:
+            self._console_print(
+                f"[bold red]Managed session rejected: {_escape(str(exc))}[/]"
+            )
+            return False
+        if managed_adoption is not None:
+            self._install_core_managed_adoption(managed_adoption)
+            return True
 
         # If the requested session is the (empty) head of a compression chain,
         # walk to the descendant that actually holds the messages. See #15000.

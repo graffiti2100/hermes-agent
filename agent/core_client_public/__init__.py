@@ -2,6 +2,15 @@
 
 from .encoding import canonical_json_bytes, canonical_sha256, decode_canonical_json
 from .errors import ContractValidationError, CoreClientErrorV1
+from .managed_identity import (
+    CoreManagedRootFactoryV1,
+    ManagedIdentityRejected,
+    ManagedRootAdoptionV1,
+    ManagedRootIdentityV1,
+    adopt_managed_root,
+    cancel_managed_root,
+    managed_root_identity_from_session_meta,
+)
 from .protocols import CoreControlClientV1, CoreQueryClientV1
 from .types import (
     CONTRACT_VERSION,
@@ -82,9 +91,13 @@ __all__ = (
     "CoreCapabilitiesV1",
     "CoreClientErrorV1",
     "CoreControlClientV1",
+    "CoreManagedRootFactoryV1",
     "CoreErrorCodeV1",
     "CoreQueryClientV1",
     "ContractValidationError",
+    "ManagedIdentityRejected",
+    "ManagedRootAdoptionV1",
+    "ManagedRootIdentityV1",
     "EventCursorV1",
     "ExecutionClass",
     "ExecutionClassV1",
@@ -105,9 +118,12 @@ __all__ = (
     "canonical_json_bytes",
     "canonical_json_bytes_v1",
     "canonical_sha256",
+    "adopt_managed_root",
+    "cancel_managed_root",
     "decode_canonical_json",
     "dto_from_dict",
     "freeze_json",
+    "managed_root_identity_from_session_meta",
     "sha256_fingerprint_v1",
 )
 

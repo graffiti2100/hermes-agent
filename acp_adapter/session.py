@@ -181,6 +181,8 @@ class SessionState:
     runtime_lock: Any = field(default_factory=Lock)
     current_prompt_text: str = ""
     interrupted_prompt_text: str = ""
+    managed_identity: Any = None
+    core_snapshot: Any = None
 
 
 class SessionManager:
@@ -191,7 +193,7 @@ class SessionManager:
     via ``session_search``.
     """
 
-    def __init__(self, agent_factory=None, db=None):
+    def __init__(self, agent_factory=None, db=None, managed_root_factory=None):
         """
         Args:
             agent_factory: Optional callable that creates an AIAgent-like object.
@@ -203,6 +205,7 @@ class SessionManager:
         self._sessions: Dict[str, SessionState] = {}
         self._lock = Lock()
         self._agent_factory = agent_factory
+        self._managed_root_factory = managed_root_factory
         self._db_instance = db  # None → lazy-init on first use
 
     # ---- public API ---------------------------------------------------------
@@ -237,6 +240,22 @@ class SessionManager:
         with self._lock:
             state = self._sessions.get(session_id)
         if state is not None:
+            if state.managed_identity is not None:
+                try:
+                    from agent.core_client_public import adopt_managed_root
+
+                    adoption = adopt_managed_root(
+                        self._managed_root_factory, state.managed_identity
+                    )
+                except Exception:
+                    logger.warning(
+                        "Managed ACP cache revalidation failed for %s",
+                        session_id,
+                        exc_info=True,
+                    )
+                    return None
+                state.agent = adoption.agent
+                state.core_snapshot = adoption.snapshot
             return state
         # Attempt to restore from database.
         return self._restore(session_id)
@@ -396,6 +415,16 @@ class SessionManager:
         if state is not None:
             self._persist(state)
 
+    def cancel_managed_session(self, state: SessionState):
+        """Submit a Core cancel receipt without creating local terminal truth."""
+        if state.managed_identity is None:
+            return None
+        from agent.core_client_public import cancel_managed_root
+
+        return cancel_managed_root(
+            self._managed_root_factory, state.managed_identity
+        )
+
     # ---- persistence via SessionDB ------------------------------------------
 
     def _get_db(self):
@@ -433,6 +462,8 @@ class SessionManager:
         # Ensure model is a plain string (not a MagicMock or other proxy).
         model_str = str(state.model) if state.model else None
         session_meta = {"cwd": state.cwd}
+        if state.managed_identity is not None:
+            session_meta["core_managed_identity_v1"] = state.managed_identity.to_dict()
         provider = getattr(state.agent, "provider", None)
         base_url = getattr(state.agent, "base_url", None)
         api_mode = getattr(state.agent, "api_mode", None)
@@ -526,6 +557,24 @@ class SessionManager:
         if row.get("source") != "acp":
             return None
 
+        try:
+            from agent.core_client_public import (
+                adopt_managed_root,
+                managed_root_identity_from_session_meta,
+            )
+
+            managed_identity = managed_root_identity_from_session_meta(row)
+            managed_adoption = (
+                None
+                if managed_identity is None
+                else adopt_managed_root(self._managed_root_factory, managed_identity)
+            )
+        except Exception:
+            logger.warning(
+                "Managed ACP identity rejected for %s", session_id, exc_info=True
+            )
+            return None
+
         # Extract cwd from model_config.
         cwd = "."
         requested_provider = row.get("billing_provider")
@@ -546,20 +595,31 @@ class SessionManager:
         model = row.get("model") or None
 
         # Load conversation history.
-        try:
-            history = db.get_messages_as_conversation(session_id)
-        except Exception:
-            logger.warning("Failed to load messages for ACP session %s", session_id, exc_info=True)
+        if managed_adoption is not None:
             history = []
+        else:
+            try:
+                history = db.get_messages_as_conversation(session_id)
+            except Exception:
+                logger.warning(
+                    "Failed to load messages for ACP session %s",
+                    session_id,
+                    exc_info=True,
+                )
+                history = []
 
         try:
-            agent = self._make_agent(
-                session_id=session_id,
-                cwd=cwd,
-                model=model,
-                requested_provider=requested_provider,
-                base_url=restored_base_url,
-                api_mode=restored_api_mode,
+            agent = (
+                managed_adoption.agent
+                if managed_adoption is not None
+                else self._make_agent(
+                    session_id=session_id,
+                    cwd=cwd,
+                    model=model,
+                    requested_provider=requested_provider,
+                    base_url=restored_base_url,
+                    api_mode=restored_api_mode,
+                )
             )
         except Exception:
             logger.warning("Failed to recreate agent for ACP session %s", session_id, exc_info=True)
@@ -572,6 +632,10 @@ class SessionManager:
             model=model or getattr(agent, "model", "") or "",
             history=history,
             cancel_event=threading.Event(),
+            managed_identity=managed_identity,
+            core_snapshot=(
+                None if managed_adoption is None else managed_adoption.snapshot
+            ),
         )
         with self._lock:
             self._sessions[session_id] = state

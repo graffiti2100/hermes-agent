@@ -1424,9 +1424,13 @@ class TestPrompt:
         state = agent.session_manager.get_session(new_resp.session_id)
 
         def mock_run(*args, **kwargs):
-            # Simulate cancel being set during execution
+            # A local request alone is not terminal; the executor observation is.
             state.cancel_event.set()
-            return {"final_response": "interrupted", "messages": []}
+            return {
+                "final_response": "interrupted",
+                "messages": [],
+                "interrupted": True,
+            }
 
         state.agent.run_conversation = mock_run
 
@@ -1438,6 +1442,31 @@ class TestPrompt:
         resp = await agent.prompt(prompt=prompt, session_id=new_resp.session_id)
 
         assert resp.stop_reason == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_cancel_request_does_not_override_late_completed_truth(self, agent):
+        """A local cancel request is not terminal when completion wins."""
+        new_resp = await agent.new_session(cwd=".")
+        state = agent.session_manager.get_session(new_resp.session_id)
+
+        def mock_run(*args, **kwargs):
+            state.cancel_event.set()
+            return {
+                "final_response": "completed after cancel was requested",
+                "messages": [],
+                "interrupted": False,
+                "completed": True,
+            }
+
+        state.agent.run_conversation = mock_run
+        mock_conn = MagicMock(spec=acp.Client)
+        mock_conn.session_update = AsyncMock()
+        agent._conn = mock_conn
+
+        prompt = [TextContentBlock(type="text", text="finish")]
+        resp = await agent.prompt(prompt=prompt, session_id=new_resp.session_id)
+
+        assert resp.stop_reason == "end_turn"
 
 
 # ---------------------------------------------------------------------------

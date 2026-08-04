@@ -1215,6 +1215,16 @@ class HermesACPAgent(acp.Agent):
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         state = self.session_manager.get_session(session_id)
         if state and state.cancel_event:
+            if state.managed_identity is not None:
+                try:
+                    self.session_manager.cancel_managed_session(state)
+                except Exception:
+                    logger.warning(
+                        "Managed ACP cancel rejected for %s",
+                        session_id,
+                        exc_info=True,
+                    )
+                return
             with state.runtime_lock:
                 if state.is_running and state.current_prompt_text:
                     state.interrupted_prompt_text = state.current_prompt_text
@@ -1597,8 +1607,13 @@ class HermesACPAgent(acp.Agent):
                 )
 
         final_response = result.get("final_response", "")
-        cancelled = bool(state.cancel_event and state.cancel_event.is_set())
-        interrupted = bool(result.get("interrupted")) or cancelled
+        interrupted = bool(result.get("interrupted"))
+        core_terminal_state = result.get("core_terminal_state")
+        cancelled = (
+            core_terminal_state == "cancelled"
+            if core_terminal_state is not None
+            else interrupted
+        )
         # Hermes' local "waiting for model response" interrupt status is metadata,
         # not assistant prose — clients get cancellation from stop_reason instead.
         from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX

@@ -749,6 +749,16 @@ class CLICommandsMixin:
             _cprint("  Already on that session.")
             return
 
+        try:
+            managed_adoption = self._prepare_core_managed_adoption(session_meta)
+        except Exception as exc:
+            _cprint(f"  Managed session rejected: {exc}")
+            return
+
+        current_was_managed = (
+            getattr(self, "_core_managed_identity", None) is not None
+        )
+
         old_session_id = self.session_id
         # Flush un-persisted messages before ending the old session (#47202).
         if self.agent:
@@ -771,9 +781,18 @@ class CLICommandsMixin:
         _sync_process_session_id(target_id)
 
         # Load conversation history (strip transcript-only metadata entries)
-        restored = self._session_db.get_messages_as_conversation(target_id)
-        restored = [m for m in (restored or []) if m.get("role") != "session_meta"]
-        self.conversation_history = restored
+        if managed_adoption is None:
+            restored = self._session_db.get_messages_as_conversation(target_id)
+            restored = [
+                m for m in (restored or []) if m.get("role") != "session_meta"
+            ]
+            self.conversation_history = restored
+        else:
+            self.conversation_history = []
+            self._install_core_managed_adoption(managed_adoption)
+
+        if managed_adoption is None and current_was_managed:
+            self._clear_core_managed_adoption()
 
         # Re-open the target session so it's not marked as ended
         try:
@@ -782,7 +801,7 @@ class CLICommandsMixin:
             pass
 
         # Sync the agent if already initialised
-        if self.agent:
+        if self.agent and managed_adoption is None:
             self.agent.session_id = target_id
             self.agent.reset_session_state()
             if hasattr(self.agent, "_last_flushed_db_idx"):
