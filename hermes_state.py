@@ -2072,6 +2072,11 @@ class SessionDB:
         if remainder:
             raise sqlite3.OperationalError("incomplete schema SQL statement")
 
+    def _migration_checkpoint(self, name: str) -> None:
+        """No-op fault-injection seam for disposable migration rehearsals."""
+
+        del name
+
     def _init_schema(self):
         """Create tables and FTS if they don't exist, reconcile columns.
 
@@ -2268,6 +2273,8 @@ class SessionDB:
                 except sqlite3.OperationalError:
                     pass
             if current_version < SCHEMA_VERSION and fts_migrations_complete:
+                if current_version in (17, 18) and SCHEMA_VERSION == 19:
+                    self._migration_checkpoint("before_version_commit")
                 cursor.execute(
                     "UPDATE schema_version SET version = ?",
                     (SCHEMA_VERSION,),
