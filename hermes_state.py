@@ -1221,11 +1221,11 @@ WHEN EXISTS (
    WHERE e.execution_id=NEW.execution_id
      AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
      AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
-     AND NEW.owner_generation=d.adoption_generation
-     AND NEW.runtime_epoch=d.runtime_epoch
      AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
        d.owner_instance_id,d.runtime_epoch,d.owner_revision,
        d.contract_digest,d.registry_digest)=1
+     AND NEW.owner_generation=d.adoption_generation
+     AND NEW.runtime_epoch=d.runtime_epoch
  )
 BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
 
@@ -1242,11 +1242,17 @@ WHEN EXISTS (
    WHERE e.execution_id=NEW.execution_id
      AND d.mode='CORE_AUTHORITY' AND d.transition_phase='stable'
      AND d.owner_lease_expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
-     AND NEW.owner_generation=d.adoption_generation
-     AND NEW.runtime_epoch=d.runtime_epoch
      AND core_authority_matches(d.runtime_domain_id,d.adoption_generation,
        d.owner_instance_id,d.runtime_epoch,d.owner_revision,
        d.contract_digest,d.registry_digest)=1
+     AND (
+       (NEW.owner_generation=d.adoption_generation
+        AND NEW.runtime_epoch=d.runtime_epoch)
+       OR
+       (OLD.active=1 AND NEW.active=0 AND NEW.phase='terminal'
+        AND OLD.runtime_epoch<d.runtime_epoch
+        AND OLD.owner_generation<=d.adoption_generation)
+     )
  )
 BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
 
@@ -1665,6 +1671,36 @@ class SessionDB:
                 pass
 
     @staticmethod
+    def _repair_declared_trigger(cursor: sqlite3.Cursor, trigger_name: str) -> None:
+        """Reconcile one declarative trigger without weakening schema identity."""
+
+        pattern = re.compile(
+            rf"CREATE TRIGGER IF NOT EXISTS {re.escape(trigger_name)}\b.*?END;",
+            re.DOTALL,
+        )
+        match = pattern.search(SCHEMA_SQL)
+        if match is None:
+            raise sqlite3.OperationalError(
+                f"declared trigger not found in schema: {trigger_name}"
+            )
+        declared = match.group(0)
+        row = cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            (trigger_name,),
+        ).fetchone()
+
+        def normalize(sql: str | None) -> str:
+            value = (sql or "").replace(
+                "CREATE TRIGGER IF NOT EXISTS", "CREATE TRIGGER", 1
+            )
+            return " ".join(value.rstrip(";").split())
+
+        if row is not None and normalize(row[0]) == normalize(declared):
+            return
+        cursor.execute(f'DROP TRIGGER IF EXISTS "{trigger_name}"')
+        SessionDB._execute_schema_script(cursor, declared)
+
+    @staticmethod
     def _fts_trigger_count(cursor: sqlite3.Cursor) -> int:
         placeholders = ",".join("?" for _ in _FTS_TRIGGERS)
         row = cursor.execute(
@@ -1986,6 +2022,7 @@ class SessionDB:
 
         cursor.execute("BEGIN IMMEDIATE")
         self._execute_schema_script(cursor, SCHEMA_SQL)
+        self._repair_declared_trigger(cursor, "core_authority_guard_attempt_update")
 
         # ── Declarative column reconciliation ──────────────────────────
         # Diff live tables against SCHEMA_SQL and ADD any missing columns.

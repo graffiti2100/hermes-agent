@@ -46,7 +46,7 @@ from .repository import CoreExecutionRepository
 
 
 CONTRACT_DIGEST = "a7601130ef348b09c29fa42f78edbf8ea99bf28b843cf2d52a1d748c590482b7"
-REGISTRY_DIGEST = "c2e44d49a477d48c11d88942c69e099d65dd32d99a916be29174760c7ab888dc"
+REGISTRY_DIGEST = "35adb8f1d04f69dc135d7909ae7b338d7804fe4c9ea7901310dc8e2841bf1a3c"
 RUNTIME_DOMAIN = RuntimeDomainId("local-detached-v1")
 _PROCESS_EPOCH = (uuid.uuid4().int % 2_000_000_000) + 1
 _LEDGER_UNSET = object()

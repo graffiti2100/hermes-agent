@@ -11,7 +11,7 @@ import sys
 
 
 EXPECTED_SCHEMA = "hermes.wave3-reviewed-creator-manifest/v1"
-EXPECTED_DIGEST = "c2e44d49a477d48c11d88942c69e099d65dd32d99a916be29174760c7ab888dc"
+EXPECTED_DIGEST = "35adb8f1d04f69dc135d7909ae7b338d7804fe4c9ea7901310dc8e2841bf1a3c"
 PROJECTION = ("creator_id", "creator_kind", "required_ack", "source_ref")
 EXCLUDED_PARTS = {
     ".git",
@@ -39,6 +39,13 @@ M2_FACTORY_ROWS = {
 M3_FACTORY_ROWS = {
     "CR-17": ("tools/delegate_tool.py", "creator.delegated_child"),
 }
+M7_FACTORY_ROWS = {
+    "CR-08": ("gateway/run.py", "creator.gateway_messaging"),
+    "CR-14": (
+        "plugins/platforms/feishu/feishu_comment.py",
+        "creator.feishu_comment",
+    ),
+}
 SEAM_FACTORY = ("cli.py", "creator.cli_alias")
 
 
@@ -60,11 +67,13 @@ def _production_calls(
     list[tuple[str, str | None]],
     list[tuple[str, str | None]],
     list[tuple[str, str | None]],
+    list[tuple[str, str | None]],
 ]:
     calls: set[str] = set()
     factory_calls: list[tuple[str, str | None]] = []
     detached_calls: list[tuple[str, str | None]] = []
     child_calls: list[tuple[str, str | None]] = []
+    managed_root_calls: list[tuple[str, str | None]] = []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root)
         if any(part in EXCLUDED_PARTS for part in relative.parts):
@@ -91,7 +100,13 @@ def _production_calls(
                 detached_calls.append((relative.as_posix(), alias))
             if name == "create_managed_child_agent":
                 child_calls.append((relative.as_posix(), "creator.delegated_child"))
-    return calls, factory_calls, detached_calls, child_calls
+            if name == "create_managed_root_agent":
+                alias = None
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    value = node.args[0].value
+                    alias = value if isinstance(value, str) else None
+                managed_root_calls.append((relative.as_posix(), alias))
+    return calls, factory_calls, detached_calls, child_calls, managed_root_calls
 
 
 def validate(root: Path, manifest_path: Path) -> list[str]:
@@ -130,10 +145,15 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         if row["creator_id"] not in M1_FACTORY_ROWS
         and row["creator_id"] not in M2_FACTORY_ROWS
         and row["creator_id"] not in M3_FACTORY_ROWS
+        and row["creator_id"] not in M7_FACTORY_ROWS
     }
-    actual_calls, actual_factory_calls, actual_detached_calls, actual_child_calls = (
-        _production_calls(root)
-    )
+    (
+        actual_calls,
+        actual_factory_calls,
+        actual_detached_calls,
+        actual_child_calls,
+        actual_managed_root_calls,
+    ) = _production_calls(root)
     factory_implementation_calls = {
         call
         for call in actual_calls
@@ -168,6 +188,13 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         errors.append(
             "managed child factory mismatch; "
             f"expected={expected_child_calls}; actual={sorted(actual_child_calls)}"
+        )
+    expected_managed_root_calls = sorted(M7_FACTORY_ROWS.values())
+    if sorted(actual_managed_root_calls) != expected_managed_root_calls:
+        errors.append(
+            "managed root factory mismatch; "
+            f"expected={expected_managed_root_calls}; "
+            f"actual={sorted(actual_managed_root_calls)}"
         )
 
     cli = (root / "cli.py").read_text(encoding="utf-8")

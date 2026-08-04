@@ -27,6 +27,7 @@ except ModuleNotFoundError:
 import asyncio
 import concurrent.futures
 import dataclasses
+import hashlib
 import inspect
 import json
 import logging
@@ -69,6 +70,40 @@ _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 _GATEWAY_PROXY_SSE_BUFFER_MAX_CHARS = 16 * 1024 * 1024
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
+
+
+def _gateway_core_request_id(event, session_id: str, resume_marker: str | None) -> str:
+    """Derive a restart-stable opaque request identity without trusting caches."""
+    message_id = str(getattr(event, "message_id", None) or "").strip()
+    if message_id:
+        source = f"message\0{session_id}\0{message_id}"
+    else:
+        source = (
+            f"resume\0{session_id}\0{str(resume_marker or '')}\0"
+            f"{str(getattr(event, 'text', '') or '')}"
+        )
+    return f"gateway-request-{hashlib.sha256(source.encode('utf-8')).hexdigest()[:24]}"
+
+
+def _register_core_delivery_ack(adapter, session_key: str, generation: int, agent) -> bool:
+    """Compose a generation-scoped direct-delivery acknowledgement callback."""
+    callback = getattr(agent, "ack_core_delivery", None)
+    register = getattr(adapter, "register_post_delivery_callback", None)
+    if not getattr(agent, "core_managed_root", False) or not callable(callback):
+        return False
+    if not callable(register) or not session_key:
+        raise RuntimeError("managed-root delivery requires a post-delivery callback")
+    register(session_key, callback, generation=generation)
+    return True
+
+
+def _gateway_core_cache_valid(agent, ledger_db) -> bool:
+    try:
+        from agent.core_runtime.managed_root import validate_managed_root_agent
+
+        return validate_managed_root_agent(agent, ledger_db=ledger_db)
+    except Exception:
+        return False
 
 _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"("  # transient/auxiliary status that should stay in logs, not gateway chats
@@ -6530,6 +6565,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         Returns True if at least one adapter connected successfully.
         """
         logger.info("Starting Hermes Gateway...")
+        from agent.core_runtime.managed_root import prepare_managed_root_startup
+
+        await asyncio.to_thread(
+            prepare_managed_root_startup,
+            getattr(self._session_db, "_db", self._session_db),
+        )
         try:
             self._gateway_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -17764,6 +17805,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if _cache_lock and _cache is not None:
                 with _cache_lock:
                     cached = _cache.get(session_key)
+                    if cached and cached[1] == _sig and not _gateway_core_cache_valid(
+                        cached[0], getattr(self._session_db, "_db", self._session_db)
+                    ):
+                        evicted = self._agent_cache.pop(session_key, None)
+                        _ev_agent = evicted[0] if isinstance(evicted, tuple) and evicted else None
+                        if _ev_agent and _ev_agent is not _AGENT_PENDING_SENTINEL:
+                            _xproc_evicted_agent = _ev_agent
+                        cached = None
                     if cached and cached[1] == _sig:
                         # cached[2] is the message_count at cache time;
                         # stale when a second process appended rows.
@@ -17852,7 +17901,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             if agent is None:
                 # Config changed or first message — create fresh agent
-                agent = AIAgent(
+                from agent.core_runtime.managed_root import create_managed_root_agent
+
+                agent = create_managed_root_agent(
+                    "creator.gateway_messaging",
+                    thread_key=str(session_id or session_key),
+                    ledger_db=getattr(self._session_db, "_db", self._session_db),
+                    agent_factory=AIAgent,
                     model=turn_route["model"],
                     **turn_route["runtime"],
                     max_iterations=max_iterations,
@@ -17950,6 +18005,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             agent.notice_callback = _notice_callback_sync
             agent.notice_clear_callback = None
+            if getattr(agent, "core_managed_root", False):
+                _register_core_delivery_ack(
+                    _status_adapter,
+                    session_key,
+                    int(run_generation or 0),
+                    agent,
+                )
             agent.event_callback = _event_callback_sync
             agent.reasoning_config = reasoning_config
             agent.service_tier = self._service_tier
@@ -18453,6 +18515,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     "conversation_history": agent_history,
                     "task_id": session_id,
                 }
+                if getattr(agent, "core_managed_root", False) or getattr(
+                    agent, "core_managed_root_shadow", False
+                ):
+                    _conversation_kwargs["core_request_id"] = _gateway_core_request_id(
+                        event,
+                        str(session_id or session_key),
+                        getattr(_resume_entry, "last_resume_marked_at", None),
+                    )
                 if _persist_user_message_override is not None:
                     _conversation_kwargs["persist_user_message"] = _persist_user_message_override
                 elif observed_group_context:

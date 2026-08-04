@@ -23,6 +23,7 @@ Flow:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
@@ -1044,7 +1045,24 @@ def _save_session_history(key: str, messages: List[Dict[str, Any]]) -> None:
         logger.info("[Feishu-Comment] Session saved: %s (%d messages)", key, len(cleaned))
 
 
-def _run_comment_agent(prompt: str, client: Any, session_key: str = "") -> str:
+class _ManagedCommentResponse(str):
+    def __new__(cls, value: str, ack_callback=None):
+        instance = str.__new__(cls, value)
+        instance._ack_callback = ack_callback
+        return instance
+
+    def ack_core_delivery(self) -> None:
+        callback = getattr(self, "_ack_callback", None)
+        if callable(callback):
+            callback()
+
+
+def _run_comment_agent(
+    prompt: str,
+    client: Any,
+    session_key: str = "",
+    request_id: str = "",
+) -> str:
     """Create an AIAgent with feishu tools and run the prompt.
 
     If *session_key* is provided, loads/saves conversation history for
@@ -1071,7 +1089,12 @@ def _run_comment_agent(prompt: str, client: Any, session_key: str = "") -> str:
             logger.info("[Feishu-Comment] _run_comment_agent: loaded %d history messages from session %s",
                         len(history), session_key)
 
-        agent = AIAgent(
+        from agent.core_runtime.managed_root import create_managed_root_agent
+
+        agent = create_managed_root_agent(
+            "creator.feishu_comment",
+            thread_key=session_key,
+            agent_factory=AIAgent,
             model=model,
             base_url=runtime_kwargs.get("base_url"),
             api_key=runtime_kwargs.get("api_key"),
@@ -1086,7 +1109,16 @@ def _run_comment_agent(prompt: str, client: Any, session_key: str = "") -> str:
         )
         logger.info("[Feishu-Comment] _run_comment_agent: calling run_conversation (prompt=%d chars, history=%d)",
                     len(prompt), len(history))
-        result = agent.run_conversation(prompt, conversation_history=history or None)
+        logical_request_id = request_id or (
+            "feishu-request-"
+            + hashlib.sha256(f"{session_key}\0{prompt}".encode("utf-8")).hexdigest()[:24]
+        )
+        run_kwargs = {"conversation_history": history or None}
+        if getattr(agent, "core_managed_root", False) or getattr(
+            agent, "core_managed_root_shadow", False
+        ):
+            run_kwargs["core_request_id"] = logical_request_id
+        result = agent.run_conversation(prompt, **run_kwargs)
         response = (result.get("final_response") or "").strip()
         api_calls = result.get("api_calls", 0)
         logger.info("[Feishu-Comment] _run_comment_agent: done api_calls=%d response_len=%d response=%s",
@@ -1098,7 +1130,10 @@ def _run_comment_agent(prompt: str, client: Any, session_key: str = "") -> str:
             if new_messages:
                 _save_session_history(session_key, new_messages)
 
-        return response
+        return _ManagedCommentResponse(
+            response,
+            getattr(agent, "ack_core_delivery", None),
+        )
     except Exception as e:
         logger.exception("[Feishu-Comment] _run_comment_agent: agent failed: %s", e)
         return ""
@@ -1351,7 +1386,7 @@ async def handle_drive_comment_event(
     sess_key = _session_key(file_type, file_token)
     loop = asyncio.get_running_loop()
     response = await loop.run_in_executor(
-        None, _run_comment_agent, prompt, client, sess_key,
+        None, _run_comment_agent, prompt, client, sess_key, parsed["event_id"],
     )
 
     if not response or _NO_REPLY_SENTINEL in response:
@@ -1365,6 +1400,9 @@ async def handle_drive_comment_event(
             client, file_token, file_type, comment_id, response, is_whole,
         )
         if success:
+            ack_delivery = getattr(response, "ack_core_delivery", None)
+            if callable(ack_delivery):
+                ack_delivery()
             logger.info("[Feishu-Comment] Reply delivered successfully")
         else:
             logger.error("[Feishu-Comment] Failed to deliver reply")
