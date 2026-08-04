@@ -56,10 +56,12 @@ from agent.core_runtime.repository import CoreExecutionRepository
 from agent.core_runtime.service import CoreExecutionService
 from hermes_state import SCHEMA_VERSION, SessionDB
 from scripts.runtime_release.common import (
+    FILE_MANIFEST_SCHEMA,
     MANIFEST_FILENAME,
     REQUIRED_PATHS,
     SOURCE_DIRNAME,
     atomic_json_write,
+    aggregate_file_manifest,
     sha256_file,
 )
 from scripts.runtime_release.switch_release import switch_release
@@ -733,7 +735,7 @@ def _make_pointer_fixture_release(home: Path, release_id: str) -> Path:
         path.write_text(f"{release_id}:{relative}\n", encoding="utf-8", newline="\n")
     entries = [
         {
-            "relative_path": relative.replace("\\", "/"),
+            "path": relative.replace("\\", "/"),
             "size": (source / relative).stat().st_size,
             "sha256": sha256_file(source / relative),
         }
@@ -748,10 +750,11 @@ def _make_pointer_fixture_release(home: Path, release_id: str) -> Path:
         "verified": True,
         "immutable_policy": "disposable migration rehearsal",
         "required_hashes": {
-            item["relative_path"]: item["sha256"] for item in entries
+            item["path"]: item["sha256"] for item in entries
         },
-        "full_file_manifest": entries,
-        "aggregate_artifact_sha256": _aggregate_manifest(entries),
+        "file_manifest_schema": FILE_MANIFEST_SCHEMA,
+        "files": entries,
+        "payload_aggregate_digest": aggregate_file_manifest(entries),
     }
     atomic_json_write(release / MANIFEST_FILENAME, manifest)
     return release

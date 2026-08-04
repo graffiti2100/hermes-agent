@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import time
@@ -24,6 +25,7 @@ REQUIRED_PATHS = (
     "hermes_state.py",
     "pyproject.toml",
 )
+FILE_MANIFEST_SCHEMA = "hermes.git-archive-files/v1"
 
 
 def utc_now() -> str:
@@ -54,6 +56,51 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _is_reparse_point(path: Path) -> bool:
+    attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attributes & reparse_flag)
+
+
+def normalized_file_manifest(root: Path) -> list[dict[str, Any]]:
+    """Hash every regular Git-archive payload file in canonical path order."""
+
+    base = Path(root).resolve()
+    entries: list[dict[str, Any]] = []
+    casefolded: dict[str, str] = {}
+    for candidate in sorted(base.rglob("*"), key=lambda item: item.as_posix().encode("utf-8")):
+        if candidate.is_symlink() or _is_reparse_point(candidate):
+            raise ValueError(f"Release payload contains a link/reparse point: {candidate}")
+        if candidate.is_dir():
+            continue
+        if not candidate.is_file():
+            raise ValueError(f"Release payload contains a non-regular file: {candidate}")
+        relative = candidate.relative_to(base).as_posix()
+        if not relative or relative.startswith("/") or ".." in Path(relative).parts:
+            raise ValueError(f"Release payload path is not normalized: {relative!r}")
+        folded = relative.casefold()
+        prior = casefolded.get(folded)
+        if prior is not None and prior != relative:
+            raise ValueError(f"Release payload has a case collision: {prior!r}, {relative!r}")
+        casefolded[folded] = relative
+        entries.append(
+            {
+                "path": relative,
+                "size": candidate.stat().st_size,
+                "sha256": sha256_file(candidate),
+            }
+        )
+    entries.sort(key=lambda item: item["path"].encode("utf-8"))
+    return entries
+
+
+def aggregate_file_manifest(entries: list[dict[str, Any]]) -> str:
+    canonical = json.dumps(
+        entries, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def atomic_json_write(path: Path, payload: Mapping[str, Any]) -> None:
@@ -128,10 +175,12 @@ def ensure_clean_source(source_root: Path) -> None:
 
 
 def build_manifest(source_root: Path, *, commit: str, tree: str) -> dict[str, Any]:
-    hashes = {
-        relative: sha256_file(source_root / relative)
-        for relative in REQUIRED_PATHS
-    }
+    files = normalized_file_manifest(source_root)
+    by_path = {item["path"]: item for item in files}
+    missing = set(REQUIRED_PATHS) - set(by_path)
+    if missing:
+        raise ValueError(f"Required release files are missing: {sorted(missing)}")
+    hashes = {relative: by_path[relative]["sha256"] for relative in REQUIRED_PATHS}
     return {
         "schema_version": 1,
         "release_id": commit[:12],
@@ -141,6 +190,9 @@ def build_manifest(source_root: Path, *, commit: str, tree: str) -> dict[str, An
         "verified": True,
         "immutable_policy": "release directories are never edited in place",
         "required_hashes": hashes,
+        "file_manifest_schema": FILE_MANIFEST_SCHEMA,
+        "files": files,
+        "payload_aggregate_digest": aggregate_file_manifest(files),
     }
 
 
@@ -165,6 +217,45 @@ def verify_release(
         actual = sha256_file(path)
         if actual != expected:
             raise ValueError(f"Release hash mismatch for {relative}: {actual} != {expected}")
+    if manifest.get("file_manifest_schema") != FILE_MANIFEST_SCHEMA:
+        raise ValueError(f"Full release file manifest is missing: {release}")
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError(f"Full release file manifest is empty: {release}")
+    expected_paths: list[str] = []
+    expected_rows: dict[str, dict[str, Any]] = {}
+    for item in files:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"path", "size", "sha256"}
+            or not isinstance(item.get("path"), str)
+            or type(item.get("size")) is not int
+            or item["size"] < 0
+            or not isinstance(item.get("sha256"), str)
+            or len(item["sha256"]) != 64
+        ):
+            raise ValueError(f"Invalid full release file row: {item!r}")
+        relative = item["path"]
+        if relative in expected_rows:
+            raise ValueError(f"Duplicate release path: {relative}")
+        expected_paths.append(relative)
+        expected_rows[relative] = item
+    if expected_paths != sorted(expected_paths, key=lambda value: value.encode("utf-8")):
+        raise ValueError("Release file manifest is not canonically sorted")
+    actual_files = normalized_file_manifest(source_root)
+    actual_rows = {item["path"]: item for item in actual_files}
+    if set(actual_rows) != set(expected_rows):
+        raise ValueError(
+            "Release file set mismatch: "
+            f"expected={sorted(expected_rows)} actual={sorted(actual_rows)}"
+        )
+    for relative, expected in expected_rows.items():
+        actual = actual_rows[relative]
+        if actual != expected:
+            raise ValueError(f"Release hash mismatch for {relative}: {actual} != {expected}")
+    aggregate = aggregate_file_manifest(files)
+    if manifest.get("payload_aggregate_digest") != aggregate:
+        raise ValueError("Release payload aggregate digest mismatch")
     return manifest
 
 

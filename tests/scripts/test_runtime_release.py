@@ -10,6 +10,7 @@ import pytest
 from scripts.runtime_release.build_release import build_release
 
 from scripts.runtime_release.common import (
+    FILE_MANIFEST_SCHEMA,
     MANIFEST_FILENAME,
     REQUIRED_PATHS,
     SOURCE_DIRNAME,
@@ -29,6 +30,16 @@ def _fake_release(home: Path, release_id: str) -> Path:
         path = source / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(f"{release_id}:{relative}\n", encoding="utf-8")
+    files = [
+        {
+            "path": relative,
+            "size": (source / relative).stat().st_size,
+            "sha256": sha256_file(source / relative),
+        }
+        for relative in sorted(REQUIRED_PATHS, key=lambda value: value.encode("utf-8"))
+    ]
+    from scripts.runtime_release.common import aggregate_file_manifest
+
     manifest = {
         "schema_version": 1,
         "release_id": release_id,
@@ -40,6 +51,9 @@ def _fake_release(home: Path, release_id: str) -> Path:
         "required_hashes": {
             relative: sha256_file(source / relative) for relative in REQUIRED_PATHS
         },
+        "file_manifest_schema": FILE_MANIFEST_SCHEMA,
+        "files": files,
+        "payload_aggregate_digest": aggregate_file_manifest(files),
     }
     atomic_json_write(release / MANIFEST_FILENAME, manifest)
     return release
@@ -93,6 +107,43 @@ def test_build_release_archives_exact_clean_commit(tmp_path):
     assert (release / SOURCE_DIRNAME / "tools/delegate_tool.py").read_text(
         encoding="utf-8"
     ) == "committed:tools/delegate_tool.py\n"
+    assert manifest["file_manifest_schema"] == "hermes.git-archive-files/v1"
+    assert manifest["files"] == sorted(
+        manifest["files"], key=lambda item: item["path"].encode("utf-8")
+    )
+    assert {item["path"] for item in manifest["files"]} == set(REQUIRED_PATHS)
+    assert len(manifest["payload_aggregate_digest"]) == 64
+
+
+def test_full_release_manifest_rejects_extra_and_nonrequired_mutation(tmp_path):
+    source = _git_source(tmp_path)
+    extra = source / "agent" / "runtime_extra.py"
+    extra.parent.mkdir()
+    extra.write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=source, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add extra source"],
+        cwd=source,
+        check=True,
+        capture_output=True,
+    )
+    release = build_release(source, tmp_path / "home")
+    manifest = verify_release(release)
+    assert "agent/runtime_extra.py" in {item["path"] for item in manifest["files"]}
+
+    (release / SOURCE_DIRNAME / "agent" / "runtime_extra.py").write_text(
+        "VALUE = 2\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="hash mismatch"):
+        verify_release(release)
+
+
+def test_full_release_manifest_rejects_unmanifested_extra_file(tmp_path):
+    source = _git_source(tmp_path)
+    release = build_release(source, tmp_path / "home")
+    (release / SOURCE_DIRNAME / "unexpected.py").write_text("extra\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="file set mismatch"):
+        verify_release(release)
 
 
 def test_build_release_rejects_dirty_source(tmp_path):
