@@ -10319,10 +10319,16 @@ def _(rid, params: dict) -> dict:
         session_tokens = _set_session_context(task_id, cwd=_session_cwd(session))
         try:
             from run_agent import AIAgent
+            from agent.core_runtime.detached import create_detached_job_agent
 
-            result = AIAgent(
+            agent = create_detached_job_agent(
+                "creator.tui_background",
+                job_id=task_id,
+                ledger_db=_get_db(),
+                agent_factory=AIAgent,
                 **_background_agent_kwargs(session["agent"], task_id)
-            ).run_conversation(
+            )
+            result = agent.run_conversation(
                 user_message=text,
                 task_id=task_id,
             )
@@ -10345,6 +10351,8 @@ def _(rid, params: dict) -> dict:
                 {"task_id": task_id, "text": f"error: {e}"},
             )
         finally:
+            if "agent" in locals():
+                agent.close()
             _clear_session_context(session_tokens)
 
     threading.Thread(target=run, daemon=True).start()
@@ -10416,6 +10424,7 @@ def _(rid, params: dict) -> dict:
         session_tokens = _set_session_context(task_id, cwd=(preview_cwd or _session_cwd(session)))
         try:
             from run_agent import AIAgent
+            from agent.core_runtime.detached import create_detached_job_agent
             from tools.terminal_tool import register_task_env_overrides
 
             if preview_cwd:
@@ -10431,10 +10440,15 @@ def _(rid, params: dict) -> dict:
                 parent,
                 {"task_id": task_id, "text": f"Starting hidden restart agent{history_note}"},
             )
-            result = AIAgent(
+            agent = create_detached_job_agent(
+                "creator.preview_restart",
+                job_id=task_id,
+                ledger_db=_get_db(),
+                agent_factory=AIAgent,
                 **_ephemeral_preview_agent_kwargs(session["agent"], task_id),
                 **_preview_restart_callbacks(parent, task_id),
-            ).run_conversation(
+            )
+            result = agent.run_conversation(
                 user_message=prompt,
                 task_id=task_id,
                 conversation_history=parent_history or None,
@@ -10452,6 +10466,8 @@ def _(rid, params: dict) -> dict:
                 {"task_id": task_id, "text": f"error: {e}"},
             )
         finally:
+            if "agent" in locals():
+                agent.close()
             try:
                 from tools.terminal_tool import clear_task_env_overrides
 

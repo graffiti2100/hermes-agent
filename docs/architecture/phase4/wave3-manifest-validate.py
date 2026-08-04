@@ -11,7 +11,7 @@ import sys
 
 
 EXPECTED_SCHEMA = "hermes.wave3-reviewed-creator-manifest/v1"
-EXPECTED_DIGEST = "71651674d309b218b04427528a9212914b8fd12268c507adb82acc8ac966f729"
+EXPECTED_DIGEST = "4c8a34cb98d66c9e6e1ec8d5d3fd09a4bd9a74819b6bf878c5f8d1aedf74bb34"
 PROJECTION = ("creator_id", "creator_kind", "required_ack", "source_ref")
 EXCLUDED_PARTS = {".git", ".venv", "venv", "docs", "tests", "website"}
 M1_FACTORY_ROWS = {
@@ -20,6 +20,13 @@ M1_FACTORY_ROWS = {
     "CR-13": ("hermes_cli/prompt_size.py", "creator.prompt_size"),
     "CR-15": ("run_agent.py", "creator.run_agent"),
     "CR-16": ("scripts/tool_search_livetest.py", "creator.tool_search_livetest"),
+}
+M2_FACTORY_ROWS = {
+    "CR-04": ("cron/scheduler.py", "creator.cron"),
+    "CR-07": ("gateway/run.py", "creator.gateway_background"),
+    "CR-11": ("hermes_cli/cli_commands_mixin.py", "creator.cli_background"),
+    "CR-19": ("tui_gateway/server.py", "creator.tui_background"),
+    "CR-20": ("tui_gateway/server.py", "creator.preview_restart"),
 }
 SEAM_FACTORY = ("cli.py", "creator.cli_alias")
 
@@ -35,9 +42,14 @@ def _canonical_digest(rows: list[dict[str, object]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _production_calls(root: Path) -> tuple[set[str], list[tuple[str, str | None]]]:
+def _production_calls(
+    root: Path,
+) -> tuple[
+    set[str], list[tuple[str, str | None]], list[tuple[str, str | None]]
+]:
     calls: set[str] = set()
     factory_calls: list[tuple[str, str | None]] = []
+    detached_calls: list[tuple[str, str | None]] = []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root)
         if any(part in EXCLUDED_PARTS for part in relative.parts):
@@ -56,7 +68,13 @@ def _production_calls(root: Path) -> tuple[set[str], list[tuple[str, str | None]
                     value = node.args[0].value
                     alias = value if isinstance(value, str) else None
                 factory_calls.append((relative.as_posix(), alias))
-    return calls, factory_calls
+            if name == "create_detached_job_agent":
+                alias = None
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    value = node.args[0].value
+                    alias = value if isinstance(value, str) else None
+                detached_calls.append((relative.as_posix(), alias))
+    return calls, factory_calls, detached_calls
 
 
 def validate(root: Path, manifest_path: Path) -> list[str]:
@@ -93,14 +111,18 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         str(row["source_ref"]).split("`", 1)[0]
         for row in direct_rows
         if row["creator_id"] not in M1_FACTORY_ROWS
+        and row["creator_id"] not in M2_FACTORY_ROWS
     }
-    actual_calls, actual_factory_calls = _production_calls(root)
+    actual_calls, actual_factory_calls, actual_detached_calls = _production_calls(root)
     factory_implementation_calls = {
-        call for call in actual_calls if call.startswith("agent/creator_factory.py:")
+        call
+        for call in actual_calls
+        if call.startswith("agent/creator_factory.py:")
+        or call.startswith("agent/core_runtime/detached.py:")
     }
-    if len(factory_implementation_calls) != 1:
+    if len(factory_implementation_calls) != 2:
         errors.append(
-            "registered factory must own exactly one direct AIAgent construction"
+            "registered factories must own exactly two direct AIAgent constructions"
         )
     actual_calls -= factory_implementation_calls
     if actual_calls != expected_calls:
@@ -113,6 +135,12 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
         errors.append(
             "registered factory mismatch; "
             f"expected={expected_factory_calls}; actual={sorted(actual_factory_calls)}"
+        )
+    expected_detached_calls = sorted(M2_FACTORY_ROWS.values())
+    if sorted(actual_detached_calls) != expected_detached_calls:
+        errors.append(
+            "detached factory mismatch; "
+            f"expected={expected_detached_calls}; actual={sorted(actual_detached_calls)}"
         )
 
     cli = (root / "cli.py").read_text(encoding="utf-8")

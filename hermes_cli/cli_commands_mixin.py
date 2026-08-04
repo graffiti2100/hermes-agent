@@ -1623,14 +1623,21 @@ class CLICommandsMixin:
         turn_route = self._resolve_turn_agent_config(prompt)
 
         def run_background():
+            from agent.core_runtime.detached import create_detached_job_agent
+
             set_sudo_password_callback(self._sudo_password_callback)
             set_approval_callback(self._approval_callback)
             try:
                 set_secret_capture_callback(self._secret_capture_callback)
             except Exception:
                 pass
+            bg_agent = None
             try:
-                bg_agent = AIAgent(
+                bg_agent = create_detached_job_agent(
+                    "creator.cli_background",
+                    job_id=task_id,
+                    ledger_db=self._session_db,
+                    agent_factory=AIAgent,
                     model=turn_route["model"],
                     api_key=turn_route["runtime"].get("api_key"),
                     base_url=turn_route["runtime"].get("base_url"),
@@ -1729,6 +1736,11 @@ class CLICommandsMixin:
                 print()
                 _cprint(f"  ❌ Background task #{task_num} failed: {e}")
             finally:
+                if bg_agent is not None:
+                    try:
+                        bg_agent.close()
+                    except Exception:
+                        pass
                 try:
                     set_sudo_password_callback(None)
                     set_approval_callback(None)

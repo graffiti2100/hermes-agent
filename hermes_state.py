@@ -6176,6 +6176,18 @@ class SessionDB:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def core_list_nonterminal_executions(
+        self, execution_class: str, *, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        capped = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM core_executions WHERE execution_class=? "
+                "AND terminal_state IS NULL ORDER BY created_at, execution_id LIMIT ?",
+                (execution_class, capped),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def core_list_commands(self, execution_id: str) -> List[Dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

@@ -1437,3 +1437,15 @@ class CoreExecutionRepository:
             self._projection_from_row(row)
             for row in self._db.core_list_terminal_without_completion(limit)
         ]
+
+    def list_nonterminal_by_class(
+        self, execution_class: ExecutionClass, *, limit: int = 100
+    ) -> list[ExecutionProjection]:
+        if type(execution_class) is not ExecutionClass:
+            raise TypeError("execution_class must be an exact ExecutionClass")
+        return [
+            self._projection_from_row(row)
+            for row in self._db.core_list_nonterminal_executions(
+                execution_class.value, limit=limit
+            )
+        ]

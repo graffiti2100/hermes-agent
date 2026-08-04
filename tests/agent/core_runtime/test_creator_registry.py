@@ -52,6 +52,21 @@ def test_m1_factory_alias_registry_is_exact_and_closed():
     }
 
 
+def test_m2_detached_factory_alias_registry_is_exact_and_closed():
+    from agent.core_runtime.detached import REGISTRY_DIGEST, registered_detached_creators
+
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    assert REGISTRY_DIGEST == manifest["registry_digest"]
+
+    assert set(registered_detached_creators()) == {
+        "creator.cli_background",
+        "creator.cron",
+        "creator.gateway_background",
+        "creator.preview_restart",
+        "creator.tui_background",
+    }
+
+
 def test_changed_or_unknown_constructor_fails_validation(tmp_path):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     manifest["rows"][0]["source_ref"] = "acp_adapter/session.py:999999"

@@ -12887,6 +12887,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     ) -> None:
         """Execute a background agent task and deliver the result to the chat."""
         from run_agent import AIAgent
+        from agent.core_runtime.detached import create_detached_job_agent
 
         media_urls = media_urls or []
         media_types = media_types or []
@@ -12944,7 +12945,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         logger.warning("Background task vision enrichment failed: %s", e)
 
             def run_sync():
-                agent = AIAgent(
+                agent = create_detached_job_agent(
+                    "creator.gateway_background",
+                    job_id=task_id,
+                    ledger_db=getattr(self._session_db, "_db", self._session_db),
+                    agent_factory=AIAgent,
                     model=turn_route["model"],
                     **turn_route["runtime"],
                     max_iterations=max_iterations,

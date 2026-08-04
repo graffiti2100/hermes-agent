@@ -43,6 +43,7 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import load_config, _expand_env_vars
 from hermes_cli.fallback_config import get_fallback_chain
 from hermes_time import now as _hermes_now
+from agent.core_runtime.detached import create_detached_job_agent
 
 logger = logging.getLogger(__name__)
 
@@ -2871,7 +2872,11 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 job_id, _mcp_exc,
             )
 
-        agent = AIAgent(
+        agent = create_detached_job_agent(
+            "creator.cron",
+            job_id=_cron_session_id,
+            ledger_db=None,
+            agent_factory=AIAgent,
             model=model,
             api_key=runtime.get("api_key"),
             base_url=runtime.get("base_url"),
