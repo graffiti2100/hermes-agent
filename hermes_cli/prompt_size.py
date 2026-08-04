@@ -14,6 +14,7 @@ calls ``build_system_prompt_parts`` / inspects ``agent.tools`` offline.
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -32,14 +33,14 @@ def _build_inspection_agent(platform: str) -> Any:
     ``run_agent.py`` (no provider auto-detection, no network). Toolsets and
     platform come from the caller so the breakdown matches a real session.
     """
-    from run_agent import AIAgent
-    from hermes_cli.config import load_config
+    from agent.creator_factory import create_registered_agent
+    from hermes_constants import get_hermes_home
 
-    cfg = load_config()
-    model_cfg = cfg.get("model", {}) if isinstance(cfg.get("model"), dict) else {}
-    model = model_cfg.get("default") or model_cfg.get("model") or ""
+    model = os.getenv("HERMES_INFERENCE_MODEL", "").strip()
 
-    return AIAgent(
+    return create_registered_agent(
+        "creator.prompt_size",
+        isolated_home=get_hermes_home(),
         model=model,
         api_key="inspect-only",
         base_url="https://openrouter.ai/api/v1",
@@ -97,7 +98,7 @@ def compute_prompt_breakdown(platform: str = "cli") -> Dict[str, Any]:
         ("volatile (memory/profile/timestamp)", len(volatile), _bytes(volatile)),
     ]
 
-    return {
+    result = {
         "platform": platform,
         "model": getattr(agent, "model", "") or "",
         "system_prompt": {"chars": len(full), "bytes": _bytes(full)},
@@ -107,6 +108,8 @@ def compute_prompt_breakdown(platform: str = "cli") -> Dict[str, Any]:
         "tools": {"count": len(tools), "json_bytes": _bytes(tools_json)},
         "sections": sections,
     }
+    agent.close()
+    return result
 
 
 def _fmt_kb(n: int) -> str:

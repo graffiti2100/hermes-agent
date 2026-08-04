@@ -211,6 +211,7 @@ from agent.tool_dispatch_helpers import (
     _trajectory_normalize_msg,  # noqa: F401  # re-exported for tests that `from run_agent import _trajectory_normalize_msg`
 )
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname, env_float, is_truthy_value, model_forces_max_completion_tokens
+from agent.creator_factory import create_registered_agent
 
 
 # Internal flags that mark a message as ephemeral empty-response/prefill
@@ -5991,7 +5992,9 @@ def main(
     
     # Initialize agent with provided parameters
     try:
-        agent = AIAgent(
+        agent = create_registered_agent(
+            "creator.run_agent",
+            agent_factory=AIAgent,
             base_url=base_url,
             model=model,
             api_key=api_key,
@@ -6061,6 +6064,7 @@ def main(
         except Exception as e:
             print(f"\n⚠️ Failed to save sample: {e}")
     
+    agent.close()
     print("\n👋 Agent execution completed!")
 
 

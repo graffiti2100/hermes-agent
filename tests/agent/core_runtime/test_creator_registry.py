@@ -39,6 +39,19 @@ def test_semantic_manifest_has_no_self_referential_git_identity():
     assert sum(row["required_ack"] for row in manifest["rows"]) == 13
 
 
+def test_m1_factory_alias_registry_is_exact_and_closed():
+    from agent.creator_factory import registered_creator_definitions
+
+    assert set(registered_creator_definitions()) == {
+        "creator.batch",
+        "creator.cli_alias",
+        "creator.oneshot",
+        "creator.prompt_size",
+        "creator.run_agent",
+        "creator.tool_search_livetest",
+    }
+
+
 def test_changed_or_unknown_constructor_fails_validation(tmp_path):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     manifest["rows"][0]["source_ref"] = "acp_adapter/session.py:999999"

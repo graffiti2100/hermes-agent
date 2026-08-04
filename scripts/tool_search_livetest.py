@@ -32,9 +32,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-# Force-isolate the test environment BEFORE any hermes imports.
-ORIGINAL_HOME = os.environ.get("HERMES_HOME")
-ORIGINAL_AUTH = Path.home() / ".hermes" / "auth.json"
+# The reviewed creator factory applies a context-local temporary Hermes home.
 
 _THIS_DIR = Path(__file__).resolve().parent
 _WORKTREE_ROOT = _THIS_DIR.parent
@@ -249,31 +247,10 @@ SCENARIOS: List[Dict[str, Any]] = [
 
 
 def setup_isolated_home(enabled: bool) -> Path:
-    """Create a fresh ~/.hermes/ for one test, copying minimal credentials.
-
-    Also reads OPENROUTER_API_KEY from the user's real ``~/.hermes/.env`` so
-    the agent can authenticate against OpenRouter inside the isolated home.
-    """
+    """Create a fresh Hermes home without copying or loading any credential file."""
     home_dir = Path(tempfile.mkdtemp(prefix="hermes_ts_live_"))
     hermes_home = home_dir / ".hermes"
     hermes_home.mkdir(parents=True)
-
-    if ORIGINAL_AUTH.exists():
-        shutil.copy(ORIGINAL_AUTH, hermes_home / "auth.json")
-
-    # Copy .env so OPENROUTER_API_KEY (or others) are visible to the agent
-    # running inside the isolated home.
-    real_env_file = Path.home() / ".hermes" / ".env"
-    if real_env_file.exists():
-        shutil.copy(real_env_file, hermes_home / ".env")
-        # Also load the real user env into this process so the provider
-        # resolver can authenticate. We go through the canonical loader
-        # (python-dotenv under the hood) rather than parsing the file by
-        # hand — it never materializes the secret in a local variable in
-        # this module, which both avoids a hand-rolled parser bug and keeps
-        # static analysis from tainting the transcript records with the key.
-        from hermes_cli.env_loader import load_hermes_dotenv
-        load_hermes_dotenv(hermes_home=str(Path.home() / ".hermes"))
 
     cfg = {
         "model": {
@@ -353,7 +330,6 @@ def run_one_scenario(scenario: Dict[str, Any], enabled: bool, out_dir: Path) -> 
     """Run one (scenario, enabled) combination. Returns the recorded transcript."""
     reset_module_state()
     home = setup_isolated_home(enabled=enabled)
-    os.environ["HERMES_HOME"] = str(home)
 
     # Pre-create the test file used by scenario D.
     Path("/tmp/livetest").mkdir(exist_ok=True)
@@ -381,9 +357,12 @@ def run_one_scenario(scenario: Dict[str, Any], enabled: bool, out_dir: Path) -> 
     error = None
     final_response = ""
     messages_out = []
+    agent = None
     try:
-        from run_agent import AIAgent
-        agent = AIAgent(
+        from agent.creator_factory import create_registered_agent
+        agent = create_registered_agent(
+            "creator.tool_search_livetest",
+            isolated_home=home,
             provider="openrouter",
             model="anthropic/claude-haiku-4.5",
             enabled_toolsets=None,  # Default = all available toolsets, including the registered mcp-fake tools
@@ -410,6 +389,8 @@ def run_one_scenario(scenario: Dict[str, Any], enabled: bool, out_dir: Path) -> 
         error = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
     finally:
         registry.dispatch = original_dispatch
+        if agent is not None:
+            agent.close()
 
     elapsed = time.time() - started
 
@@ -537,13 +518,6 @@ def main():
     summary_path = out_dir / "_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"\nSummary saved to: {summary_path}")
-
-    # Restore original HERMES_HOME
-    if ORIGINAL_HOME is not None:
-        os.environ["HERMES_HOME"] = ORIGINAL_HOME
-    else:
-        os.environ.pop("HERMES_HOME", None)
-
 
 if __name__ == "__main__":
     main()

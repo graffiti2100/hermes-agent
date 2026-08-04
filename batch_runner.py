@@ -46,7 +46,7 @@ from rich.console import Console
 logger = logging.getLogger(__name__)
 import fire
 
-from run_agent import AIAgent
+from agent.creator_factory import create_registered_agent
 from toolset_distributions import (
     list_distributions, 
     sample_toolsets_from_distribution,
@@ -322,7 +322,8 @@ def _process_single_prompt(
         
         # Initialize agent with sampled toolsets and log prefix for identification
         log_prefix = f"[B{batch_num}:P{prompt_index}]"
-        agent = AIAgent(
+        agent = create_registered_agent(
+            "creator.batch",
             base_url=config.get("base_url"),
             api_key=config.get("api_key"),
             model=config["model"],
@@ -360,6 +361,7 @@ def _process_single_prompt(
             prompt,
             result["completed"]
         )
+        agent.close()
         
         return {
             "success": True,
@@ -1318,4 +1320,3 @@ def main(
 
 if __name__ == "__main__":
     fire.Fire(main)
-

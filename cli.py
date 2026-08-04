@@ -832,9 +832,9 @@ from rich.text import Text as _RichText
 # Import agent and tool systems lazily. Bare interactive startup only needs the
 # prompt; the full agent/tool registry is initialized on first use.
 def AIAgent(*args, **kwargs):
-    from run_agent import AIAgent as _AIAgent
+    from agent.creator_factory import create_registered_agent
 
-    return _AIAgent(*args, **kwargs)
+    return create_registered_agent("creator.cli_alias", *args, **kwargs)
 
 
 def get_tool_definitions(*args, **kwargs):
