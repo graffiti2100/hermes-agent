@@ -123,6 +123,15 @@ class DurableApproval:
 
 
 @dataclass(frozen=True, slots=True)
+class DurableApprovalCommand:
+    approval: DurableApproval
+    request_fingerprint: str
+    adoption_generation: int
+    accepted_at: float
+    exact_duplicate: bool
+
+
+@dataclass(frozen=True, slots=True)
 class ApprovalVersion:
     runtime_domain_id: RuntimeDomainId
     approval_set_revision: int
@@ -921,6 +930,129 @@ class CoreExecutionRepository:
             return self._approval_from_row(
                 resolved,
                 command_key=command_key,
+            )
+
+        return self._db._execute_write(write)
+
+    def respond_approval_command(
+        self,
+        *,
+        execution_id: ExecutionId,
+        approval_id: str,
+        approval_revision: int,
+        expected_execution_revision: int,
+        command_key: CommandKey,
+        choice: str,
+        request_fingerprint: str,
+        adoption_generation: int,
+    ) -> DurableApprovalCommand:
+        """Resolve an approval and persist its public receipt in one transaction."""
+
+        if type(command_key) is not CommandKey:
+            raise TypeError("command_key must be an exact CommandKey")
+        command_text = canonical_json_bytes(command_key).decode("utf-8")
+
+        def write(conn):
+            command = conn.execute(
+                "SELECT * FROM core_execution_commands WHERE command_key=?",
+                (command_text,),
+            ).fetchone()
+            if command is not None:
+                if (
+                    command["request_fingerprint"] != request_fingerprint
+                    or command["command_kind"] != CommandKind.RESPOND_APPROVAL.value
+                ):
+                    raise ApprovalConflict("approval command identity conflicts")
+                approval = conn.execute(
+                    "SELECT * FROM core_approvals WHERE approval_id=? AND execution_id=?",
+                    (approval_id, str(execution_id)),
+                ).fetchone()
+                if approval is None or approval["response_command_key"] != command_text:
+                    raise ApprovalConflict("approval command receipt is detached")
+                value = json.loads(command["result_json"])
+                return DurableApprovalCommand(
+                    approval=self._approval_from_row(approval, command_key=command_key),
+                    request_fingerprint=request_fingerprint,
+                    adoption_generation=int(value["adoption_generation"]),
+                    accepted_at=float(command["created_at"]),
+                    exact_duplicate=True,
+                )
+
+            approval = conn.execute(
+                "SELECT * FROM core_approvals WHERE approval_id=? AND execution_id=?",
+                (approval_id, str(execution_id)),
+            ).fetchone()
+            execution = conn.execute(
+                "SELECT * FROM core_executions WHERE execution_id=?",
+                (str(execution_id),),
+            ).fetchone()
+            if approval is None or execution is None:
+                raise RepositoryNotFound(approval_id)
+            if execution["terminal_state"] is not None or approval["state"] != "pending":
+                raise ApprovalConflict("terminal or non-pending approval cannot resolve")
+            if int(approval["approval_revision"]) != approval_revision:
+                raise ApprovalConflict("approval revision is stale")
+            if int(execution["state_revision"]) != expected_execution_revision:
+                raise ApprovalConflict("execution revision is stale")
+            if choice not in json.loads(approval["choices_json"]):
+                raise ApprovalConflict("choice is not allowed")
+            now_text = conn.execute(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            ).fetchone()[0]
+            accepted_at = time.time()
+            changed = conn.execute(
+                "UPDATE core_approvals SET state='resolved',resolved_choice=?,"
+                "response_command_key=?,response_fingerprint=?,resolved_at=?,"
+                "approval_revision=approval_revision+1 WHERE approval_id=? "
+                "AND state='pending' AND approval_revision=?",
+                (choice, command_text, request_fingerprint, now_text, approval_id, approval_revision),
+            ).rowcount
+            if changed != 1:
+                raise ApprovalConflict("approval response CAS lost")
+            resolved = conn.execute(
+                "SELECT * FROM core_approvals WHERE approval_id=?", (approval_id,)
+            ).fetchone()
+            self._append_approval_version(
+                conn,
+                runtime_domain_id=execution["runtime_domain_id"],
+                approval=resolved,
+                reason="responded",
+            )
+            result_json = json.dumps(
+                {
+                    "adoption_generation": adoption_generation,
+                    "command_kind": CommandKind.RESPOND_APPROVAL.value,
+                    "execution_id": str(execution_id),
+                    "execution_revision": int(execution["state_revision"]),
+                    "terminal_state": None,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            conn.execute(
+                "INSERT INTO core_execution_commands "
+                "(command_key,runtime_domain_id,request_id,execution_id,command_kind,"
+                "request_fingerprint,disposition,result_json,created_at,applied_at) "
+                "VALUES (?,?,?,?,?,?,?, ?,?,?)",
+                (
+                    command_text,
+                    str(command_key.runtime_domain_id),
+                    str(command_key.request_id),
+                    str(execution_id),
+                    CommandKind.RESPOND_APPROVAL.value,
+                    request_fingerprint,
+                    "applied",
+                    result_json,
+                    accepted_at,
+                    accepted_at,
+                ),
+            )
+            return DurableApprovalCommand(
+                approval=self._approval_from_row(resolved, command_key=command_key),
+                request_fingerprint=request_fingerprint,
+                adoption_generation=adoption_generation,
+                accepted_at=accepted_at,
+                exact_duplicate=False,
             )
 
         return self._db._execute_write(write)

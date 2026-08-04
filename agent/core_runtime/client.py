@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import json
 from typing import Callable
 
 from agent.core_client_public import (
@@ -11,6 +15,11 @@ from agent.core_client_public import (
     AdmitRequestV1,
     AdoptionModeV1,
     ApprovalQueryV1,
+    ApprovalChoiceV1,
+    ApprovalCursorV1,
+    ApprovalPageV1,
+    ApprovalSnapshotV1,
+    ApprovalStateV1,
     AuthoritySourceV1,
     CancelPhaseV1,
     CancelRequestV1,
@@ -35,6 +44,8 @@ from agent.core_client_public import (
     SameCommandKeyV1,
     TerminalStateV1,
     ThreadExecutionQueryV1,
+    ThreadCursorV1,
+    ThreadExecutionPageV1,
     canonical_sha256,
 )
 from agent.core_contracts import (
@@ -117,7 +128,12 @@ class CoreAuthorityState:
             adoption_generation=self.adoption_generation,
             registry_digest=registry_digest,
             max_page_size=100,
-            features=(FeatureV1.CURSOR,),
+            features=(
+                FeatureV1.APPROVAL,
+                FeatureV1.COMPRESSION,
+                FeatureV1.CURSOR,
+                FeatureV1.LEGACY_DRAIN_PROJECTION,
+            ),
         )
 
 
@@ -176,6 +192,80 @@ def _timestamp(value: float) -> str:
     )
 
 
+_QUERY_CURSOR_FIELDS = frozenset(
+    ("v", "kind", "kid", "runtime_domain_id", "principal_binding", "scope_hash", "watermark", "position", "issued_at", "expires_at")
+)
+
+
+def _canonical_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _unb64(value: str) -> bytes:
+    if type(value) is not str or not value or any(character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for character in value):
+        raise ValueError("cursor segment is malformed")
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if _b64(raw) != value:
+        raise ValueError("cursor segment is noncanonical")
+    return raw
+
+
+def _query_cursor(reader: CoreProjectionReader, *, kind: str, scope: dict[str, object], watermark: dict[str, object], position: dict[str, object]) -> str:
+    security = reader._cursor_security
+    if security is None:
+        raise ProjectionCursorInvalid("cursor security is unavailable")
+    issued = security.now()
+    domain = str(security.runtime_domain_id)
+    payload = {
+        "v": "1",
+        "kind": kind,
+        "kid": security.active_kid,
+        "runtime_domain_id": domain,
+        "principal_binding": hashlib.sha256(_canonical_json({"principal_id": security.principal_id, "runtime_domain_id": domain})).hexdigest(),
+        "scope_hash": hashlib.sha256(_canonical_json(scope)).hexdigest(),
+        "watermark": watermark,
+        "position": position,
+        "issued_at": issued.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "expires_at": (issued + timedelta(hours=24)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+    }
+    body = _canonical_json(payload)
+    signature = hmac.new(security.keyring[security.active_kid], body, hashlib.sha256).digest()
+    return f"{_b64(body)}.{_b64(signature)}"
+
+
+def _read_query_cursor(reader: CoreProjectionReader, cursor: str, *, kind: str, scope: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
+    security = reader._cursor_security
+    if security is None or type(cursor) is not str or len(cursor) > 2048 or cursor.count(".") != 1:
+        raise ProjectionCursorInvalid("cursor is malformed")
+    try:
+        body_segment, signature_segment = cursor.split(".")
+        body = _unb64(body_segment)
+        signature = _unb64(signature_segment)
+        payload = json.loads(body.decode("utf-8"))
+        if type(payload) is not dict or set(payload) != _QUERY_CURSOR_FIELDS or _canonical_json(payload) != body:
+            raise ValueError("cursor payload is noncanonical")
+        key = security.keyring.get(payload["kid"])
+        if key is None or not hmac.compare_digest(signature, hmac.new(key, body, hashlib.sha256).digest()):
+            raise ValueError("cursor signature is invalid")
+        domain = str(security.runtime_domain_id)
+        principal = hashlib.sha256(_canonical_json({"principal_id": security.principal_id, "runtime_domain_id": domain})).hexdigest()
+        scope_hash = hashlib.sha256(_canonical_json(scope)).hexdigest()
+        if payload["v"] != "1" or payload["kind"] != kind or payload["runtime_domain_id"] != domain or payload["principal_binding"] != principal or payload["scope_hash"] != scope_hash:
+            raise ValueError("cursor binding is invalid")
+        expires = datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+        if expires <= security.now():
+            raise ValueError("cursor expired")
+        if type(payload["watermark"]) is not dict or type(payload["position"]) is not dict:
+            raise ValueError("cursor positions are invalid")
+        return payload["watermark"], payload["position"]
+    except (KeyError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ProjectionCursorInvalid("cursor is malformed or unbound") from exc
+
+
 def _error(
     code: CoreErrorCodeV1,
     message: str,
@@ -225,6 +315,7 @@ def _receipt(result: DurableControlResult) -> ControlReceiptV1:
     kind = {
         CommandKind.ADMIT: CommandKindV1.ADMIT,
         CommandKind.REQUEST_CANCEL: CommandKindV1.CANCEL,
+        CommandKind.RESPOND_APPROVAL: CommandKindV1.RESPOND_APPROVAL,
     }[result.command_kind]
     terminal = (
         None
@@ -505,14 +596,41 @@ class CoreControlBindingV1:
     def respond_approval(self, request: RespondApprovalRequestV1) -> ControlReceiptV1:
         if type(request) is not RespondApprovalRequestV1:
             raise TypeError("request must be exactly RespondApprovalRequestV1")
-        self._authority(request.header)
-        raise _error(
-            CoreErrorCodeV1.UNAVAILABLE,
-            "approval persistence is unavailable until Task 4",
-            command_key=request.header.command_key,
-            execution_id=request.execution_id,
-            details={"reason": "dependency", "retry_after_ms": 0},
+        fingerprint, replay = self._replay(
+            request, request.header, CommandKind.RESPOND_APPROVAL
         )
+        authority = self._current_authority(request.header)
+        if replay is not None:
+            return _receipt(replay)
+        self._validate_registry(request.header)
+        try:
+            result = self.__service.respond_approval_registered(
+                execution_id=ExecutionId(request.execution_id),
+                approval_id=request.approval_id,
+                approval_revision=request.approval_revision,
+                expected_execution_revision=request.expected_execution_revision,
+                command_key=_command_key(request.header.command_key),
+                choice=request.choice.value,
+                request_fingerprint=fingerprint,
+                adoption_generation=authority.adoption_generation,
+            )
+        except (RepositoryConflict, RepositoryNotFound) as exc:
+            raise _error(
+                CoreErrorCodeV1.CONFLICT,
+                "approval response conflicts with durable truth",
+                command_key=request.header.command_key,
+                execution_id=request.execution_id,
+                details={"reason": "state"},
+            ) from exc
+        except (ServiceNotAccepting, ServiceNotStarted) as exc:
+            raise _error(
+                CoreErrorCodeV1.NOT_ACCEPTING,
+                "Core service is not accepting approval responses",
+                command_key=request.header.command_key,
+                execution_id=request.execution_id,
+                details={"reason": "service_stopping", "retry_after_ms": 0},
+            ) from exc
+        return _receipt(result)
 
 
 _PHASE = {
@@ -598,7 +716,10 @@ class CoreQueryBindingV1:
             ),
             execution_revision=projection.execution_revision,
             latest_important_event_sequence=projection.latest_important_event_sequence,
-            pending_approval_count=0,
+            pending_approval_count=sum(
+                item.state == "pending"
+                for item in self.__repository.list_approvals(projection.execution_id)
+            ),
             created_at=_timestamp(projection.created_at),
             updated_at=_timestamp(projection.updated_at),
             terminal_at=(
@@ -701,15 +822,206 @@ class CoreQueryBindingV1:
             details={"reason": "dependency", "retry_after_ms": 0},
         )
 
-    def list_thread(self, query: ThreadExecutionQueryV1):
+    def list_thread(self, query: ThreadExecutionQueryV1) -> ThreadExecutionPageV1:
         if type(query) is not ThreadExecutionQueryV1:
             raise TypeError("query must be exactly ThreadExecutionQueryV1")
-        self._unsupported("thread paging is unavailable until Task 4")
+        capabilities = self.capabilities()
+        scope = {"thread_key": query.thread_key}
+        cursor_position = None
+        try:
+            with self.__repository._db._lock:
+                conn = self.__repository._db._conn
+                if query.cursor is None:
+                    newest = conn.execute(
+                        "SELECT created_at,execution_id FROM core_executions "
+                        "WHERE runtime_domain_id=? AND thread_key=? "
+                        "ORDER BY created_at DESC,execution_id DESC LIMIT 1",
+                        (capabilities.runtime_domain_id, query.thread_key),
+                    ).fetchone()
+                    watermark = {
+                        "created_at": 0.0 if newest is None else float(newest["created_at"]),
+                        "execution_id": "none" if newest is None else newest["execution_id"],
+                    }
+                else:
+                    watermark, cursor_position = _read_query_cursor(
+                        self.__reader,
+                        query.cursor,
+                        kind="thread_executions",
+                        scope=scope,
+                    )
+                values: list[object] = [
+                    capabilities.runtime_domain_id,
+                    query.thread_key,
+                    float(watermark["created_at"]),
+                    float(watermark["created_at"]),
+                    str(watermark["execution_id"]),
+                ]
+                position_sql = ""
+                if cursor_position is not None:
+                    position_sql = " AND (created_at<? OR (created_at=? AND execution_id<?))"
+                    values.extend(
+                        (
+                            float(cursor_position["created_at"]),
+                            float(cursor_position["created_at"]),
+                            str(cursor_position["execution_id"]),
+                        )
+                    )
+                values.append(query.limit + 1)
+                rows = conn.execute(
+                    "SELECT execution_id,created_at FROM core_executions "
+                    "WHERE runtime_domain_id=? AND thread_key=? "
+                    "AND (created_at<? OR (created_at=? AND execution_id<=?))"
+                    + position_sql
+                    + " ORDER BY created_at DESC,execution_id DESC LIMIT ?",
+                    tuple(values),
+                ).fetchall()
+        except ProjectionCursorInvalid as exc:
+            raise _error(
+                CoreErrorCodeV1.CURSOR_INVALID,
+                "thread cursor is invalid",
+                details={"reason": "malformed"},
+            ) from exc
+        has_more = len(rows) > query.limit
+        rows = rows[: query.limit]
+        executions = tuple(self.get_execution(row["execution_id"]) for row in rows)
+        next_cursor = None
+        if has_more:
+            last = rows[-1]
+            next_cursor = _query_cursor(
+                self.__reader,
+                kind="thread_executions",
+                scope=scope,
+                watermark=watermark,
+                position={"created_at": float(last["created_at"]), "execution_id": last["execution_id"]},
+            )
+        return ThreadExecutionPageV1(
+            thread_key=query.thread_key,
+            read_watermark=ThreadCursorV1(
+                _timestamp(float(watermark["created_at"])),
+                str(watermark["execution_id"]),
+            ),
+            executions=executions,
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
-    def list_approvals(self, query: ApprovalQueryV1):
+    def list_approvals(self, query: ApprovalQueryV1) -> ApprovalPageV1:
         if type(query) is not ApprovalQueryV1:
             raise TypeError("query must be exactly ApprovalQueryV1")
-        self._unsupported("approval persistence is unavailable until Task 4")
+        capabilities = self.capabilities()
+        scope = {"execution_id": query.execution_id, "state": query.state.value}
+        cursor_position = None
+        try:
+            with self.__repository._db._lock:
+                conn = self.__repository._db._conn
+                execution = conn.execute(
+                    "SELECT runtime_domain_id FROM core_executions WHERE execution_id=?",
+                    (query.execution_id,),
+                ).fetchone()
+                if execution is None or execution["runtime_domain_id"] != capabilities.runtime_domain_id:
+                    raise RepositoryNotFound(query.execution_id)
+                revision_row = conn.execute(
+                    "SELECT approval_set_revision FROM core_approval_set_revisions "
+                    "WHERE runtime_domain_id=?",
+                    (capabilities.runtime_domain_id,),
+                ).fetchone()
+                set_revision = 0 if revision_row is None else int(revision_row[0])
+                state_sql = "" if query.state.value == "all" else " AND state=?"
+                state_values: list[object] = [] if not state_sql else [query.state.value]
+                if query.cursor is None:
+                    newest = conn.execute(
+                        "SELECT created_at,approval_id FROM core_approvals WHERE execution_id=?"
+                        + state_sql
+                        + " ORDER BY created_at DESC,approval_id DESC LIMIT 1",
+                        (query.execution_id, *state_values),
+                    ).fetchone()
+                    watermark = {
+                        "set_revision": set_revision,
+                        "created_at": "1970-01-01T00:00:00.000Z" if newest is None else newest["created_at"],
+                        "approval_id": "none" if newest is None else newest["approval_id"],
+                    }
+                else:
+                    watermark, cursor_position = _read_query_cursor(
+                        self.__reader,
+                        query.cursor,
+                        kind="execution_approvals",
+                        scope=scope,
+                    )
+                    if int(watermark["set_revision"]) > set_revision:
+                        raise ProjectionCursorAhead("approval cursor is ahead")
+                position_sql = ""
+                values: list[object] = [query.execution_id, *state_values]
+                values.extend((watermark["created_at"], watermark["created_at"], watermark["approval_id"]))
+                if cursor_position is not None:
+                    position_sql = " AND (created_at<? OR (created_at=? AND approval_id<?))"
+                    values.extend((cursor_position["created_at"], cursor_position["created_at"], cursor_position["approval_id"]))
+                values.append(query.limit + 1)
+                rows = conn.execute(
+                    "SELECT * FROM core_approvals WHERE execution_id=?"
+                    + state_sql
+                    + " AND (created_at<? OR (created_at=? AND approval_id<=?))"
+                    + position_sql
+                    + " ORDER BY created_at DESC,approval_id DESC LIMIT ?",
+                    tuple(values),
+                ).fetchall()
+        except RepositoryNotFound as exc:
+            raise _error(
+                CoreErrorCodeV1.NOT_FOUND,
+                "execution was not found",
+                execution_id=query.execution_id,
+                details={"resource": "execution"},
+            ) from exc
+        except ProjectionCursorInvalid as exc:
+            raise _error(
+                CoreErrorCodeV1.CURSOR_INVALID,
+                "approval cursor is invalid",
+                execution_id=query.execution_id,
+                details={"reason": "malformed"},
+            ) from exc
+        except ProjectionCursorAhead as exc:
+            raise _error(
+                CoreErrorCodeV1.CURSOR_AHEAD,
+                "approval cursor is ahead of durable truth",
+                execution_id=query.execution_id,
+                details={"current_watermark": set_revision},
+            ) from exc
+        has_more = len(rows) > query.limit
+        rows = rows[: query.limit]
+        approvals = tuple(
+            ApprovalSnapshotV1(
+                approval_id=row["approval_id"],
+                execution_id=row["execution_id"],
+                approval_revision=int(row["approval_revision"]),
+                state=ApprovalStateV1(row["state"]),
+                choices=tuple(ApprovalChoiceV1(value) for value in json.loads(row["choices_json"])),
+                public_detail=row["public_detail"],
+                resolved_choice=None if row["resolved_choice"] is None else ApprovalChoiceV1(row["resolved_choice"]),
+                created_at=row["created_at"],
+                resolved_at=row["resolved_at"],
+            )
+            for row in rows
+        )
+        next_cursor = None
+        if has_more:
+            last = rows[-1]
+            next_cursor = _query_cursor(
+                self.__reader,
+                kind="execution_approvals",
+                scope=scope,
+                watermark=watermark,
+                position={"created_at": last["created_at"], "approval_id": last["approval_id"]},
+            )
+        return ApprovalPageV1(
+            execution_id=query.execution_id,
+            read_watermark=ApprovalCursorV1(
+                int(watermark["set_revision"]),
+                str(watermark["created_at"]),
+                str(watermark["approval_id"]),
+            ),
+            approvals=approvals,
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
 
     def get_current_compression(self, query: CompressionQueryV1):
         if type(query) is not CompressionQueryV1:
@@ -720,7 +1032,53 @@ class CoreQueryBindingV1:
             query.lineage_root_id
         )
 
-    def get_command_receipt(self, command_key: CommandKeyV1):
+    def get_command_receipt(self, command_key: CommandKeyV1) -> ControlReceiptV1:
         if type(command_key) is not CommandKeyV1:
             raise TypeError("command_key must be exactly CommandKeyV1")
-        self._unsupported("read-only command receipt lookup is unavailable until Task 4")
+        capabilities = self.capabilities()
+        if command_key.runtime_domain_id != capabilities.runtime_domain_id:
+            raise _error(
+                CoreErrorCodeV1.NOT_FOUND,
+                "command was not found",
+                command_key=command_key,
+                details={"resource": "command"},
+            )
+        with self.__repository._db._lock:
+            row = self.__repository._db._conn.execute(
+                "SELECT * FROM core_execution_commands WHERE runtime_domain_id=? AND request_id=?",
+                (command_key.runtime_domain_id, command_key.request_id),
+            ).fetchone()
+        if row is None or row["result_json"] == "{}":
+            raise _error(
+                CoreErrorCodeV1.NOT_FOUND,
+                "command was not found",
+                command_key=command_key,
+                details={"resource": "command"},
+            )
+        try:
+            value = json.loads(row["result_json"])
+            command_kind = {
+                "admit": CommandKindV1.ADMIT,
+                "request_cancel": CommandKindV1.CANCEL,
+                "respond_approval": CommandKindV1.RESPOND_APPROVAL,
+            }[value["command_kind"]]
+            terminal = None if value["terminal_state"] is None else _terminal_state(TerminalState(value["terminal_state"]))
+            return ControlReceiptV1(
+                contract_version=CONTRACT_VERSION,
+                command_key=command_key,
+                command_fingerprint=row["request_fingerprint"],
+                disposition=ReceiptDispositionV1.EXACT_DUPLICATE,
+                command_kind=command_kind,
+                execution_id=value["execution_id"],
+                execution_revision=int(value["execution_revision"]),
+                adoption_generation=int(value["adoption_generation"]),
+                accepted_at=_timestamp(float(row["created_at"])),
+                terminal_state=terminal,
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise _error(
+                CoreErrorCodeV1.UNAVAILABLE,
+                "durable command receipt is invalid",
+                command_key=command_key,
+                details={"reason": "dependency", "retry_after_ms": 0},
+            ) from exc

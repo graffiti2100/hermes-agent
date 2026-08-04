@@ -4161,14 +4161,22 @@ class APIServerAdapter(BasePlatformAdapter):
     # /v1/core — stable injected Core V1 transport
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _core_json_response(value: object, *, status: int = 200) -> "web.Response":
-        return web.Response(
+    def _core_json_response(self, value: object, *, status: int = 200) -> "web.Response":
+        response = web.Response(
             body=canonical_json_bytes(value),
             status=status,
             content_type="application/json",
             charset="utf-8",
         )
+        extra = self.config.extra or {}
+        candidate_commit = str(extra.get("core_candidate_commit", ""))
+        candidate_tree = str(extra.get("core_candidate_tree", ""))
+        if re.fullmatch(r"[0-9a-f]{40}", candidate_commit) and re.fullmatch(
+            r"[0-9a-f]{40}", candidate_tree
+        ):
+            response.headers["X-Hermes-Core-Candidate-Commit"] = candidate_commit
+            response.headers["X-Hermes-Core-Candidate-Tree"] = candidate_tree
+        return response
 
     @staticmethod
     def _core_error_status(error: CoreClientErrorV1) -> int:
@@ -4449,6 +4457,34 @@ class APIServerAdapter(BasePlatformAdapter):
     _RUN_STREAM_TTL = 300  # seconds before orphaned runs are swept
     _RUN_STATUS_TTL = 3600  # seconds to retain terminal run status for polling
 
+    async def _core_adoption_mode(self) -> AdoptionModeV1 | None:
+        if self._core_query_client is None:
+            return None
+        try:
+            capabilities = await asyncio.to_thread(self._core_query_client.capabilities)
+            return capabilities.adoption_mode
+        except Exception:
+            return None
+
+    @staticmethod
+    def _legacy_history_projection(status: Dict[str, Any]) -> Dict[str, Any]:
+        projected = dict(status)
+        projected["authority_source"] = "legacy_history"
+        if projected.get("status") in {"queued", "running", "waiting_for_approval", "stopping"}:
+            projected["status"] = "interrupted"
+            projected["truth_state"] = "unknown"
+            projected.pop("needs_approval", None)
+        return projected
+
+    def _core_authority_legacy_control_response(self) -> "web.Response":
+        return web.json_response(
+            _openai_error(
+                "Core authority requires the stable /v1/core command receipt API",
+                code="core_authority_requires_v1_command",
+            ),
+            status=409,
+        )
+
     def _set_run_status(self, run_id: str, status: str, **fields: Any) -> Dict[str, Any]:
         """Update pollable run status without exposing private agent objects."""
         now = time.time()
@@ -4515,6 +4551,8 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        if await self._core_adoption_mode() is AdoptionModeV1.CORE_AUTHORITY:
+            return self._core_authority_legacy_control_response()
 
         # Long-term memory scope header (see chat_completions for details).
         gateway_session_key, key_err = self._parse_session_key_header(request)
@@ -4886,6 +4924,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 _openai_error(f"Run not found: {run_id}", code="run_not_found"),
                 status=404,
             )
+        if await self._core_adoption_mode() is AdoptionModeV1.CORE_AUTHORITY:
+            return web.json_response(self._legacy_history_projection(status))
         return web.json_response(status)
 
     async def _handle_list_runs(self, request: "web.Request") -> "web.Response":
@@ -4900,9 +4940,16 @@ class APIServerAdapter(BasePlatformAdapter):
             limit = 100
         limit = max(1, min(limit, 500))
 
-        self._sweep_old_run_statuses()
+        core_authority = await self._core_adoption_mode() is AdoptionModeV1.CORE_AUTHORITY
+        if not core_authority:
+            self._sweep_old_run_statuses()
         runs = sorted(
-            self._run_statuses.values(),
+            (
+                self._legacy_history_projection(item)
+                if core_authority
+                else item
+                for item in self._run_statuses.values()
+            ),
             key=lambda item: float(item.get("updated_at") or item.get("created_at") or 0),
             reverse=True,
         )[:limit]
@@ -4979,6 +5026,8 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        if await self._core_adoption_mode() is AdoptionModeV1.CORE_AUTHORITY:
+            return self._core_authority_legacy_control_response()
 
         run_id = request.match_info["run_id"]
         status = self._run_statuses.get(run_id)
@@ -5067,6 +5116,8 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        if await self._core_adoption_mode() is AdoptionModeV1.CORE_AUTHORITY:
+            return self._core_authority_legacy_control_response()
 
         run_id = request.match_info["run_id"]
         agent = self._active_run_agents.get(run_id)

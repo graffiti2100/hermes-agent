@@ -1221,6 +1221,8 @@ CREATE INDEX IF NOT EXISTS idx_completion_events_claim_expiry
     ON completion_events(delivery_state, claim_expires_at);
 CREATE INDEX IF NOT EXISTS idx_core_executions_projection
     ON core_executions(execution_phase, terminal_state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_core_executions_thread_projection
+    ON core_executions(runtime_domain_id, thread_key, created_at DESC, execution_id DESC);
 CREATE INDEX IF NOT EXISTS idx_core_executions_completion_reconcile
     ON core_executions(terminal_state, completion_enqueued_at, terminal_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_core_attempts_one_active

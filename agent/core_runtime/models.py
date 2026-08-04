@@ -54,6 +54,7 @@ class CommandKind(str, Enum):
     ADMIT = "admit"
     QUEUE = "queue"
     REQUEST_CANCEL = "request_cancel"
+    RESPOND_APPROVAL = "respond_approval"
 
 
 class WorkerObservationKind(str, Enum):

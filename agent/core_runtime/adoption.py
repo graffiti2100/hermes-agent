@@ -795,6 +795,46 @@ class AdoptionCoordinator:
         self._db.bind_core_authority(result)
         return result
 
+    def return_to_shadow(self, binding: OwnerBinding, *, reason: str) -> DomainState:
+        """Abort an unpromoted retirement window without reopening an old generation.
+
+        Creator ACK and drain rows remain as immutable audit evidence.  A later
+        freeze advances to another generation, so a fenced creator can never
+        resume admission under the source or aborted target generation.
+        """
+
+        if (
+            binding.mode is not AdoptionMode.CORE_SHADOW
+            or binding.transition_phase not in {TransitionPhase.FREEZING, TransitionPhase.DRAINING}
+            or type(reason) is not str
+            or not reason
+            or len(reason) > 256
+        ):
+            raise AdoptionConflict("return to shadow predicates failed")
+
+        def write(conn):
+            now = conn.execute(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+            ).fetchone()[0]
+            changed = conn.execute(
+                "UPDATE core_adoption_domains SET transition_phase='stable', "
+                "legacy_source_generation=NULL, legacy_capture_digest=NULL, "
+                "revision=revision+1, updated_at=? WHERE " + _EXPECTED_SQL,
+                (now, *_expected_values(binding)),
+            ).rowcount
+            if changed != 1:
+                raise AdoptionConflict("return to shadow CAS lost")
+            return _state(
+                conn.execute(
+                    "SELECT * FROM core_adoption_domains WHERE runtime_domain_id=?",
+                    (binding.runtime_domain_id,),
+                ).fetchone()
+            )
+
+        result = self._db._execute_write(write)
+        self._db.bind_core_authority(result)
+        return result
+
     def promote(self, binding: OwnerBinding) -> DomainState:
         if (
             binding.mode is not AdoptionMode.CORE_SHADOW

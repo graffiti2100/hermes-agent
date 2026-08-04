@@ -89,6 +89,8 @@ def _cancel_receipt() -> ControlReceiptV1:
 def _app(adapter: APIServerAdapter) -> web.Application:
     app = web.Application()
     app.router.add_post("/v1/runs", adapter._handle_runs)
+    app.router.add_get("/v1/runs", adapter._handle_list_runs)
+    app.router.add_get("/v1/runs/{run_id}", adapter._handle_get_run)
     app.router.add_post("/v1/runs/{run_id}/stop", adapter._handle_stop_run)
     adapter._register_core_routes(app)
     return app
@@ -98,7 +100,14 @@ def _app(adapter: APIServerAdapter) -> web.Application:
 async def test_core_capabilities_route_uses_injected_client_and_existing_auth() -> None:
     query = _QueryClient()
     adapter = APIServerAdapter(
-        PlatformConfig(enabled=True, extra={"key": "sk-secret"}),
+        PlatformConfig(
+            enabled=True,
+            extra={
+                "key": "sk-secret",
+                "core_candidate_commit": "c" * 40,
+                "core_candidate_tree": "d" * 40,
+            },
+        ),
         core_query_client=query,
         core_control_client=MagicMock(),
     )
@@ -115,6 +124,8 @@ async def test_core_capabilities_route_uses_injected_client_and_existing_auth() 
     assert denied_data["code"] == "unauthenticated"
     assert accepted.status == 200
     assert accepted_data["adoption_mode"] == "LEGACY_AUTHORITY"
+    assert accepted.headers["X-Hermes-Core-Candidate-Commit"] == "c" * 40
+    assert accepted.headers["X-Hermes-Core-Candidate-Tree"] == "d" * 40
 
 
 @pytest.mark.asyncio
@@ -195,6 +206,38 @@ async def test_core_outage_fails_closed_without_legacy_cache_write() -> None:
         response = await client.get("/v1/core/capabilities")
 
     assert response.status == 503
+    assert adapter._run_statuses == before
+
+
+@pytest.mark.asyncio
+async def test_core_authority_retires_legacy_run_cache_without_get_or_outage_writes() -> None:
+    adapter = APIServerAdapter(
+        PlatformConfig(enabled=True, extra={}),
+        core_query_client=_QueryClient(AdoptionModeV1.CORE_AUTHORITY),
+        core_control_client=MagicMock(),
+    )
+    adapter._run_statuses["legacy-active"] = {
+        "run_id": "legacy-active",
+        "status": "running",
+        "created_at": 1.0,
+        "updated_at": 2.0,
+    }
+    before = {key: dict(value) for key, value in adapter._run_statuses.items()}
+
+    async with TestClient(TestServer(_app(adapter))) as client:
+        detail = await client.get("/v1/runs/legacy-active")
+        detail_data = await detail.json()
+        listing = await client.get("/v1/runs")
+        list_data = await listing.json()
+        admit = await client.post("/v1/runs", json={"input": "must not dispatch"})
+        stop = await client.post("/v1/runs/legacy-active/stop")
+
+    assert detail_data["status"] == "interrupted"
+    assert detail_data["truth_state"] == "unknown"
+    assert detail_data["authority_source"] == "legacy_history"
+    assert list_data["data"][0] == detail_data
+    assert admit.status == 409
+    assert stop.status == 409
     assert adapter._run_statuses == before
 
 

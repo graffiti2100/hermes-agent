@@ -10,6 +10,7 @@ import pytest
 from agent.core_client_public import (
     AdmitRequestV1,
     ApprovalChoiceV1,
+    ApprovalQueryV1,
     CancelReasonCodeV1,
     CancelRequestV1,
     CommandKeyV1,
@@ -21,6 +22,7 @@ from agent.core_client_public import (
     ExecutionSnapshotV1,
     ReceiptDispositionV1,
     RespondApprovalRequestV1,
+    ThreadExecutionQueryV1,
     canonical_sha256,
 )
 from agent.core_contracts import (
@@ -379,6 +381,84 @@ def test_query_binding_is_read_only_credential_free_and_returns_bounded_task2_dt
         CoreErrorCodeV1.NOT_FOUND,
         CoreErrorCodeV1.UNAVAILABLE,
     }
+
+
+def test_red_thread_page_and_command_receipt_are_durable_and_read_only(client_stack):
+    db, repository, _service, registry, control, _captured, adapters, authority = client_stack
+    receipt = control.admit(_admit(registry.digest))
+    assert adapters[0].started.wait(1)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+    changes_before = db._conn.total_changes
+    page = query.list_thread(ThreadExecutionQueryV1("thread-1", None, 10))
+    replay = query.get_command_receipt(CommandKeyV1("domain-1", "admit-1"))
+    assert [item.execution_id for item in page.executions] == [receipt.execution_id]
+    assert replay.execution_id == receipt.execution_id
+    assert replay.disposition is ReceiptDispositionV1.EXACT_DUPLICATE
+    assert db._conn.total_changes == changes_before
+
+
+def test_red_pending_approval_query_and_response_use_one_durable_receipt(client_stack):
+    db, repository, service, registry, control, _captured, adapters, authority = client_stack
+    admitted = control.admit(_admit(registry.digest))
+    assert adapters[0].started.wait(1)
+    projection = repository.query(ExecutionId(admitted.execution_id))
+    assert projection is not None
+    created = service.create_approval(
+        execution_id=ExecutionId(admitted.execution_id),
+        approval_id="approval-1",
+        fence=adapters[0].context.fence,
+        choices=("once", "deny"),
+        public_detail="bounded",
+    )
+    request = RespondApprovalRequestV1(
+        _header(registry.digest, "approval-command-1"),
+        admitted.execution_id,
+        created.approval_id,
+        created.approval_revision,
+        ApprovalChoiceV1.ONCE,
+        created.execution_revision,
+    )
+    receipt = control.respond_approval(request)
+    duplicate = control.respond_approval(request)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+    page = query.list_approvals(ApprovalQueryV1(admitted.execution_id, "resolved", None, 10))
+    lookup = query.get_command_receipt(request.header.command_key)
+    assert receipt.disposition is ReceiptDispositionV1.APPLIED
+    assert duplicate.disposition is ReceiptDispositionV1.EXACT_DUPLICATE
+    assert page.approvals[0].resolved_choice is ApprovalChoiceV1.ONCE
+    assert lookup.command_kind.value == "respond_approval"
+
+
+def test_thread_cursor_catches_up_without_duplicates_and_tamper_fails_closed(client_stack):
+    db, repository, _service, registry, control, _captured, adapters, authority = client_stack
+    first_receipt = control.admit(_admit(registry.digest, "admit-page-1"))
+    second_receipt = control.admit(_admit(registry.digest, "admit-page-2"))
+    assert all(adapter.started.wait(1) for adapter in adapters)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+    changes_before = db._conn.total_changes
+    first = query.list_thread(ThreadExecutionQueryV1("thread-1", None, 1))
+    second = query.list_thread(ThreadExecutionQueryV1("thread-1", first.next_cursor, 1))
+    assert first.has_more and first.next_cursor
+    assert {first.executions[0].execution_id, second.executions[0].execution_id} == {
+        first_receipt.execution_id,
+        second_receipt.execution_id,
+    }
+    with pytest.raises(CoreClientErrorV1) as invalid:
+        query.list_thread(ThreadExecutionQueryV1("thread-1", first.next_cursor[:-1] + "A", 1))
+    assert invalid.value.code is CoreErrorCodeV1.CURSOR_INVALID
+    assert db._conn.total_changes == changes_before
 
 
 def test_query_event_cursor_is_signed_continuable_and_read_only(client_stack):

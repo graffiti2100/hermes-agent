@@ -873,6 +873,45 @@ class CoreExecutionService:
             )
         )
 
+    def respond_approval_registered(
+        self,
+        *,
+        execution_id: ExecutionId,
+        approval_id: str,
+        approval_revision: int,
+        expected_execution_revision: int,
+        command_key: CommandKey,
+        choice: str,
+        request_fingerprint: str,
+        adoption_generation: int,
+    ) -> DurableControlResult:
+        """Resolve an approval with one durable public command receipt."""
+
+        def apply() -> DurableControlResult:
+            result = self._repository.respond_approval_command(
+                execution_id=execution_id,
+                approval_id=approval_id,
+                approval_revision=approval_revision,
+                expected_execution_revision=expected_execution_revision,
+                command_key=command_key,
+                choice=choice,
+                request_fingerprint=request_fingerprint,
+                adoption_generation=adoption_generation,
+            )
+            return DurableControlResult(
+                command_key=command_key,
+                request_fingerprint=result.request_fingerprint,
+                command_kind=CommandKind.RESPOND_APPROVAL,
+                execution_id=execution_id,
+                execution_revision=result.approval.execution_revision,
+                adoption_generation=result.adoption_generation,
+                accepted_at=result.accepted_at,
+                terminal_state=None,
+                exact_duplicate=result.exact_duplicate,
+            )
+
+        return self._call(apply)
+
     def record_shadow(self, observation):
         """Serialize one shadow-only evidence write through the Core control FIFO."""
 
