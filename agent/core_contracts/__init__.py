@@ -9,6 +9,14 @@ from .capability import (
     parse_capability_name,
     parse_capability_scope_kind,
 )
+from .contract_binding import (
+    CONTRACT_AUTHORITY_EVIDENCE_COMMIT,
+    CONTRACT_CORPUS_MANIFEST_SHA256,
+    CONTRACT_DIGEST,
+    CONTRACT_VERSION,
+    CORE_CONTRACT_BINDING_V1,
+    CoreContractBinding,
+)
 from .errors import ContractConflict, ContractError, UnknownContractValue
 from .execution import (
     EXECUTION_ENVELOPE_SCHEMA_VERSION,
@@ -89,6 +97,12 @@ __all__ = (
     "ContinuationKind",
     "ContractConflict",
     "ContractError",
+    "CONTRACT_AUTHORITY_EVIDENCE_COMMIT",
+    "CONTRACT_CORPUS_MANIFEST_SHA256",
+    "CONTRACT_DIGEST",
+    "CONTRACT_VERSION",
+    "CORE_CONTRACT_BINDING_V1",
+    "CoreContractBinding",
     "CredentialGrantId",
     "CredentialGrantRevision",
     "EXECUTION_ENVELOPE_SCHEMA_VERSION",

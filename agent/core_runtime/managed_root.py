@@ -30,6 +30,7 @@ from agent.core_contracts import (
     canonical_json_bytes,
     sha256_bytes,
 )
+from agent.core_contracts.contract_binding import CONTRACT_DIGEST
 from hermes_cli.shared_completion import CompletionClaim, SharedCompletionManager
 from hermes_constants import get_hermes_home
 from hermes_state import SessionDB
@@ -55,7 +56,6 @@ from .repository import CoreExecutionRepository, TerminalImmutable
 from .shadow import ShadowObservation, ShadowState
 
 
-CONTRACT_DIGEST = "a7601130ef348b09c29fa42f78edbf8ea99bf28b843cf2d52a1d748c590482b7"
 REGISTRY_DIGEST = "067a18fa55f517da31a32a84d44d77e02bd478061aad2a19a14454a5f8303931"
 RUNTIME_DOMAIN = RuntimeDomainId("gateway-managed-root-v1")
 _LEDGER_UNSET = object()

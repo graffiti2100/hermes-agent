@@ -29,6 +29,7 @@ from agent.core_contracts import (
     canonical_json_bytes,
     sha256_bytes,
 )
+from agent.core_contracts.contract_binding import CONTRACT_DIGEST
 from hermes_constants import get_hermes_home
 from hermes_state import SessionDB
 
@@ -44,7 +45,6 @@ from .models import (
 from .repository import CoreExecutionRepository, TerminalImmutable
 
 
-CONTRACT_DIGEST = "a7601130ef348b09c29fa42f78edbf8ea99bf28b843cf2d52a1d748c590482b7"
 REGISTRY_DIGEST = "067a18fa55f517da31a32a84d44d77e02bd478061aad2a19a14454a5f8303931"
 RUNTIME_DOMAIN = RuntimeDomainId("local-delegation-v1")
 _PROCESS_EPOCH = (uuid.uuid4().int % 2_000_000_000) + 1

@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 
 from agent.core_client_public import CompressionExecutorInputV1, CompressionStateV1
+from agent.core_contracts.contract_binding import CONTRACT_DIGEST
 from agent.core_runtime.adoption import (
     AcquisitionReason,
     AdoptionCoordinator,
@@ -16,7 +17,7 @@ from agent.core_runtime.repository import CoreExecutionRepository
 from hermes_state import SessionDB
 
 
-CONTRACT = "a7601130ef348b09c29fa42f78edbf8ea99bf28b843cf2d52a1d748c590482b7"
+CONTRACT = CONTRACT_DIGEST
 REGISTRY = "067a18fa55f517da31a32a84d44d77e02bd478061aad2a19a14454a5f8303931"
 DOMAIN = "gateway-managed-root-v1"
 
