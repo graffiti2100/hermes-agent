@@ -1,0 +1,118 @@
+"""Validate the reviewed Wave 3 creator registry against production Python AST."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+
+EXPECTED_SCHEMA = "hermes.wave3-reviewed-creator-manifest/v1"
+EXPECTED_DIGEST = "71651674d309b218b04427528a9212914b8fd12268c507adb82acc8ac966f729"
+PROJECTION = ("creator_id", "creator_kind", "required_ack", "source_ref")
+EXCLUDED_PARTS = {".git", ".venv", "venv", "docs", "tests", "website"}
+
+
+def _canonical_digest(rows: list[dict[str, object]]) -> str:
+    projected = [
+        {key: row[key] for key in PROJECTION}
+        for row in sorted(rows, key=lambda item: str(item["creator_id"]))
+    ]
+    encoded = json.dumps(
+        projected, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _direct_calls(root: Path) -> set[str]:
+    calls: set[str] = set()
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root)
+        if any(part in EXCLUDED_PARTS for part in relative.parts):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(relative))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            function = node.func
+            name = function.id if isinstance(function, ast.Name) else None
+            if name == "AIAgent":
+                calls.add(f"{relative.as_posix()}:{node.lineno}")
+    return calls
+
+
+def validate(root: Path, manifest_path: Path) -> list[str]:
+    errors: list[str] = []
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if "core_commit" in manifest or "core_tree" in manifest:
+        errors.append("semantic manifest must not contain candidate Git identities")
+    if manifest.get("schema") != EXPECTED_SCHEMA:
+        errors.append("manifest schema is not supported")
+    if tuple(manifest.get("row_projection", ())) != PROJECTION:
+        errors.append("registry digest projection changed")
+    rows = manifest.get("rows")
+    if not isinstance(rows, list):
+        return [*errors, "manifest rows must be a list"]
+    identifiers = [row.get("creator_id") for row in rows]
+    if identifiers != sorted(identifiers) or len(identifiers) != len(set(identifiers)):
+        errors.append("creator IDs must be unique and ASCII sorted")
+    required = set(PROJECTION) | {"execution_class", "stage", "action"}
+    for row in rows:
+        if not required <= set(row):
+            errors.append(f"{row.get('creator_id')}: missing semantic fields")
+    direct_rows = [row for row in rows if str(row.get("creator_id", "")).startswith("CR-")]
+    if len(direct_rows) != 20:
+        errors.append("reviewed registry must contain exactly 20 direct constructors")
+    if len([row for row in rows if row.get("creator_id") == "SEAM-01"]) != 1:
+        errors.append("reviewed registry must contain exactly one lazy alias seam")
+    if len([row for row in rows if row.get("creator_id") == "RET-01"]) != 1:
+        errors.append("reviewed registry must contain exactly one retired curator row")
+    digest = _canonical_digest(rows)
+    if digest != manifest.get("registry_digest") or digest != EXPECTED_DIGEST:
+        errors.append(f"registry digest mismatch: {digest}")
+
+    expected_calls = {str(row["source_ref"]).split("`", 1)[0] for row in direct_rows}
+    actual_calls = _direct_calls(root)
+    if actual_calls != expected_calls:
+        missing = sorted(expected_calls - actual_calls)
+        unknown = sorted(actual_calls - expected_calls)
+        errors.append(f"constructor registry mismatch; missing={missing}; unknown={unknown}")
+
+    cli = (root / "cli.py").read_text(encoding="utf-8")
+    cli_tree = ast.parse(cli, filename="cli.py")
+    seam = next(
+        (
+            node
+            for node in cli_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "AIAgent"
+        ),
+        None,
+    )
+    if seam is None or seam.lineno != 834:
+        errors.append("SEAM-01 lazy AIAgent alias is missing or moved")
+    if (root / "agent" / "curator.py").exists():
+        errors.append("RET-01 retired agent/curator.py unexpectedly exists")
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path("docs/architecture/phase4/wave3-reviewed-manifest.json"),
+    )
+    args = parser.parse_args(argv)
+    errors = validate(args.root.resolve(), args.manifest.resolve())
+    for error in errors:
+        print(error, file=sys.stderr)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

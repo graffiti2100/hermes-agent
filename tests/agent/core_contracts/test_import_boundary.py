@@ -12,6 +12,7 @@ import pytest
 
 
 PACKAGE_ROOT = Path("agent/core_contracts")
+PUBLIC_CLIENT_ROOT = Path("agent/core_client_public")
 ALLOWED_STDLIB_IMPORTS = {
     "collections",
     "dataclasses",
@@ -72,10 +73,30 @@ def test_only_core_runtime_may_reference_contracts_or_runtime():
         references_runtime = (
             "agent.core_runtime" in text or "from agent import core_runtime" in text
         )
-        if references_contracts and not path.is_relative_to(runtime_root):
+        sanctioned_client = path.is_relative_to(PUBLIC_CLIENT_ROOT)
+        if references_contracts and not (
+            path.is_relative_to(runtime_root) or sanctioned_client
+        ):
             violations.append(f"{path}: references agent.core_contracts")
         if references_runtime and not path.is_relative_to(runtime_root):
             violations.append(f"{path}: references agent.core_runtime")
+    assert violations == []
+
+
+def test_public_client_package_never_imports_runtime_repository_or_service():
+    violations = []
+    for path in sorted(PUBLIC_CLIENT_ROOT.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            for name in names:
+                if name.startswith("agent.core_runtime") or name == "hermes_state":
+                    violations.append(f"{path}:{node.lineno}: {name}")
     assert violations == []
 
 
