@@ -8608,7 +8608,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if not check_api_server_requirements():
                 logger.warning("API Server: aiohttp not installed")
                 return None
-            return APIServerAdapter(config)
+            sync_db = getattr(self._session_db, "_db", self._session_db)
+            if sync_db is None:
+                return APIServerAdapter(config)
+            from agent.core_runtime.managed_root import create_managed_root_api_bindings
+
+            extra = config.extra or {}
+            api_key = str(extra.get("key") or os.getenv("API_SERVER_KEY", ""))
+            if not api_key:
+                return APIServerAdapter(config)
+            bindings = create_managed_root_api_bindings(
+                sync_db,
+                cursor_secret=api_key.encode("utf-8"),
+            )
+            if bindings is None:
+                return APIServerAdapter(config)
+            return APIServerAdapter(
+                config,
+                core_query_client=bindings.query_client,
+                core_shadow_recorder=bindings.shadow_recorder,
+            )
 
         elif platform == Platform.WEBHOOK:
             from gateway.platforms.webhook import WebhookAdapter, check_webhook_requirements

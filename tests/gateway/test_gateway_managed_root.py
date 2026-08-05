@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -73,3 +74,37 @@ def test_feishu_managed_response_defers_ack_until_delivery():
     assert acknowledgements == []
     response.ack_core_delivery()
     assert acknowledgements == [1]
+
+
+def test_api_server_factory_injects_managed_root_query_and_shadow_bindings(monkeypatch):
+    from gateway.config import Platform, PlatformConfig
+    from gateway.run import GatewayRunner
+
+    query = object()
+    recorder = object()
+    bindings = SimpleNamespace(query_client=query, shadow_recorder=recorder)
+    monkeypatch.setattr(
+        "agent.core_runtime.managed_root.create_managed_root_api_bindings",
+        MagicMock(return_value=bindings),
+    )
+    adapter_type = MagicMock(return_value=object())
+    monkeypatch.setattr("gateway.platforms.api_server.APIServerAdapter", adapter_type)
+    monkeypatch.setattr(
+        "gateway.platforms.api_server.check_api_server_requirements",
+        lambda: True,
+    )
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = SimpleNamespace(
+        group_sessions_per_user=False,
+        thread_sessions_per_user=False,
+    )
+    runner._session_db = SimpleNamespace(_db=object())
+    config = PlatformConfig(enabled=True, extra={"key": "test-api-key"})
+
+    runner._create_adapter(Platform.API_SERVER, config)
+
+    adapter_type.assert_called_once_with(
+        config,
+        core_query_client=query,
+        core_shadow_recorder=recorder,
+    )

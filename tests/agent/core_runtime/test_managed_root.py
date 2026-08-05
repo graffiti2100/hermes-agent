@@ -99,6 +99,70 @@ def test_shadow_records_bounded_evidence_without_dispatch_or_core_execution(stac
     assert tuple(row) == ("terminal", "completed")
 
 
+def test_api_bindings_read_live_mode_and_persist_ordered_shadow_evidence(stack):
+    from agent.core_client_public import AdoptionModeV1
+    from agent.core_runtime.managed_root import create_managed_root_api_bindings
+
+    db, repository, _manager = stack
+    _domain(db, repository, AdoptionMode.CORE_SHADOW)
+    bindings = create_managed_root_api_bindings(
+        db,
+        cursor_secret=b"test-api-key-with-enough-entropy",
+    )
+
+    assert bindings is not None
+    assert (
+        bindings.query_client.capabilities().adoption_mode
+        is AdoptionModeV1.CORE_SHADOW
+    )
+
+    common = {
+        "correlation_id": "run-api-shadow-1",
+        "legacy_run_id": "run-api-shadow-1",
+        "runtime_domain_id": "gateway-managed-root-v1",
+        "observed_adoption_generation": 1,
+        "contract_digest": CONTRACT,
+        "registry_digest": REGISTRY,
+        "payload_fingerprint": "a" * 64,
+        "legacy_cancel_phase": "none",
+    }
+    bindings.shadow_recorder(
+        {
+            **common,
+            "state": "observed",
+            "legacy_phase": "queued",
+            "legacy_terminal_state": None,
+        }
+    )
+    bindings.shadow_recorder(
+        {
+            **common,
+            "state": "running",
+            "legacy_phase": "running",
+            "legacy_terminal_state": None,
+        }
+    )
+    bindings.shadow_recorder(
+        {
+            **common,
+            "state": "terminal",
+            "legacy_phase": "terminal",
+            "legacy_terminal_state": "completed",
+        }
+    )
+
+    row = db._conn.execute(
+        "SELECT shadow_state, legacy_terminal_state FROM core_shadow_executions "
+        "WHERE correlation_id='run-api-shadow-1'"
+    ).fetchone()
+    events = db._conn.execute(
+        "SELECT event_kind FROM core_shadow_events "
+        "WHERE correlation_id='run-api-shadow-1' ORDER BY sequence"
+    ).fetchall()
+    assert tuple(row) == ("terminal", "completed")
+    assert [item[0] for item in events] == ["start", "observation", "terminal"]
+
+
 def test_authority_commits_terminal_before_delivery_and_acks_exactly_once(stack):
     from agent.core_runtime.managed_root import create_managed_root_agent
 

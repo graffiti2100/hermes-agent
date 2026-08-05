@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 from typing import Any, Callable, Mapping
 import uuid
@@ -656,6 +657,125 @@ def create_managed_root_agent(
     object.__setattr__(wrapped, "_core_runtime_epoch", state.runtime_epoch)
     object.__setattr__(wrapped, "_core_owner_generation", state.adoption_generation)
     return wrapped
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedRootAPIBindings:
+    """Read/query and shadow-write bindings for the local API ingress."""
+
+    query_client: object
+    shadow_recorder: Callable[[dict[str, object]], object]
+
+
+def create_managed_root_api_bindings(
+    ledger_db: SessionDB,
+    *,
+    cursor_secret: bytes,
+) -> ManagedRootAPIBindings | None:
+    """Bind API visibility to the durable managed-root adoption domain.
+
+    An absent adoption domain preserves the inert legacy deployment.  Once a
+    domain exists, the API server must read its live mode and write shadow
+    evidence to the same canonical database; otherwise authority retirement
+    could be bypassed by an adapter that never observes the promotion.
+    """
+    sync_db = getattr(ledger_db, "_db", ledger_db)
+    if type(sync_db) is not SessionDB:
+        raise TypeError("ledger_db must resolve to an exact SessionDB")
+    if type(cursor_secret) is not bytes or not cursor_secret:
+        raise ValueError("cursor_secret must be non-empty bytes")
+
+    from agent.core_client_public import (
+        CONTRACT_VERSION,
+        AdoptionModeV1,
+        CoreCapabilitiesV1,
+        FeatureV1,
+    )
+    from .client import CoreQueryBindingV1
+    from .projection import CoreProjectionReader, CursorSecurityContext
+    from .shadow import ShadowObservation, ShadowState
+
+    repository = CoreExecutionRepository(sync_db)
+    adoption = AdoptionCoordinator(repository)
+    try:
+        adoption.get_domain(str(RUNTIME_DOMAIN))
+    except AdoptionConflict:
+        return None
+
+    cursor_key = hashlib.sha256(
+        b"hermes-core-api-cursor-v1\0" + cursor_secret
+    ).digest()
+    reader = CoreProjectionReader(
+        repository,
+        cursor_security=CursorSecurityContext(
+            runtime_domain_id=RUNTIME_DOMAIN,
+            principal_id="api-server",
+            active_kid="api-server-key-v1",
+            keyring={"api-server-key-v1": cursor_key},
+            clock=lambda: datetime.now(timezone.utc),
+        ),
+    )
+
+    def capabilities() -> CoreCapabilitiesV1:
+        state = adoption.get_domain(str(RUNTIME_DOMAIN))
+        if (
+            state.contract_digest != CONTRACT_DIGEST
+            or state.registry_digest != REGISTRY_DIGEST
+        ):
+            raise ManagedRootPolicyError(
+                "managed-root API contract or registry digest drifted"
+            )
+        return CoreCapabilitiesV1(
+            contract_version=CONTRACT_VERSION,
+            contract_digest=state.contract_digest,
+            server_instance_id=_PROCESS_INSTANCE_ID,
+            runtime_domain_id=state.runtime_domain_id,
+            adoption_mode=AdoptionModeV1(state.mode.value),
+            adoption_generation=state.adoption_generation,
+            registry_digest=state.registry_digest,
+            max_page_size=100,
+            features=(
+                FeatureV1.APPROVAL,
+                FeatureV1.COMPRESSION,
+                FeatureV1.CURSOR,
+                FeatureV1.LEGACY_DRAIN_PROJECTION,
+            ),
+        )
+
+    query_client = CoreQueryBindingV1(
+        repository=repository,
+        reader=reader,
+        capabilities_provider=capabilities,
+    )
+
+    def record_shadow(evidence: dict[str, object]) -> object:
+        if type(evidence) is not dict:
+            raise TypeError("shadow evidence must be an exact dict")
+        state = ShadowState(str(evidence["state"]))
+        terminal = evidence.get("legacy_terminal_state")
+        observation = ShadowObservation(
+            correlation_id=str(evidence["correlation_id"]),
+            legacy_run_id=str(evidence["legacy_run_id"]),
+            runtime_domain_id=str(evidence["runtime_domain_id"]),
+            observed_adoption_generation=int(
+                evidence["observed_adoption_generation"]
+            ),
+            contract_digest=str(evidence["contract_digest"]),
+            registry_digest=str(evidence["registry_digest"]),
+            payload_fingerprint=str(evidence["payload_fingerprint"]),
+            state=state,
+            legacy_phase=str(evidence["legacy_phase"]),
+            legacy_cancel_phase=str(evidence["legacy_cancel_phase"]),
+            legacy_terminal_state=(None if terminal is None else str(terminal)),
+            observation_id=f"api-{state.value}",
+        )
+        if state is ShadowState.OBSERVED:
+            return repository.record_shadow_start(observation)
+        if state is ShadowState.TERMINAL:
+            return repository.record_shadow_terminal(observation)
+        return repository.record_shadow_observation(observation)
+
+    return ManagedRootAPIBindings(query_client, record_shadow)
 
 
 def validate_managed_root_agent(
