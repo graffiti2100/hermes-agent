@@ -2875,7 +2875,11 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         agent = create_detached_job_agent(
             "creator.cron",
             job_id=_cron_session_id,
-            ledger_db=None,
+            # Reuse the exact SessionDB already opened for this cron session.
+            # Opening a second implicit HERMES_HOME/state.db here bypasses the
+            # scheduler's persistence seam and lets unit-test mocks miss Core
+            # ledger writes entirely.
+            ledger_db=_session_db,
             agent_factory=AIAgent,
             model=model,
             api_key=runtime.get("api_key"),

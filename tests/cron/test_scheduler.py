@@ -13,6 +13,37 @@ from tools.env_passthrough import clear_env_passthrough
 from tools.credential_files import clear_credential_files
 
 
+@pytest.fixture(autouse=True)
+def _isolate_detached_core_ledger(monkeypatch):
+    """Keep scheduler unit tests on their injected session-store seam.
+
+    The detached Core repository has its own focused integration tests.  Cron
+    tests replace ``SessionDB`` with a spy, so constructing a real repository
+    here would both bypass that spy and risk writing to an ambient
+    ``HERMES_HOME`` when these tests are run outside the suite wrapper.
+    """
+    from cron import scheduler
+
+    def create_test_agent(
+        creator_alias,
+        *,
+        job_id,
+        ledger_db,
+        agent_factory,
+        **kwargs,
+    ):
+        assert creator_alias == "creator.cron"
+        assert job_id == kwargs["session_id"]
+        assert ledger_db is kwargs["session_db"]
+        return agent_factory(**kwargs)
+
+    monkeypatch.setattr(
+        scheduler,
+        "create_detached_job_agent",
+        create_test_agent,
+    )
+
+
 class TestPerJobToolsetMcpMerge:
     """A per-job enabled_toolsets allowlist must not silently drop MCP servers."""
 
