@@ -81,8 +81,15 @@ def test_api_server_factory_injects_managed_root_query_and_shadow_bindings(monke
     from gateway.run import GatewayRunner
 
     query = object()
+    control = object()
     recorder = object()
-    bindings = SimpleNamespace(query_client=query, shadow_recorder=recorder)
+    closer = MagicMock()
+    bindings = SimpleNamespace(
+        query_client=query,
+        control_client=control,
+        shadow_recorder=recorder,
+        close=closer,
+    )
     monkeypatch.setattr(
         "agent.core_runtime.managed_root.create_managed_root_api_bindings",
         MagicMock(return_value=bindings),
@@ -103,8 +110,12 @@ def test_api_server_factory_injects_managed_root_query_and_shadow_bindings(monke
 
     runner._create_adapter(Platform.API_SERVER, config)
 
-    adapter_type.assert_called_once_with(
-        config,
-        core_query_client=query,
-        core_shadow_recorder=recorder,
-    )
+    call = adapter_type.call_args
+    assert call.args[0].extra["core_candidate_commit"] == ""
+    assert call.args[0].extra["core_candidate_tree"] == ""
+    assert call.kwargs == {
+        "core_query_client": query,
+        "core_control_client": control,
+        "core_shadow_recorder": recorder,
+        "core_close": closer,
+    }

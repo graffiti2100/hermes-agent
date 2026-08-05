@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import pytest
 
 from agent.core_contracts.contract_binding import CONTRACT_DIGEST
@@ -161,6 +162,99 @@ def test_api_bindings_read_live_mode_and_persist_ordered_shadow_evidence(stack):
     ).fetchall()
     assert tuple(row) == ("terminal", "completed")
     assert [item[0] for item in events] == ["start", "observation", "terminal"]
+
+
+def test_api_bindings_compose_authoritative_control_service_and_executor(stack):
+    from agent.core_client_public import (
+        AdmitRequestV1,
+        CommandKeyV1,
+        ControlHeaderV1,
+        ExecutionClassV1,
+        canonical_sha256,
+    )
+    from agent.core_contracts import ExecutionId, RequestId
+    from agent.core_runtime.managed_root import (
+        RUNTIME_DOMAIN,
+        _PROCESS_INSTANCE_ID,
+        create_managed_root_api_bindings,
+    )
+    from agent.core_runtime.models import (
+        TerminalOutcome,
+        WorkerObservation,
+        WorkerObservationKind,
+    )
+
+    db, repository, _manager = stack
+    coordinator = AdoptionCoordinator(repository)
+    state = coordinator.initialize_domain(
+        str(RUNTIME_DOMAIN),
+        mode=AdoptionMode.CORE_AUTHORITY,
+        contract_digest=CONTRACT,
+        registry_digest=REGISTRY,
+    )
+    coordinator.acquire_owner(
+        str(RUNTIME_DOMAIN),
+        candidate_owner_instance_id=_PROCESS_INSTANCE_ID,
+        reason=AcquisitionReason.BOOTSTRAP,
+        expected=state,
+    )
+
+    class CompletingAdapter:
+        def start(self, context, observation_sink):
+            observation_sink(
+                WorkerObservation(
+                    RequestId("api-worker-completed"),
+                    context.execution_id,
+                    context.fence,
+                    WorkerObservationKind.COMPLETED,
+                    outcome=TerminalOutcome(TerminalState.COMPLETED, "finished"),
+                )
+            )
+
+        def request_cancel(self, context, reason):
+            raise AssertionError("not cancelled")
+
+        def close(self):
+            return None
+
+    bindings = create_managed_root_api_bindings(
+        db,
+        cursor_secret=b"test-api-key-with-enough-entropy",
+        executor_factory_builder=lambda _service: (
+            lambda _bound, _context: CompletingAdapter()
+        ),
+    )
+    assert bindings is not None and bindings.control_client is not None
+    capabilities = bindings.query_client.capabilities()
+    value = {"input": "hello", "session_id": "thread-api"}
+    request = AdmitRequestV1(
+        header=ControlHeaderV1(
+            "1",
+            CONTRACT,
+            str(RUNTIME_DOMAIN),
+            capabilities.adoption_generation,
+            REGISTRY,
+            CommandKeyV1(str(RUNTIME_DOMAIN), "api-admit-1"),
+        ),
+        execution_class=ExecutionClassV1.MANAGED_ROOT,
+        thread_key="thread-api",
+        parent_execution_id=None,
+        child_invocation_id=None,
+        registered_executor_id="api_server_managed_root",
+        input=value,
+        payload_fingerprint=canonical_sha256(value),
+    )
+
+    receipt = bindings.control_client.admit(request)
+    for _ in range(100):
+        projection = repository.query(ExecutionId(receipt.execution_id))
+        if projection is not None and projection.execution_phase is ExecutionPhase.TERMINAL:
+            break
+        time.sleep(0.01)
+    assert projection is not None
+    assert projection.terminal_state is TerminalState.COMPLETED
+    bindings.close()
+    bindings.close()
 
 
 def test_authority_commits_terminal_before_delivery_and_acks_exactly_once(stack):

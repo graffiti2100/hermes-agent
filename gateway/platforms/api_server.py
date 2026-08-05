@@ -42,7 +42,9 @@ import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Dict, List, Optional
 
 try:
@@ -842,6 +844,158 @@ except Exception:  # pragma: no cover - scanner is optional hardening
     _scan_cron_prompt = None
 
 
+class _CoreManagedRootWorker:
+    """Run one API-managed root under Core's bounded worker lane."""
+
+    def __init__(self, adapter: "APIServerAdapter", bound: object, service: object) -> None:
+        self._adapter = adapter
+        self._bound = bound
+        self._service = service
+        self._agent: object | None = None
+        self._cancelled = Event()
+        self._approval_session_key = ""
+        self._approval_serial = 0
+
+    @staticmethod
+    def _user_message(raw_input: object) -> str:
+        if isinstance(raw_input, str):
+            return raw_input
+        if isinstance(raw_input, (list, tuple)) and raw_input:
+            last = raw_input[-1]
+            if isinstance(last, Mapping):
+                return str(last.get("content") or "")
+        return ""
+
+    def start(self, context: object, observation_sink: Callable[[object], object]) -> None:
+        from agent.core_contracts import RequestId
+        from agent.core_runtime.models import (
+            TerminalOutcome,
+            TerminalState,
+            WorkerObservation,
+            WorkerObservationKind,
+        )
+        from gateway.session_context import clear_session_vars
+        from tools.approval import (
+            register_gateway_notify,
+            reset_current_session_key,
+            set_current_session_key,
+            unregister_gateway_notify,
+        )
+
+        payload = self._bound.input
+        if not isinstance(payload, Mapping):
+            raise ValueError("api_server_managed_root input must be an object")
+        user_message = self._user_message(payload.get("input"))
+        if not user_message:
+            raise ValueError("api_server_managed_root input has no user message")
+        session_id = str(payload.get("session_id") or context.execution_id)
+        instructions = payload.get("instructions")
+        history_value = payload.get("conversation_history") or ()
+        conversation_history = [dict(item) for item in history_value if isinstance(item, Mapping)]
+        route = self._adapter._resolve_route(payload.get("model"))
+        self._approval_session_key = str(context.execution_id)
+        self._agent = self._adapter._create_agent(
+            ephemeral_system_prompt=(None if instructions is None else str(instructions)),
+            session_id=session_id,
+            gateway_session_key=str(self._bound.thread_key),
+            route=route,
+        )
+
+        def approval_notify(approval_data: Dict[str, Any]) -> None:
+            from gateway.run import _redact_approval_command
+
+            self._approval_serial += 1
+            approval_id = f"approval-{context.execution_id}-{self._approval_serial}"
+            command = _redact_approval_command((approval_data or {}).get("command"))
+            description = str((approval_data or {}).get("description") or "dangerous command")
+            detail = f"{description}: {command}"[:4096]
+            observation_sink(
+                WorkerObservation(
+                    RequestId(f"waiting-{context.execution_id}-{self._approval_serial}"),
+                    context.execution_id,
+                    context.fence,
+                    WorkerObservationKind.WAITING_FOR_USER,
+                    detail=description[:4096],
+                )
+            )
+            self._service.create_approval(
+                execution_id=context.execution_id,
+                approval_id=approval_id,
+                fence=context.fence,
+                choices=("once", "session", "always", "deny"),
+                public_detail=detail,
+            )
+
+        approval_token = set_current_session_key(self._approval_session_key)
+        session_tokens = self._adapter._bind_api_server_session(
+            session_key=self._approval_session_key,
+        )
+        register_gateway_notify(self._approval_session_key, approval_notify)
+        try:
+            result = self._agent.run_conversation(
+                user_message=user_message,
+                conversation_history=conversation_history,
+                task_id=session_id,
+            )
+            if self._cancelled.is_set():
+                return
+            failed = isinstance(result, Mapping) and bool(result.get("failed"))
+            summary = (
+                str(result.get("error") or "API managed root failed")
+                if failed
+                else str(result.get("final_response") or "API managed root completed")
+                if isinstance(result, Mapping)
+                else str(result)
+            )
+            terminal_state = TerminalState.FAILED if failed else TerminalState.COMPLETED
+            terminal_kind = (
+                WorkerObservationKind.FAILED if failed else WorkerObservationKind.COMPLETED
+            )
+            observation_sink(
+                WorkerObservation(
+                    RequestId(f"terminal-{context.execution_id}"),
+                    context.execution_id,
+                    context.fence,
+                    terminal_kind,
+                    outcome=TerminalOutcome(terminal_state, summary[:16_000] or terminal_state.value),
+                )
+            )
+        finally:
+            unregister_gateway_notify(self._approval_session_key)
+            reset_current_session_key(approval_token)
+            clear_session_vars(session_tokens)
+
+    def request_cancel(self, context: object, reason: str) -> object:
+        from agent.core_contracts import RequestId
+        from agent.core_runtime.models import (
+            TerminalOutcome,
+            TerminalState,
+            WorkerObservation,
+            WorkerObservationKind,
+        )
+
+        self._cancelled.set()
+        interrupt = getattr(self._agent, "interrupt", None)
+        if callable(interrupt):
+            interrupt(reason)
+        return WorkerObservation(
+            RequestId(f"cancel-{context.execution_id}"),
+            context.execution_id,
+            context.fence,
+            WorkerObservationKind.CANCEL_ACKNOWLEDGED,
+            outcome=TerminalOutcome(TerminalState.CANCELLED, reason[:16_000] or "cancelled"),
+        )
+
+    def close(self) -> None:
+        if self._approval_session_key:
+            from tools.approval import unregister_gateway_notify
+
+            unregister_gateway_notify(self._approval_session_key)
+        close = getattr(self._agent, "close", None)
+        if callable(close):
+            close()
+
+
 class APIServerAdapter(BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
@@ -867,6 +1021,7 @@ class APIServerAdapter(BasePlatformAdapter):
         core_query_client: CoreQueryClientV1 | None = None,
         core_control_client: CoreControlClientV1 | None = None,
         core_shadow_recorder: Callable[[dict[str, object]], object] | None = None,
+        core_close: Callable[[], None] | None = None,
     ):
         super().__init__(config, Platform.API_SERVER)
         extra = config.extra or {}
@@ -921,6 +1076,7 @@ class APIServerAdapter(BasePlatformAdapter):
         self._core_query_client = core_query_client
         self._core_control_client = core_control_client
         self._core_shadow_recorder = core_shadow_recorder
+        self._core_close = core_close
         self._session_db: Optional[Any] = None  # Lazy-init SessionDB for session continuity
         # Concurrency cap shared across all agent-serving endpoints
         # (/v1/chat/completions, /v1/responses, /v1/runs). Read from
@@ -931,6 +1087,14 @@ class APIServerAdapter(BasePlatformAdapter):
         # Number of in-flight runs on the non-streaming chat/responses paths
         # (the /v1/runs path tracks its own in-flight set via _run_streams).
         self._inflight_agent_runs: int = 0
+
+    def create_core_managed_root_worker(
+        self,
+        bound: object,
+        _context: object,
+        service: object,
+    ) -> _CoreManagedRootWorker:
+        return _CoreManagedRootWorker(self, bound, service)
 
     @staticmethod
     def _parse_cors_origins(value: Any) -> tuple[str, ...]:
@@ -5363,6 +5527,12 @@ class APIServerAdapter(BasePlatformAdapter):
         (OSError: [Errno 24] Too many open files, #37011).
         """
         self._mark_disconnected()
+        if self._core_close is not None:
+            close_core, self._core_close = self._core_close, None
+            try:
+                await asyncio.to_thread(close_core)
+            except Exception:
+                logger.exception("[%s] Failed to stop Core API control service", self.name)
         if self._response_store is not None:
             try:
                 self._response_store.close()

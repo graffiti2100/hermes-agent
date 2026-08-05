@@ -72,6 +72,22 @@ _GATEWAY_PROXY_SSE_BUFFER_MAX_CHARS = 16 * 1024 * 1024
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
 
 
+def _core_candidate_identity() -> tuple[str, str]:
+    """Read immutable source identity from the enclosing release manifest."""
+    manifest_path = Path(__file__).resolve().parents[2] / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        commit = str(manifest.get("source_commit") or "")
+        tree = str(manifest.get("source_tree") or "")
+        if re.fullmatch(r"[0-9a-f]{40}", commit) and re.fullmatch(
+            r"[0-9a-f]{40}", tree
+        ):
+            return commit, tree
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        pass
+    return "", ""
+
+
 def _gateway_core_request_id(event, session_id: str, resume_marker: str | None) -> str:
     """Derive a restart-stable opaque request identity without trusting caches."""
     message_id = str(getattr(event, "message_id", None) or "").strip()
@@ -8617,17 +8633,42 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             api_key = str(extra.get("key") or os.getenv("API_SERVER_KEY", ""))
             if not api_key:
                 return APIServerAdapter(config)
+            adapter_holder: dict[str, object] = {}
+
+            def executor_factory_builder(service: object):
+                def executor_factory(bound: object, context: object):
+                    adapter = adapter_holder.get("adapter")
+                    if adapter is None:
+                        raise RuntimeError("API Core adapter bootstrap is incomplete")
+                    return adapter.create_core_managed_root_worker(
+                        bound,
+                        context,
+                        service,
+                    )
+
+                return executor_factory
+
             bindings = create_managed_root_api_bindings(
                 sync_db,
                 cursor_secret=api_key.encode("utf-8"),
+                executor_factory_builder=executor_factory_builder,
             )
             if bindings is None:
                 return APIServerAdapter(config)
-            return APIServerAdapter(
-                config,
+            core_candidate_commit, core_candidate_tree = _core_candidate_identity()
+            core_extra = dict(extra)
+            core_extra["core_candidate_commit"] = core_candidate_commit
+            core_extra["core_candidate_tree"] = core_candidate_tree
+            core_config = dataclasses.replace(config, extra=core_extra)
+            adapter = APIServerAdapter(
+                core_config,
                 core_query_client=bindings.query_client,
+                core_control_client=bindings.control_client,
                 core_shadow_recorder=bindings.shadow_recorder,
+                core_close=bindings.close,
             )
+            adapter_holder["adapter"] = adapter
+            return adapter
 
         elif platform == Platform.WEBHOOK:
             from gateway.platforms.webhook import WebhookAdapter, check_webhook_requirements

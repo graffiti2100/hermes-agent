@@ -661,16 +661,45 @@ def create_managed_root_agent(
 
 @dataclass(frozen=True, slots=True)
 class ManagedRootAPIBindings:
-    """Read/query and shadow-write bindings for the local API ingress."""
+    """Query, control, shadow-write, and lifecycle bindings for API ingress."""
 
     query_client: object
+    control_client: object | None
     shadow_recorder: Callable[[dict[str, object]], object]
+    close: Callable[[], None]
+
+
+class _ManagedRootAPIControlClient:
+    """Resolve the durable Core receipt before releasing a blocked API worker."""
+
+    def __init__(self, delegate: object) -> None:
+        self._delegate = delegate
+
+    def admit(self, request: object) -> object:
+        return self._delegate.admit(request)
+
+    def cancel(self, request: object) -> object:
+        return self._delegate.cancel(request)
+
+    def respond_approval(self, request: object) -> object:
+        from agent.core_client_public import ReceiptDispositionV1
+        from tools.approval import resolve_gateway_approval
+
+        receipt = self._delegate.respond_approval(request)
+        if receipt.disposition is ReceiptDispositionV1.APPLIED:
+            resolve_gateway_approval(
+                str(request.execution_id),
+                str(request.choice.value),
+            )
+        return receipt
 
 
 def create_managed_root_api_bindings(
     ledger_db: SessionDB,
     *,
     cursor_secret: bytes,
+    executor_factory_builder: Callable[[object], Callable[[object, object], object]]
+    | None = None,
 ) -> ManagedRootAPIBindings | None:
     """Bind API visibility to the durable managed-root adoption domain.
 
@@ -775,7 +804,115 @@ def create_managed_root_api_bindings(
             return repository.record_shadow_terminal(observation)
         return repository.record_shadow_observation(observation)
 
-    return ManagedRootAPIBindings(query_client, record_shadow)
+    control_client = None
+    close = lambda: None
+    if executor_factory_builder is not None:
+        from agent.core_client_public import AdoptionModeV1
+        from agent.core_contracts import (
+            CapabilityManifestRevision,
+            CredentialGrantId,
+            CredentialGrantRevision,
+            ExecutionAttemptId,
+            ExecutionClass,
+            ExecutionId,
+            ExecutionProfileRevision,
+            ResourceBindingRevision,
+        )
+        from .client import CoreAuthorityState, CoreControlBindingV1, CoreOwnedAllocation
+        from .executor_registry import (
+            ExecutorDefinition,
+            ExecutorRegistry,
+            RegisteredExecutorProfile,
+        )
+        from .service import CoreExecutionService
+
+        service = CoreExecutionService(repository)
+        executor_factory = executor_factory_builder(service)
+        if not callable(executor_factory):
+            raise TypeError("executor_factory_builder must return a callable factory")
+        definition = ExecutorDefinition(
+            registered_executor_id="api_server_managed_root",
+            execution_classes=(ExecutionClass.MANAGED_ROOT,),
+            lane="agent_io",
+            profile=RegisteredExecutorProfile(
+                ExecutionProfileRevision(
+                    "profile-creator-api-server",
+                    1,
+                    REGISTRY_DIGEST,
+                ),
+                "managed_root",
+            ),
+            factory_generation=1,
+            factory=executor_factory,
+        )
+        registry = ExecutorRegistry((definition,))
+        service.start()
+
+        def authority() -> CoreAuthorityState:
+            state = adoption.get_domain(str(RUNTIME_DOMAIN))
+            return CoreAuthorityState(
+                runtime_domain_id=state.runtime_domain_id,
+                contract_digest=state.contract_digest,
+                adoption_generation=state.adoption_generation,
+                runtime_epoch=max(1, state.runtime_epoch),
+                adoption_mode=AdoptionModeV1(state.mode.value),
+                server_instance_id=_PROCESS_INSTANCE_ID,
+            )
+
+        def allocate(bound: object, _definition: object) -> CoreOwnedAllocation:
+            state = adoption.get_domain(str(RUNTIME_DOMAIN))
+            request_id = str(getattr(bound, "request_id"))
+            identity = _digest_id(
+                "api",
+                str(RUNTIME_DOMAIN),
+                request_id,
+                str(state.adoption_generation),
+            )
+            revision = _digest_id("attempt", identity, str(state.runtime_epoch))
+            return CoreOwnedAllocation(
+                execution_id=ExecutionId(f"root-{identity}"),
+                execution_attempt_id=ExecutionAttemptId(revision),
+                resource_binding_revision=ResourceBindingRevision(
+                    "api-server-managed-root-resources",
+                    1,
+                    CONTRACT_DIGEST,
+                ),
+                capability_manifest_revision=CapabilityManifestRevision(
+                    "api-server-managed-root-capabilities",
+                    1,
+                    CONTRACT_DIGEST,
+                ),
+                credential_grant_revision=CredentialGrantRevision(
+                    CredentialGrantId("api-server-managed-root-credential-grant"),
+                    1,
+                    CONTRACT_DIGEST,
+                ),
+            )
+
+        control_client = _ManagedRootAPIControlClient(CoreControlBindingV1(
+            service=service,
+            registry=registry,
+            reviewed_registry_digest=REGISTRY_DIGEST,
+            authority_provider=authority,
+            allocation_provider=allocate,
+        ))
+        closed = False
+
+        def close_control() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            service.stop(drain=False, timeout=5)
+
+        close = close_control
+
+    return ManagedRootAPIBindings(
+        query_client=query_client,
+        control_client=control_client,
+        shadow_recorder=record_shadow,
+        close=close,
+    )
 
 
 def validate_managed_root_agent(
