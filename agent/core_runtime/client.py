@@ -352,13 +352,20 @@ def _terminal_state(value: TerminalState) -> TerminalStateV1:
 class CoreControlBindingV1:
     """Stable public control binding over one CoreExecutionService FIFO."""
 
-    __slots__ = ("__service", "__registry", "__authority_provider", "__allocation_provider")
+    __slots__ = (
+        "__service",
+        "__registry",
+        "__reviewed_registry_digest",
+        "__authority_provider",
+        "__allocation_provider",
+    )
 
     def __init__(
         self,
         *,
         service: CoreExecutionService,
         registry: ExecutorRegistry,
+        reviewed_registry_digest: str | None = None,
         authority_provider: AuthorityProvider,
         allocation_provider: AllocationProvider,
     ) -> None:
@@ -366,10 +373,19 @@ class CoreControlBindingV1:
             raise TypeError("service must be an exact CoreExecutionService")
         if type(registry) is not ExecutorRegistry:
             raise TypeError("registry must be an exact ExecutorRegistry")
+        if reviewed_registry_digest is None:
+            reviewed_registry_digest = registry.digest
+        if (
+            type(reviewed_registry_digest) is not str
+            or len(reviewed_registry_digest) != 64
+            or any(character not in "0123456789abcdef" for character in reviewed_registry_digest)
+        ):
+            raise ValueError("reviewed_registry_digest must be lowercase SHA-256 hex")
         if not callable(authority_provider) or not callable(allocation_provider):
             raise TypeError("authority and allocation providers must be callable")
         self.__service = service
         self.__registry = registry
+        self.__reviewed_registry_digest = reviewed_registry_digest
         self.__authority_provider = authority_provider
         self.__allocation_provider = allocation_provider
 
@@ -377,6 +393,14 @@ class CoreControlBindingV1:
         authority = self.__authority_provider()
         if type(authority) is not CoreAuthorityState:
             raise TypeError("authority_provider must return CoreAuthorityState")
+        if authority.adoption_mode is not AdoptionModeV1.CORE_AUTHORITY:
+            raise _error(
+                CoreErrorCodeV1.NOT_ACCEPTING,
+                "Core is not the active execution authority",
+                command_key=header.command_key,
+                current_generation=authority.adoption_generation,
+                details={"reason": "owner_lease_missing", "retry_after_ms": 0},
+            )
         if header.runtime_domain_id != authority.runtime_domain_id:
             raise _error(
                 CoreErrorCodeV1.INVALID_REQUEST,
@@ -403,7 +427,7 @@ class CoreControlBindingV1:
 
     def _validate_registry(self, header: ControlHeaderV1) -> None:
         try:
-            registry_digest = self.__registry.digest
+            self.__registry.digest
         except ExecutorRegistryConflict as exc:
             raise _error(
                 CoreErrorCodeV1.UNAVAILABLE,
@@ -411,12 +435,12 @@ class CoreControlBindingV1:
                 command_key=header.command_key,
                 details={"reason": "service", "retry_after_ms": 0},
             ) from exc
-        if header.expected_registry_digest != registry_digest:
+        if header.expected_registry_digest != self.__reviewed_registry_digest:
             raise _error(
                 CoreErrorCodeV1.REGISTRY_DIGEST_MISMATCH,
-                "executor registry digest is stale",
+                "reviewed creator registry digest is stale",
                 command_key=header.command_key,
-                details={"current_registry_digest": registry_digest},
+                details={"current_registry_digest": self.__reviewed_registry_digest},
             )
 
     def _authority(self, header: ControlHeaderV1) -> CoreAuthorityState:

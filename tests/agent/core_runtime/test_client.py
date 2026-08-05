@@ -9,6 +9,7 @@ import pytest
 
 from agent.core_client_public import (
     AdmitRequestV1,
+    AdoptionModeV1,
     ApprovalChoiceV1,
     ApprovalQueryV1,
     CancelReasonCodeV1,
@@ -279,6 +280,60 @@ def test_every_control_validates_contract_registry_and_authority_before_new_work
     with pytest.raises(CoreClientErrorV1) as generation_error:
         control.respond_approval(approval)
     assert generation_error.value.code is CoreErrorCodeV1.AUTHORITY_GENERATION_STALE
+
+
+def test_reviewed_creator_digest_is_distinct_from_executor_integrity_digest(client_stack):
+    _db, _repository, service, registry, _control, _captured, _adapters, authority = client_stack
+    reviewed_digest = "e" * 64
+    control = CoreControlBindingV1(
+        service=service,
+        registry=registry,
+        reviewed_registry_digest=reviewed_digest,
+        authority_provider=lambda: authority,
+        allocation_provider=lambda *_args: None,
+    )
+
+    accepted_header = _header(reviewed_digest, "cancel-reviewed")
+    with pytest.raises(CoreClientErrorV1) as state_error:
+        control.cancel(
+            CancelRequestV1(
+                accepted_header,
+                "missing-execution",
+                CancelReasonCodeV1.USER_REQUESTED,
+                "bounded",
+                None,
+            )
+        )
+    assert state_error.value.code is CoreErrorCodeV1.CONFLICT
+
+    with pytest.raises(CoreClientErrorV1) as digest_error:
+        control.cancel(
+            CancelRequestV1(
+                _header(registry.digest, "cancel-executor-digest"),
+                "missing-execution",
+                CancelReasonCodeV1.USER_REQUESTED,
+                "bounded",
+                None,
+            )
+        )
+    assert digest_error.value.code is CoreErrorCodeV1.REGISTRY_DIGEST_MISMATCH
+
+
+def test_control_binding_rejects_commands_outside_core_authority(client_stack):
+    _db, _repository, service, registry, _control, _captured, _adapters, authority = client_stack
+    control = CoreControlBindingV1(
+        service=service,
+        registry=registry,
+        authority_provider=lambda: replace(
+            authority,
+            adoption_mode=AdoptionModeV1.CORE_SHADOW,
+        ),
+        allocation_provider=lambda *_args: None,
+    )
+
+    with pytest.raises(CoreClientErrorV1) as mode_error:
+        control.admit(_admit(registry.digest, "shadow-admit"))
+    assert mode_error.value.code is CoreErrorCodeV1.NOT_ACCEPTING
 
 
 def test_public_control_uses_service_fifo_and_stopped_service_rejects(client_stack):
