@@ -109,6 +109,35 @@ class ManagedChildCoordinator:
         self._repository = repository
         self._process_epoch = RuntimeEpoch(process_epoch)
 
+    def _validate_parent_lineage(self, parent_execution_id: str) -> None:
+        current = self._repository.query(ExecutionId(parent_execution_id))
+        if current is None:
+            raise ManagedChildPolicyError(
+                "managed child parent execution is unavailable"
+            )
+        visited: set[str] = set()
+        while current.envelope.execution_class is ExecutionClass.MANAGED_CHILD:
+            execution_id = str(current.envelope.execution_id)
+            if execution_id in visited or len(visited) >= 64:
+                raise ManagedChildPolicyError(
+                    "managed child parent lineage is cyclic or too deep"
+                )
+            visited.add(execution_id)
+            ancestor_id = current.envelope.parent_execution_id
+            if ancestor_id is None:
+                raise ManagedChildPolicyError(
+                    "managed child parent lineage is incomplete"
+                )
+            current = self._repository.query(ancestor_id)
+            if current is None:
+                raise ManagedChildPolicyError(
+                    "managed child parent execution is unavailable"
+                )
+        if current.envelope.execution_class is not ExecutionClass.MANAGED_ROOT:
+            raise ManagedChildPolicyError(
+                "managed child parent lineage must terminate at a managed root"
+            )
+
     def admit(
         self,
         parent_execution_id: str,
@@ -121,6 +150,7 @@ class ManagedChildCoordinator:
         child = ChildInvocationId(child_invocation_id)
         if type(payload) is not bytes:
             raise TypeError("payload must be exact bytes")
+        self._validate_parent_lineage(str(parent))
         execution_id = ExecutionId(_digest_id("child", str(parent), str(child)))
         attempt_id = ExecutionAttemptId(
             _digest_id("attempt", str(parent), str(child), str(self._process_epoch.value))
@@ -373,7 +403,9 @@ def create_managed_child_agent(
             raise ManagedChildPolicyError("parent execution identity conflicts")
         parent_execution_id = str(inherited_parent)
     if parent_execution_id is None:
-        parent_execution_id = _digest_id("legacy-parent", owner_session_id)
+        raise ManagedChildPolicyError(
+            "managed child requires a durable parent execution identity"
+        )
 
     sync_db = getattr(ledger_db, "_db", ledger_db)
     owned_db = None

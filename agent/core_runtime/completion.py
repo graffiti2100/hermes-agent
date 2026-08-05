@@ -36,6 +36,10 @@ class CompletionEnqueueDenied(CompletionBridgeError):
     """The shared completion rail rejected an envelope or identity collision."""
 
 
+class OrphanManagedChildCompletion(CompletionBridgeError):
+    """A durable terminal child has no durable parent to receive its outcome."""
+
+
 def _terminal_key_value(envelope: ExecutionAdmissionEnvelope) -> dict[str, str]:
     if envelope.execution_class is ExecutionClass.MANAGED_CHILD:
         if envelope.parent_execution_id is None or envelope.child_invocation_id is None:
@@ -119,7 +123,9 @@ class CoreCompletionBridge:
                 raise CompletionBridgeError("managed child is missing parent execution identity")
             parent = self._repository.query(parent_id)
             if parent is None:
-                raise CompletionBridgeError("managed child parent execution is unavailable")
+                raise OrphanManagedChildCompletion(
+                    "managed child parent execution is unavailable"
+                )
             current = parent
         if current.envelope.execution_class is not ExecutionClass.MANAGED_ROOT:
             raise CompletionBridgeError("managed child lineage does not terminate at a managed root")
@@ -129,10 +135,26 @@ class CoreCompletionBridge:
         self, projection: ExecutionProjection
     ) -> tuple[str, str, str, str, str]:
         execution_class = projection.envelope.execution_class
-        if execution_class in {
-            ExecutionClass.MANAGED_ROOT,
-            ExecutionClass.MANAGED_CHILD,
-        }:
+        if execution_class is ExecutionClass.MANAGED_CHILD:
+            try:
+                root = self._root_projection(projection)
+            except OrphanManagedChildCompletion:
+                logger.error(
+                    "Quarantining orphan managed-child completion as local-only: %s",
+                    projection.envelope.execution_id,
+                )
+                return ("system", "local_only", "", "", "")
+            thread_key = root.envelope.thread_key
+            if thread_key is None:
+                raise CompletionBridgeError("managed root has no durable thread key")
+            return (
+                "session",
+                "session_inbox",
+                str(thread_key),
+                self._origin_generation(root),
+                str(projection.envelope.request_id),
+            )
+        if execution_class is ExecutionClass.MANAGED_ROOT:
             root = self._root_projection(projection)
             thread_key = root.envelope.thread_key
             if thread_key is None:

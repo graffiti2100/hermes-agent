@@ -277,6 +277,36 @@ def test_startup_reconcile_recovers_after_terminal_commit_before_enqueue(complet
     assert repository.list_terminal_without_completion() == []
 
 
+def test_startup_reconcile_quarantines_orphan_child_as_local_only(completion_stack):
+    _db, repository, manager = completion_stack
+    orphan = _envelope(
+        "orphan-child-1",
+        execution_class=ExecutionClass.MANAGED_CHILD,
+        parent_execution_id="missing-parent-1",
+        child_invocation_id="child-call-orphan-1",
+    )
+    _admit(repository, orphan)
+    _finish(repository, orphan, summary="historical orphan result")
+    healthy = _envelope("healthy-root-after-orphan")
+    _admit(repository, healthy)
+    _finish(repository, healthy, summary="healthy result")
+
+    recovered = CoreCompletionBridge(repository, manager).reconcile_startup()
+
+    assert recovered == [
+        deterministic_completion_event_id(orphan, terminal_revision=1),
+        deterministic_completion_event_id(healthy, terminal_revision=1),
+    ]
+    completion = manager.get(recovered[0]).envelope
+    assert completion.owner_scope == "system"
+    assert completion.delivery_mode == "local_only"
+    assert completion.origin_session_id == ""
+    assert completion.origin_session_generation == ""
+    assert repository.query(orphan.execution_id).outcome.summary == "historical orphan result"
+    assert manager.get(recovered[1]).envelope.delivery_mode == "session_inbox"
+    assert repository.list_terminal_without_completion() == []
+
+
 def test_startup_reconcile_recovers_after_enqueue_before_marker(completion_stack):
     _db, repository, manager = completion_stack
     envelope = _envelope("root-1")
