@@ -1,9 +1,10 @@
 """Unit tests for AIAgent pre/post-LLM-call guardrails.
 
-Covers three static methods on AIAgent (inspired by PR #1321 — @alireza78a):
+Covers provider-facing AIAgent guardrails (inspired by PR #1321 — @alireza78a):
   - _sanitize_api_messages()    — Phase 1: orphaned tool pair repair
   - _cap_delegate_task_calls()  — Phase 2a: subagent concurrency limit
   - _deduplicate_tool_calls()   — Phase 2b: identical call deduplication
+  - _project_exact_duplicate_tool_results() — provider-only history projection
 """
 
 import types
@@ -32,6 +33,13 @@ def tool_result(call_id: str, content: str = "ok") -> dict:
 def assistant_dict_call(call_id: str, name: str = "terminal") -> dict:
     """Dict-style tool_call (as stored in message history)."""
     return {"id": call_id, "function": {"name": name, "arguments": "{}"}}
+
+
+def paired_tool_messages(call_id: str, content: str, name: str = "terminal") -> list[dict]:
+    return [
+        {"role": "assistant", "tool_calls": [assistant_dict_call(call_id, name)]},
+        tool_result(call_id, content),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +139,148 @@ class TestSanitizeApiMessages:
         tool_msgs = [m for m in out if m["role"] == "tool"]
         assert len(tool_msgs) == 1
         assert tool_msgs[0]["tool_call_id"] == "c_valid"
+
+
+# ---------------------------------------------------------------------------
+# Provider-only exact duplicate tool-result projection
+# ---------------------------------------------------------------------------
+
+class TestProjectExactDuplicateToolResults:
+
+    def test_keeps_first_full_result_and_replaces_later_exact_duplicate(self):
+        payload = "same large output\n" * 40
+        messages = [
+            *paired_tool_messages("old", payload, "read_file"),
+            *paired_tool_messages("new", payload, "read_file"),
+        ]
+
+        projected, stats = AIAgent._project_exact_duplicate_tool_results(messages)
+
+        tool_messages = [m for m in projected if m.get("role") == "tool"]
+        assert tool_messages[0]["content"] == payload
+        assert tool_messages[1]["content"] != payload
+        assert "exact duplicate" in tool_messages[1]["content"].lower()
+        assert "old" in tool_messages[1]["content"]
+        assert stats == {
+            "duplicate_count": 1,
+            "original_chars": len(payload),
+            "projected_chars": len(tool_messages[1]["content"]),
+            "saved_chars": len(payload) - len(tool_messages[1]["content"]),
+        }
+
+    def test_three_duplicates_all_reference_first_full_result(self):
+        payload = "x" * 500
+        messages = [
+            *paired_tool_messages("one", payload, "skill_view"),
+            *paired_tool_messages("two", payload, "skill_view"),
+            *paired_tool_messages("three", payload, "skill_view"),
+        ]
+
+        projected, stats = AIAgent._project_exact_duplicate_tool_results(messages)
+
+        results = [m for m in projected if m.get("role") == "tool"]
+        assert results[0]["content"] == payload
+        assert all("one" in m["content"] for m in results[1:])
+        assert stats["duplicate_count"] == 2
+
+    def test_appending_duplicate_does_not_rewrite_existing_prefix(self):
+        payload = "cache-stable output" * 30
+        first_pair = paired_tool_messages("first", payload, "read_file")
+        before, _ = AIAgent._project_exact_duplicate_tool_results(first_pair)
+        after, _ = AIAgent._project_exact_duplicate_tool_results([
+            *first_pair,
+            *paired_tool_messages("second", payload, "read_file"),
+        ])
+
+        assert after[:len(before)] == before
+        assert after[-1]["content"] != payload
+        assert "first" in after[-1]["content"]
+
+        after_third, _ = AIAgent._project_exact_duplicate_tool_results([
+            *first_pair,
+            *paired_tool_messages("second", payload, "read_file"),
+            *paired_tool_messages("third", payload, "read_file"),
+        ])
+        assert after_third[:len(after)] == after
+        assert "first" in after_third[-1]["content"]
+
+    def test_does_not_mutate_durable_message_objects(self):
+        payload = "unchanged durable output" * 20
+        messages = [
+            *paired_tool_messages("old", payload),
+            *paired_tool_messages("new", payload),
+        ]
+        original_contents = [m.get("content") for m in messages]
+
+        AIAgent._project_exact_duplicate_tool_results(messages)
+
+        assert [m.get("content") for m in messages] == original_contents
+
+    def test_unique_and_near_duplicate_results_are_unchanged(self):
+        first = "same-looking output" * 20
+        second = first + "\n"
+        messages = [
+            *paired_tool_messages("one", first, "read_file"),
+            *paired_tool_messages("two", second, "read_file"),
+        ]
+
+        projected, stats = AIAgent._project_exact_duplicate_tool_results(messages)
+
+        assert projected == messages
+        assert stats["duplicate_count"] == 0
+
+    def test_same_content_from_different_tools_is_not_collapsed(self):
+        payload = "shared content" * 30
+        messages = [
+            *paired_tool_messages("one", payload, "read_file"),
+            *paired_tool_messages("two", payload, "terminal"),
+        ]
+
+        projected, stats = AIAgent._project_exact_duplicate_tool_results(messages)
+
+        assert projected == messages
+        assert stats["duplicate_count"] == 0
+
+    def test_short_duplicates_are_kept_when_receipt_would_not_save_context(self):
+        messages = [
+            *paired_tool_messages("one", "ok", "terminal"),
+            *paired_tool_messages("two", "ok", "terminal"),
+        ]
+
+        projected, stats = AIAgent._project_exact_duplicate_tool_results(messages)
+
+        assert projected == messages
+        assert stats["duplicate_count"] == 0
+
+    def test_duplicate_call_ids_fail_open(self):
+        payload = "duplicate call id output" * 20
+        messages = [
+            *paired_tool_messages("same-id", payload, "terminal"),
+            *paired_tool_messages("same-id", payload, "terminal"),
+        ]
+
+        projected, stats = AIAgent._project_exact_duplicate_tool_results(messages)
+
+        assert projected == messages
+        assert stats["duplicate_count"] == 0
+
+    def test_unknown_tool_and_multimodal_results_fail_open(self):
+        payload = "unknown but repeated" * 30
+        messages = [
+            tool_result("missing-one", payload),
+            tool_result("missing-two", payload),
+            {"role": "tool", "tool_call_id": "image-one", "content": [
+                {"type": "text", "text": "same"},
+            ]},
+            {"role": "tool", "tool_call_id": "image-two", "content": [
+                {"type": "text", "text": "same"},
+            ]},
+        ]
+
+        projected, stats = AIAgent._project_exact_duplicate_tool_results(messages)
+
+        assert projected == messages
+        assert stats["duplicate_count"] == 0
 
 
 # ---------------------------------------------------------------------------

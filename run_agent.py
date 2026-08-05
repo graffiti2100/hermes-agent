@@ -3692,6 +3692,14 @@ class AIAgent:
         return sanitize_api_messages(messages)
 
     @staticmethod
+    def _project_exact_duplicate_tool_results(
+        messages: List[Dict[str, Any]],
+    ) -> tuple[List[Dict[str, Any]], Dict[str, int]]:
+        """Forwarder for provider-only exact duplicate result projection."""
+        from agent.agent_runtime_helpers import project_exact_duplicate_tool_results
+        return project_exact_duplicate_tool_results(messages)
+
+    @staticmethod
     def _is_thinking_only_assistant(
         msg: Dict[str, Any],
         *,

@@ -23,6 +23,7 @@ Methods covered:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -2368,6 +2369,119 @@ def repair_tool_call(agent, tool_name: str) -> str | None:
 
 
 
+def project_exact_duplicate_tool_results(
+    messages: List[Dict[str, Any]],
+    *,
+    min_content_chars: int = 200,
+) -> tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Shorten later exact duplicate tool results in a provider-only copy.
+
+    The durable transcript is never mutated. Only string results from the same
+    known tool are candidates, and the first exact copy remains complete. Each
+    later copy stays paired with its original tool call and becomes a compact
+    receipt pointing at that prefix-stable canonical call. Unknown tools,
+    multimodal content, near-duplicates, and results too small to benefit fail
+    open.
+    """
+    stats = {
+        "duplicate_count": 0,
+        "original_chars": 0,
+        "projected_chars": 0,
+        "saved_chars": 0,
+    }
+    if not messages:
+        return list(messages), stats
+
+    call_names: Dict[str, str] = {}
+    call_counts: Dict[str, int] = {}
+    result_counts: Dict[str, int] = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "tool":
+            result_call_id = str(message.get("tool_call_id") or "").strip()
+            if result_call_id:
+                result_counts[result_call_id] = result_counts.get(result_call_id, 0) + 1
+            continue
+        if message.get("role") != "assistant":
+            continue
+        for tool_call in message.get("tool_calls") or []:
+            try:
+                if isinstance(tool_call, dict):
+                    call_id = str(
+                        tool_call.get("id") or tool_call.get("call_id") or ""
+                    ).strip()
+                    function = tool_call.get("function")
+                    tool_name = (
+                        str(function.get("name") or "").strip()
+                        if isinstance(function, dict)
+                        else ""
+                    )
+                else:
+                    call_id = str(
+                        getattr(tool_call, "id", None)
+                        or getattr(tool_call, "call_id", None)
+                        or ""
+                    ).strip()
+                    function = getattr(tool_call, "function", None)
+                    tool_name = str(getattr(function, "name", "") or "").strip()
+            except Exception:
+                continue
+            if call_id:
+                call_counts[call_id] = call_counts.get(call_id, 0) + 1
+            if call_id and tool_name:
+                call_names[call_id] = tool_name
+
+    projected = list(messages)
+    canonical_by_key: Dict[tuple[str, str, int], tuple[str, str]] = {}
+
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or len(content) < min_content_chars:
+            continue
+        call_id = str(message.get("tool_call_id") or "").strip()
+        tool_name = call_names.get(call_id, "")
+        if (
+            not call_id
+            or not tool_name
+            or call_counts.get(call_id) != 1
+            or result_counts.get(call_id) != 1
+        ):
+            continue
+        try:
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        except (UnicodeEncodeError, ValueError):
+            continue
+        key = (tool_name, digest, len(content))
+        canonical = canonical_by_key.get(key)
+        if canonical is None:
+            canonical_by_key[key] = (call_id, content)
+            continue
+
+        canonical_call_id, canonical_content = canonical
+        if canonical_content != content:
+            # SHA-256 collision or another impossible-looking mismatch: retain
+            # both full results rather than weakening the exact-match contract.
+            continue
+
+        receipt = (
+            "[Exact duplicate tool output; "
+            f"tool={tool_name}; same_as_call_id={canonical_call_id}; "
+            f"sha256={digest[:16]}; chars={len(content)}]"
+        )
+        if len(receipt) >= len(content):
+            continue
+        projected[index] = {**message, "content": receipt}
+        stats["duplicate_count"] += 1
+        stats["original_chars"] += len(content)
+        stats["projected_chars"] += len(receipt)
+        stats["saved_chars"] += len(content) - len(receipt)
+
+    return projected, stats
+
+
 def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Fix orphaned tool_call / tool_result pairs before every LLM call.
 
@@ -3143,6 +3257,7 @@ __all__ = [
     "invoke_tool",
     "repair_tool_call",
     "sanitize_api_messages",
+    "project_exact_duplicate_tool_results",
     "looks_like_codex_intermediate_ack",
     "copy_reasoning_content_for_api",
     "cleanup_dead_connections",

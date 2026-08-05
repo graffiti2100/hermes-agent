@@ -913,6 +913,28 @@ def run_conversation(
             for idx, pfm in enumerate(agent.prefill_messages):
                 api_messages.insert(sys_offset + idx, pfm.copy())
 
+        # Provider-only projection: keep the first full copy of a long exact
+        # duplicate tool result and replace later copies with compact receipts.
+        # Run before cache-control can wrap text in provider-specific blocks.
+        # This never mutates ``messages`` or SessionDB and fails open.
+        try:
+            api_messages, _duplicate_projection = (
+                agent._project_exact_duplicate_tool_results(api_messages)
+            )
+            if _duplicate_projection["duplicate_count"]:
+                logger.info(
+                    "Exact duplicate tool-result projection: duplicates=%d "
+                    "saved_chars=%d session=%s",
+                    _duplicate_projection["duplicate_count"],
+                    _duplicate_projection["saved_chars"],
+                    agent.session_id or "-",
+                )
+        except Exception:
+            logger.debug(
+                "Exact duplicate tool-result projection failed open",
+                exc_info=True,
+            )
+
         # Apply Anthropic prompt caching for Claude models on native
         # Anthropic, OpenRouter, and third-party Anthropic-compatible
         # gateways. Auto-detected: if ``_use_prompt_caching`` is set,
