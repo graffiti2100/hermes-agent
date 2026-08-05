@@ -204,6 +204,7 @@ def _expected_values(expected: DomainState) -> tuple[object, ...]:
         expected.owner_instance_id,
         expected.runtime_epoch,
         expected.owner_revision,
+        expected.promotion_blocker_count,
         expected.revision,
     )
 
@@ -211,7 +212,8 @@ def _expected_values(expected: DomainState) -> tuple[object, ...]:
 _EXPECTED_SQL = """
  runtime_domain_id=? AND mode=? AND transition_phase=?
  AND adoption_generation=? AND contract_digest=? AND registry_digest=?
- AND owner_instance_id IS ? AND runtime_epoch=? AND owner_revision=? AND revision=?
+ AND owner_instance_id IS ? AND runtime_epoch=? AND owner_revision=?
+ AND promotion_blocker_count=? AND revision=?
 """
 
 
@@ -548,6 +550,7 @@ class AdoptionCoordinator:
         if binding.mode is not AdoptionMode.CORE_SHADOW or binding.transition_phase is not TransitionPhase.STABLE:
             raise AdoptionConflict("freeze requires CORE_SHADOW/stable")
         target = binding.adoption_generation + 1
+        required_ack_count = sum(1 for creator in creators if creator.required_ack)
 
         def write(conn):
             now = conn.execute(
@@ -556,8 +559,15 @@ class AdoptionCoordinator:
             changed = conn.execute(
                 "UPDATE core_adoption_domains SET transition_phase='freezing', "
                 "adoption_generation=?, legacy_source_generation=?, legacy_capture_digest=NULL, "
-                "revision=revision+1, updated_at=? WHERE " + _EXPECTED_SQL,
-                (target, binding.adoption_generation, now, *_expected_values(binding)),
+                "promotion_blocker_count=?, revision=revision+1, updated_at=? WHERE "
+                + _EXPECTED_SQL,
+                (
+                    target,
+                    binding.adoption_generation,
+                    required_ack_count,
+                    now,
+                    *_expected_values(binding),
+                ),
             ).rowcount
             if changed != 1:
                 raise AdoptionConflict("freeze CAS lost")
@@ -781,7 +791,8 @@ class AdoptionCoordinator:
             ).fetchone()[0]
             changed = conn.execute(
                 "UPDATE core_adoption_domains SET transition_phase='draining', "
-                "legacy_capture_digest=?, revision=revision+1, updated_at=? WHERE " + _EXPECTED_SQL,
+                "legacy_capture_digest=?, promotion_blocker_count=0, "
+                "revision=revision+1, updated_at=? WHERE " + _EXPECTED_SQL,
                 (capture_digest, now, *_expected_values(binding)),
             ).rowcount
             if changed != 1:
@@ -819,7 +830,8 @@ class AdoptionCoordinator:
             changed = conn.execute(
                 "UPDATE core_adoption_domains SET transition_phase='stable', "
                 "legacy_source_generation=NULL, legacy_capture_digest=NULL, "
-                "revision=revision+1, updated_at=? WHERE " + _EXPECTED_SQL,
+                "promotion_blocker_count=0, revision=revision+1, updated_at=? WHERE "
+                + _EXPECTED_SQL,
                 (now, *_expected_values(binding)),
             ).rowcount
             if changed != 1:

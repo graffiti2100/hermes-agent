@@ -7255,9 +7255,43 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # engages drain on the first tick.
         asyncio.create_task(self._drain_control_watcher())
 
+        # Keep the generation-fenced managed-root owner lease live while Core
+        # is authoritative. Outside CORE_AUTHORITY this watcher is a read-only
+        # no-op. Any lease conflict fails closed by draining and stopping this
+        # Gateway so the supervisor can recover through the fenced startup path.
+        _core_lease_task = asyncio.create_task(
+            self._managed_root_owner_lease_watcher()
+        )
+        self._background_tasks.add(_core_lease_task)
+        _core_lease_task.add_done_callback(self._background_tasks.discard)
+
         logger.info("Press Ctrl+C to stop")
         
         return True
+
+    async def _managed_root_owner_lease_watcher(
+        self, interval: float = 10.0
+    ) -> None:
+        while self._running and not self._shutdown_event.is_set():
+            await asyncio.sleep(interval)
+            if not self._running or self._shutdown_event.is_set():
+                return
+            sync_db = getattr(self._session_db, "_db", self._session_db)
+            if sync_db is None:
+                continue
+            try:
+                from agent.core_runtime.managed_root import renew_managed_root_owner
+
+                renew_managed_root_owner(sync_db)
+            except Exception as exc:
+                logger.error(
+                    "Managed-root owner lease renewal failed; stopping Gateway "
+                    "fail-closed: %s",
+                    exc,
+                )
+                self._external_drain_active = True
+                asyncio.create_task(self.stop())
+                return
 
     async def _handoff_watcher(self, interval: float = 2.0) -> None:
         """Background task that processes pending CLI→gateway session handoffs.
@@ -8135,6 +8169,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             self._pending_approvals.clear()
             if hasattr(self, '_busy_ack_ts'):
                 self._busy_ack_ts.clear()
+
+            # Active turns are drained, adapters are disconnected, and
+            # background admission paths are cancelled, while SessionDB is
+            # still open. A frozen shadow creator can now attest its own empty
+            # legacy-drain set. During normal authority shutdown, release this
+            # process's owner lease for immediate fenced supervisor takeover.
+            _core_db = getattr(self._session_db, "_db", self._session_db)
+            if _core_db is not None:
+                try:
+                    from agent.core_runtime.managed_root import (
+                        ack_managed_root_creator_shutdown,
+                    )
+
+                    if ack_managed_root_creator_shutdown(_core_db):
+                        logger.info("Managed-root gateway creator freeze ACK recorded")
+                except Exception as _e:
+                    logger.error("Managed-root creator shutdown ACK failed: %s", _e)
+                try:
+                    from agent.core_runtime.managed_root import (
+                        release_managed_root_owner,
+                    )
+
+                    if release_managed_root_owner(_core_db):
+                        logger.info("Managed-root authority owner lease released")
+                except Exception as _e:
+                    logger.error("Managed-root owner release failed: %s", _e)
             self._shutdown_event.set()
 
             # Global cleanup: kill any remaining tool subprocesses not tied

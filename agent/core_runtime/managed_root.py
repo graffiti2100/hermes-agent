@@ -747,6 +747,121 @@ def prepare_managed_root_startup(
     return recovered
 
 
+def renew_managed_root_owner(
+    ledger_db: SessionDB,
+    *,
+    candidate_owner_instance_id: str = _PROCESS_INSTANCE_ID,
+) -> bool:
+    """Renew this Gateway process's authority lease, or no-op outside authority."""
+    sync_db = getattr(ledger_db, "_db", ledger_db)
+    if type(sync_db) is not SessionDB:
+        raise TypeError("ledger_db must resolve to an exact SessionDB")
+    adoption = AdoptionCoordinator(CoreExecutionRepository(sync_db))
+    try:
+        state = adoption.get_domain(str(RUNTIME_DOMAIN))
+    except AdoptionConflict:
+        return False
+    if state.mode is not AdoptionMode.CORE_AUTHORITY:
+        return False
+    if (
+        state.transition_phase is not TransitionPhase.STABLE
+        or state.owner_instance_id != candidate_owner_instance_id
+    ):
+        raise ManagedRootPolicyError("managed-root authority lease is not owned by this Gateway")
+    adoption.renew_owner(state)
+    return True
+
+
+def release_managed_root_owner(
+    ledger_db: SessionDB,
+    *,
+    candidate_owner_instance_id: str = _PROCESS_INSTANCE_ID,
+) -> bool:
+    """Release this Gateway process's authority lease after ingress is closed."""
+    sync_db = getattr(ledger_db, "_db", ledger_db)
+    if type(sync_db) is not SessionDB:
+        raise TypeError("ledger_db must resolve to an exact SessionDB")
+    adoption = AdoptionCoordinator(CoreExecutionRepository(sync_db))
+    try:
+        state = adoption.get_domain(str(RUNTIME_DOMAIN))
+    except AdoptionConflict:
+        return False
+    if state.mode is not AdoptionMode.CORE_AUTHORITY:
+        return False
+    if state.owner_instance_id != candidate_owner_instance_id:
+        raise ManagedRootPolicyError("managed-root authority release owner mismatch")
+    adoption.release_owner(state)
+    return True
+
+
+def ack_managed_root_creator_shutdown(
+    ledger_db: SessionDB,
+    *,
+    creator_instance_id: str = _PROCESS_INSTANCE_ID,
+) -> bool:
+    """ACK a frozen gateway creator only after all shadow runs are terminal.
+
+    The Gateway calls this at its shutdown boundary after active turns drain and
+    adapters disconnect.  The empty drain set is therefore an assertion made by
+    the creator process itself, not by an offline promotion script.
+    """
+    sync_db = getattr(ledger_db, "_db", ledger_db)
+    if type(sync_db) is not SessionDB:
+        raise TypeError("ledger_db must resolve to an exact SessionDB")
+    adoption = AdoptionCoordinator(CoreExecutionRepository(sync_db))
+    try:
+        state = adoption.get_domain(str(RUNTIME_DOMAIN))
+    except AdoptionConflict:
+        return False
+    if (
+        state.mode is not AdoptionMode.CORE_SHADOW
+        or state.transition_phase is not TransitionPhase.FREEZING
+    ):
+        return False
+    creator_id = "creator.gateway_messaging"
+    with sync_db._lock:
+        creator = sync_db._conn.execute(
+            "SELECT required_ack FROM core_adoption_creators "
+            "WHERE runtime_domain_id=? AND adoption_generation=? AND creator_id=?",
+            (str(RUNTIME_DOMAIN), state.adoption_generation, creator_id),
+        ).fetchone()
+        if creator is None or not bool(creator["required_ack"]):
+            return False
+        existing = sync_db._conn.execute(
+            "SELECT 1 FROM core_adoption_fence_acks WHERE runtime_domain_id=? "
+            "AND target_adoption_generation=? AND creator_id=?",
+            (str(RUNTIME_DOMAIN), state.adoption_generation, creator_id),
+        ).fetchone()
+        if existing is not None:
+            return True
+        nonterminal = int(
+            sync_db._conn.execute(
+                "SELECT COUNT(*) FROM core_shadow_executions "
+                "WHERE runtime_domain_id=? AND shadow_state!='terminal'",
+                (str(RUNTIME_DOMAIN),),
+            ).fetchone()[0]
+        )
+        admission_serial = int(
+            sync_db._conn.execute(
+                "SELECT COUNT(*) FROM core_shadow_executions WHERE runtime_domain_id=?",
+                (str(RUNTIME_DOMAIN),),
+            ).fetchone()[0]
+        )
+    if nonterminal:
+        raise ManagedRootPolicyError("cannot ACK creator with nonterminal shadow runs")
+    adoption.ack_creator(
+        state,
+        creator_id=creator_id,
+        creator_instance_id=creator_instance_id,
+        creator_fence=(
+            f"{creator_instance_id}:generation-{state.adoption_generation}:shutdown"
+        ),
+        last_legacy_admission_serial=admission_serial,
+        drains=(),
+    )
+    return True
+
+
 def registered_managed_root_creators() -> tuple[str, ...]:
     return tuple(sorted(_CREATORS))
 
@@ -758,8 +873,11 @@ __all__ = (
     "ManagedRootPolicyError",
     "ManagedRootRun",
     "RUNTIME_DOMAIN",
+    "ack_managed_root_creator_shutdown",
     "create_managed_root_agent",
+    "release_managed_root_owner",
     "registered_managed_root_creators",
     "prepare_managed_root_startup",
+    "renew_managed_root_owner",
     "validate_managed_root_agent",
 )

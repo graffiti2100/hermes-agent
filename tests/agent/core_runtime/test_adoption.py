@@ -92,6 +92,7 @@ def test_freeze_ack_capture_promote_is_generation_fenced_and_complete(coordinato
     assert frozen.mode is AdoptionMode.CORE_SHADOW
     assert frozen.transition_phase is TransitionPhase.FREEZING
     assert frozen.adoption_generation == 2
+    assert frozen.promotion_blocker_count == 1
 
     with pytest.raises(AdoptionConflict):
         adoption.capture_complete(frozen)
@@ -131,6 +132,7 @@ def test_freeze_ack_capture_promote_is_generation_fenced_and_complete(coordinato
     captured = adoption.capture_complete(frozen)
     assert captured.transition_phase is TransitionPhase.DRAINING
     assert captured.legacy_capture_digest is not None
+    assert captured.promotion_blocker_count == 0
     promoted = adoption.promote(captured)
     assert promoted.mode is AdoptionMode.CORE_AUTHORITY
     assert promoted.transition_phase is TransitionPhase.STABLE

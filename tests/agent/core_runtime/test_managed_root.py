@@ -313,3 +313,87 @@ def test_startup_takeover_is_generation_fenced_and_reconciles_old_epoch(stack):
     assert new_binding.owner_revision > old_binding.owner_revision
     assert recovered == [run.execution_id]
     assert repository.query(run.execution_id).terminal_state is TerminalState.INTERRUPTED
+
+
+def test_gateway_owner_renewal_and_clean_release_are_process_fenced(stack):
+    from agent.core_runtime.managed_root import (
+        RUNTIME_DOMAIN,
+        prepare_managed_root_startup,
+        release_managed_root_owner,
+        renew_managed_root_owner,
+    )
+
+    db, repository, _manager = stack
+    AdoptionCoordinator(repository).initialize_domain(
+        str(RUNTIME_DOMAIN),
+        mode=AdoptionMode.CORE_AUTHORITY,
+        contract_digest=CONTRACT,
+        registry_digest=REGISTRY,
+    )
+    assert prepare_managed_root_startup(
+        db, candidate_owner_instance_id="gateway-live"
+    ) == []
+    before = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
+
+    assert renew_managed_root_owner(
+        db, candidate_owner_instance_id="gateway-live"
+    ) is True
+    renewed = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
+    assert renewed.runtime_epoch == before.runtime_epoch
+    assert renewed.owner_revision == before.owner_revision + 1
+
+    assert release_managed_root_owner(
+        db, candidate_owner_instance_id="gateway-live"
+    ) is True
+    released = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
+    assert released.owner_instance_id is None
+    assert released.owner_lease_expires_at is None
+
+
+def test_gateway_shutdown_records_creator_ack_after_shadow_drain(stack):
+    from agent.core_runtime.adoption import CreatorManifestRow, TransitionPhase
+    from agent.core_runtime.managed_root import (
+        RUNTIME_DOMAIN,
+        ack_managed_root_creator_shutdown,
+    )
+
+    db, repository, _manager = stack
+    adoption = AdoptionCoordinator(repository)
+    initial = adoption.initialize_domain(
+        str(RUNTIME_DOMAIN),
+        mode=AdoptionMode.CORE_SHADOW,
+        contract_digest=CONTRACT,
+        registry_digest=REGISTRY,
+    )
+    owner = adoption.acquire_owner(
+        str(RUNTIME_DOMAIN),
+        candidate_owner_instance_id="operator",
+        reason=AcquisitionReason.BOOTSTRAP,
+        expected=initial,
+    )
+    frozen = adoption.freeze(
+        owner,
+        creators=(
+            CreatorManifestRow(
+                "creator.gateway_messaging",
+                "gateway",
+                True,
+                "gateway/run.py:create_managed_root_agent",
+            ),
+        ),
+    )
+
+    assert ack_managed_root_creator_shutdown(
+        db, creator_instance_id="gateway-live"
+    ) is True
+    assert ack_managed_root_creator_shutdown(
+        db, creator_instance_id="gateway-live"
+    ) is True
+    assert db._conn.execute(
+        "SELECT COUNT(*) FROM core_adoption_fence_acks WHERE runtime_domain_id=?",
+        (str(RUNTIME_DOMAIN),),
+    ).fetchone()[0] == 1
+
+    captured = adoption.capture_complete(frozen)
+    assert captured.transition_phase is TransitionPhase.DRAINING
+    assert captured.promotion_blocker_count == 0
