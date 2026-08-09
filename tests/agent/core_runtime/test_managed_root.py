@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import time
 import pytest
 
@@ -517,6 +518,56 @@ def test_gateway_owner_renewal_and_clean_release_are_process_fenced(
     released = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
     assert released.owner_instance_id is None
     assert released.owner_lease_expires_at is None
+
+
+def test_session_writer_and_gateway_owner_renewer_share_state_db(tmp_path):
+    """Desktop/TUI-style writes and lease renewals remain compatible."""
+    from agent.core_runtime.managed_root import (
+        RUNTIME_DOMAIN,
+        prepare_managed_root_startup,
+        renew_managed_root_owner,
+    )
+
+    db_path = tmp_path / "state.db"
+    owner_db = SessionDB(db_path)
+    repository = CoreExecutionRepository(owner_db)
+    AdoptionCoordinator(repository).initialize_domain(
+        str(RUNTIME_DOMAIN),
+        mode=AdoptionMode.CORE_AUTHORITY,
+        contract_digest=CONTRACT,
+        registry_digest=REGISTRY,
+    )
+    assert prepare_managed_root_startup(
+        owner_db, candidate_owner_instance_id="gateway-live"
+    ) == []
+    before = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
+
+    def write_session_metadata():
+        writer_db = SessionDB(db_path)
+        try:
+            for index in range(40):
+                writer_db.set_meta(f"desktop-writer-{index}", str(index))
+        finally:
+            writer_db.close()
+
+    def renew_gateway_owner():
+        for _ in range(20):
+            assert renew_managed_root_owner(
+                owner_db, candidate_owner_instance_id="gateway-live"
+            ) is True
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writer = executor.submit(write_session_metadata)
+            renewer = executor.submit(renew_gateway_owner)
+            writer.result()
+            renewer.result()
+
+        after = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
+        assert after.owner_revision == before.owner_revision + 20
+        assert owner_db.get_meta("desktop-writer-39") == "39"
+    finally:
+        owner_db.close()
 
 
 def test_gateway_owner_renewal_returns_false_only_outside_core_authority(stack):

@@ -3823,6 +3823,40 @@ class TestVacuum:
         db.vacuum()
 
 
+class TestAutomaticAggressiveMaintenanceExclusion:
+    @staticmethod
+    def _aggressive_statements(statements):
+        normalized = ["".join(statement.upper().split()) for statement in statements]
+        return [
+            statement
+            for statement in normalized
+            if "PRAGMAWAL_CHECKPOINT(TRUNCATE)" in statement
+            or "VALUES('OPTIMIZE')" in statement
+        ]
+
+    def test_ordinary_writes_do_not_checkpoint_or_optimize(self, db):
+        """Normal state mutations must not run heavyweight maintenance."""
+        statements = []
+        db._conn.set_trace_callback(statements.append)
+
+        db.create_session(session_id="s1", source="cli")
+        db.append_message(session_id="s1", role="user", content="hello")
+        for index in range(2000):
+            db.set_meta("maintenance-exclusion", str(index))
+        assert db.delete_session("s1") is True
+
+        assert self._aggressive_statements(statements) == []
+
+    def test_routine_close_does_not_truncate_wal(self, db):
+        """Closing a client connection must not coordinate global WAL layout."""
+        statements = []
+        db._conn.set_trace_callback(statements.append)
+
+        db.close()
+
+        assert self._aggressive_statements(statements) == []
+
+
 class TestOptimizeFts:
     def test_optimize_returns_index_count(self, db):
         """A fresh DB has both FTS indexes; optimize merges both."""
@@ -3879,41 +3913,6 @@ class TestOptimizeFts:
         assert db.optimize_fts() == 2
         # Search still works after repeated optimization.
         assert len(db.search_messages("repeat")) == 1
-
-    def test_write_path_optimizes_fts_on_cadence(self, db, monkeypatch):
-        """Writes periodically merge FTS segments so they never accumulate
-        into the tens-of-thousands that lengthen the write-lock hold and
-        starve competing writers ("database is locked")."""
-        db._OPTIMIZE_EVERY_N_WRITES = 5
-        calls = {"n": 0}
-        real_optimize = db.optimize_fts
-
-        def _counting_optimize():
-            calls["n"] += 1
-            return real_optimize()
-
-        monkeypatch.setattr(db, "optimize_fts", _counting_optimize)
-        # create_session is write #1; appends are #2.. -> #5 and #10 trigger.
-        db.create_session(session_id="s1", source="cli")
-        for i in range(9):
-            db.append_message(session_id="s1", role="user", content=f"needle {i}")
-        assert calls["n"] == 2
-        # The auto-merge is layout-only: search is unaffected.
-        assert len(db.search_messages("needle")) == 9
-
-    def test_write_path_optimize_failure_never_breaks_write(self, db, monkeypatch):
-        """A failing periodic optimize must not fail the surrounding write."""
-        db._OPTIMIZE_EVERY_N_WRITES = 2
-
-        def _boom():
-            raise sqlite3.OperationalError("simulated optimize failure")
-
-        monkeypatch.setattr(db, "optimize_fts", _boom)
-        db.create_session(session_id="s1", source="cli")  # write #1
-        # write #2 trips the cadence; the swallowed failure must not propagate.
-        db.append_message(session_id="s1", role="user", content="still persists")
-        assert len(db.get_messages("s1")) == 1
-
 
 class TestWriteContentionRetry:
     @staticmethod
