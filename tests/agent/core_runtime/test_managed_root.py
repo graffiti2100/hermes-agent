@@ -473,7 +473,9 @@ def test_startup_takeover_is_generation_fenced_and_reconciles_old_epoch(stack):
     assert repository.query(run.execution_id).terminal_state is TerminalState.INTERRUPTED
 
 
-def test_gateway_owner_renewal_and_clean_release_are_process_fenced(stack):
+def test_gateway_owner_renewal_and_clean_release_are_process_fenced(
+    stack, monkeypatch
+):
     from agent.core_runtime.managed_root import (
         RUNTIME_DOMAIN,
         prepare_managed_root_startup,
@@ -492,10 +494,19 @@ def test_gateway_owner_renewal_and_clean_release_are_process_fenced(stack):
         db, candidate_owner_instance_id="gateway-live"
     ) == []
     before = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
+    write_retry_limits = []
+    execute_write = db._execute_write
+
+    def capture_retry_limit(fn, *, max_retries=None):
+        write_retry_limits.append(max_retries)
+        return execute_write(fn, max_retries=max_retries)
+
+    monkeypatch.setattr(db, "_execute_write", capture_retry_limit)
 
     assert renew_managed_root_owner(
         db, candidate_owner_instance_id="gateway-live"
     ) is True
+    assert write_retry_limits == [3]
     renewed = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
     assert renewed.runtime_epoch == before.runtime_epoch
     assert renewed.owner_revision == before.owner_revision + 1
@@ -506,6 +517,33 @@ def test_gateway_owner_renewal_and_clean_release_are_process_fenced(stack):
     released = AdoptionCoordinator(repository).get_domain(str(RUNTIME_DOMAIN))
     assert released.owner_instance_id is None
     assert released.owner_lease_expires_at is None
+
+
+def test_gateway_owner_renewal_returns_false_only_outside_core_authority(stack):
+    from agent.core_runtime.managed_root import (
+        RUNTIME_DOMAIN,
+        renew_managed_root_owner,
+    )
+
+    db, repository, _manager = stack
+    AdoptionCoordinator(repository).initialize_domain(
+        str(RUNTIME_DOMAIN),
+        mode=AdoptionMode.CORE_SHADOW,
+        contract_digest=CONTRACT,
+        registry_digest=REGISTRY,
+    )
+
+    assert renew_managed_root_owner(db) is False
+
+
+def test_gateway_owner_renewal_missing_domain_is_a_conflict(stack):
+    from agent.core_runtime.adoption import AdoptionConflict
+    from agent.core_runtime.managed_root import renew_managed_root_owner
+
+    db, _repository, _manager = stack
+
+    with pytest.raises(AdoptionConflict, match="adoption domain not found"):
+        renew_managed_root_owner(db)
 
 
 def test_gateway_shutdown_records_creator_ack_after_shadow_drain(stack):

@@ -1014,10 +1014,7 @@ def renew_managed_root_owner(
     if type(sync_db) is not SessionDB:
         raise TypeError("ledger_db must resolve to an exact SessionDB")
     adoption = AdoptionCoordinator(CoreExecutionRepository(sync_db))
-    try:
-        state = adoption.get_domain(str(RUNTIME_DOMAIN))
-    except AdoptionConflict:
-        return False
+    state = adoption.get_domain(str(RUNTIME_DOMAIN))
     if state.mode is not AdoptionMode.CORE_AUTHORITY:
         return False
     if (

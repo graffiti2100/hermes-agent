@@ -3915,6 +3915,81 @@ class TestOptimizeFts:
         assert len(db.get_messages("s1")) == 1
 
 
+class TestWriteContentionRetry:
+    @staticmethod
+    def _operational_error(message: str, code: int) -> sqlite3.OperationalError:
+        exc = sqlite3.OperationalError(message)
+        exc.sqlite_errorcode = code
+        return exc
+
+    def test_contention_classifier_uses_primary_and_extended_result_codes(self):
+        from hermes_state import is_sqlite_contention_error
+
+        busy_recovery = sqlite3.SQLITE_BUSY | (1 << 8)
+        locked_shared_cache = sqlite3.SQLITE_LOCKED | (1 << 8)
+
+        assert is_sqlite_contention_error(
+            self._operational_error("busy", busy_recovery)
+        )
+        assert is_sqlite_contention_error(
+            self._operational_error("locked", locked_shared_cache)
+        )
+
+    def test_contention_classifier_rejects_message_only_match(self):
+        from hermes_state import is_sqlite_contention_error
+
+        assert not is_sqlite_contention_error(
+            self._operational_error("database is locked", sqlite3.SQLITE_IOERR)
+        )
+        assert not is_sqlite_contention_error(
+            sqlite3.OperationalError("database is busy")
+        )
+
+    def test_contention_classifier_accepts_real_sqlite_busy(self, tmp_path):
+        from hermes_state import is_sqlite_contention_error
+
+        db_path = tmp_path / "contention.db"
+        owner = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+        contender = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+        try:
+            owner.execute("CREATE TABLE lease_probe (id INTEGER PRIMARY KEY)")
+            owner.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                contender.execute("BEGIN IMMEDIATE")
+        finally:
+            owner.rollback()
+            contender.close()
+            owner.close()
+
+        assert is_sqlite_contention_error(caught.value)
+
+    def test_execute_write_honors_operation_retry_limit(self, db, monkeypatch):
+        attempts = 0
+        busy = self._operational_error("database is locked", sqlite3.SQLITE_BUSY)
+
+        class BusyConnection:
+            def execute(self, _statement):
+                nonlocal attempts
+                attempts += 1
+                raise busy
+
+        original_connection = db._conn
+        monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+        db._conn = BusyConnection()
+        try:
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                db._execute_write(lambda _conn: None, max_retries=3)
+        finally:
+            db._conn = original_connection
+
+        assert caught.value is busy
+        assert attempts == 3
+
+    def test_execute_write_rejects_invalid_retry_limit(self, db):
+        with pytest.raises(ValueError, match="positive integer"):
+            db._execute_write(lambda _conn: None, max_retries=0)
+
+
 class TestAutoMaintenance:
     def _make_old_ended(self, db, sid: str, days_old: int = 100):
         """Create a session that is ended and was started `days_old` days ago."""

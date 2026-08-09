@@ -26,6 +26,10 @@ class AdoptionMode(str, Enum):
     CORE_AUTHORITY = "CORE_AUTHORITY"
 
 
+OWNER_LEASE_SECONDS = 30
+OWNER_RENEWAL_WRITE_MAX_RETRIES = 3
+
+
 class TransitionPhase(str, Enum):
     STABLE = "stable"
     FREEZING = "freezing"
@@ -321,7 +325,7 @@ class AdoptionCoordinator:
                 raise AdoptionConflict("owner acquisition predicate failed")
             now, expiry = conn.execute(
                 "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
-                "strftime('%Y-%m-%dT%H:%M:%fZ','now','+30 seconds')"
+                f"strftime('%Y-%m-%dT%H:%M:%fZ','now','+{OWNER_LEASE_SECONDS} seconds')"
             ).fetchone()
             changed = conn.execute(
                 "UPDATE core_adoption_domains SET owner_instance_id=?, "
@@ -377,7 +381,7 @@ class AdoptionCoordinator:
         def write(conn):
             now, expiry = conn.execute(
                 "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now'), "
-                "strftime('%Y-%m-%dT%H:%M:%fZ','now','+30 seconds')"
+                f"strftime('%Y-%m-%dT%H:%M:%fZ','now','+{OWNER_LEASE_SECONDS} seconds')"
             ).fetchone()
             changed = conn.execute(
                 "UPDATE core_adoption_domains SET owner_lease_expires_at=?, "
@@ -394,7 +398,10 @@ class AdoptionCoordinator:
                 ).fetchone()
             )
 
-        result = self._db._execute_write(write)
+        result = self._db._execute_write(
+            write,
+            max_retries=OWNER_RENEWAL_WRITE_MAX_RETRIES,
+        )
         self._db.bind_core_authority(result)
         return result
 

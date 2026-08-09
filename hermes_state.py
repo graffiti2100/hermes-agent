@@ -129,6 +129,29 @@ SCHEMA_VERSION = 19
 # sanitizer/runtime behavior predictable under adversarial input.
 MAX_FTS5_QUERY_CHARS = 2_048
 
+_SQLITE_PRIMARY_RESULT_CODE_MASK = 0xFF
+_SQLITE_CONTENTION_PRIMARY_CODES = frozenset(
+    (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+)
+
+
+def is_sqlite_contention_error(exc: BaseException) -> bool:
+    """Return whether *exc* is an SQLite BUSY/LOCKED result.
+
+    Python exposes SQLite's extended result code on ``sqlite_errorcode``.
+    Masking it to the primary code classifies BUSY/LOCKED variants without
+    treating unrelated errors whose message happens to mention those words as
+    retryable contention.
+    """
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    error_code = getattr(exc, "sqlite_errorcode", None)
+    return (
+        type(error_code) is int
+        and error_code & _SQLITE_PRIMARY_RESULT_CODE_MASK
+        in _SQLITE_CONTENTION_PRIMARY_CODES
+    )
+
 # ---------------------------------------------------------------------------
 # WAL-compatibility fallback
 # ---------------------------------------------------------------------------
@@ -1848,7 +1871,12 @@ class SessionDB:
                 self._warn_fts5_unavailable(exc)
             return False
 
-    def _execute_write(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+    def _execute_write(
+        self,
+        fn: Callable[[sqlite3.Connection], T],
+        *,
+        max_retries: Optional[int] = None,
+    ) -> T:
         """Execute a write transaction with BEGIN IMMEDIATE and jitter retry.
 
         *fn* receives the connection and should perform INSERT/UPDATE/DELETE
@@ -1863,8 +1891,11 @@ class SessionDB:
 
         Returns whatever *fn* returns.
         """
+        retry_limit = self._WRITE_MAX_RETRIES if max_retries is None else max_retries
+        if type(retry_limit) is not int or retry_limit < 1:
+            raise ValueError("max_retries must be a positive integer")
         last_err: Optional[Exception] = None
-        for attempt in range(self._WRITE_MAX_RETRIES):
+        for attempt in range(retry_limit):
             try:
                 with self._lock:
                     self._conn.execute("BEGIN IMMEDIATE")
@@ -1885,10 +1916,9 @@ class SessionDB:
                     self._try_optimize_fts()
                 return result
             except sqlite3.OperationalError as exc:
-                err_msg = str(exc).lower()
-                if "locked" in err_msg or "busy" in err_msg:
+                if is_sqlite_contention_error(exc):
                     last_err = exc
-                    if attempt < self._WRITE_MAX_RETRIES - 1:
+                    if attempt < retry_limit - 1:
                         jitter = random.uniform(
                             self._WRITE_RETRY_MIN_S,
                             self._WRITE_RETRY_MAX_S,

@@ -69,6 +69,8 @@ _AGENT_CACHE_IDLE_TTL_SECS = 3600.0  # evict agents idle for >1h
 _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 _GATEWAY_PROXY_SSE_BUFFER_MAX_CHARS = 16 * 1024 * 1024
+_MANAGED_ROOT_LEASE_SAFETY_MARGIN_SECONDS = 5.0
+_MANAGED_ROOT_CONTENTION_RETRY_SECONDS = 1.0
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
 
 
@@ -7288,18 +7290,40 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     async def _managed_root_owner_lease_watcher(
         self, interval: float = 10.0
     ) -> None:
+        from agent.core_runtime.adoption import OWNER_LEASE_SECONDS
+        from agent.core_runtime.managed_root import renew_managed_root_owner
+        from hermes_state import is_sqlite_contention_error
+
+        last_success = time.monotonic()
+        next_delay = interval
         while self._running and not self._shutdown_event.is_set():
-            await asyncio.sleep(interval)
+            await asyncio.sleep(next_delay)
+            next_delay = interval
             if not self._running or self._shutdown_event.is_set():
                 return
             sync_db = getattr(self._session_db, "_db", self._session_db)
             if sync_db is None:
                 continue
             try:
-                from agent.core_runtime.managed_root import renew_managed_root_owner
-
-                renew_managed_root_owner(sync_db)
+                renewed = await asyncio.to_thread(renew_managed_root_owner, sync_db)
             except Exception as exc:
+                elapsed = time.monotonic() - last_success
+                remaining = OWNER_LEASE_SECONDS - elapsed
+                if (
+                    is_sqlite_contention_error(exc)
+                    and remaining > _MANAGED_ROOT_LEASE_SAFETY_MARGIN_SECONDS
+                ):
+                    logger.warning(
+                        "Managed-root owner lease renewal deferred by SQLite "
+                        "contention; retrying with %.1fs lease budget remaining: %s",
+                        remaining,
+                        exc,
+                    )
+                    next_delay = min(
+                        interval,
+                        _MANAGED_ROOT_CONTENTION_RETRY_SECONDS,
+                    )
+                    continue
                 logger.error(
                     "Managed-root owner lease renewal failed; stopping Gateway "
                     "fail-closed: %s",
@@ -7308,6 +7332,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 self._external_drain_active = True
                 asyncio.create_task(self.stop())
                 return
+            if renewed is False:
+                logger.info(
+                    "Managed-root owner lease watcher exiting outside Core authority"
+                )
+                return
+            if renewed is not True:
+                logger.error(
+                    "Managed-root owner lease renewal returned an invalid result; "
+                    "stopping Gateway fail-closed"
+                )
+                self._external_drain_active = True
+                asyncio.create_task(self.stop())
+                return
+            last_success = time.monotonic()
 
     async def _handoff_watcher(self, interval: float = 2.0) -> None:
         """Background task that processes pending CLI→gateway session handoffs.
