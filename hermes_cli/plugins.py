@@ -159,6 +159,10 @@ VALID_HOOKS: Set[str] = {
     "api_request_error",
     "on_session_start",
     "on_session_end",
+    # Fired exactly once after a conversation turn that reached the turn
+    # prologue. Unlike on_session_end, this is never used for process/session
+    # shutdown, so consumers can safely require a stable turn identity.
+    "on_turn_end",
     "on_session_finalize",
     "on_session_reset",
     "subagent_start",

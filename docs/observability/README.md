@@ -87,16 +87,17 @@ Session hooks describe conversation boundaries and resets:
 | Hook | When it fires |
 | --- | --- |
 | `on_session_start` | A brand-new session starts after the system prompt is built. |
-| `on_session_end` | A `run_conversation` call ends, including interrupted or incomplete turns. |
+| `on_session_end` | A legacy compatibility boundary that may fire after a turn and again during abnormal or normal session teardown. |
 | `on_session_finalize` | CLI or gateway tears down an active session identity. |
 | `on_session_reset` | CLI or gateway moves from an old session identity to a new one. |
 
 Common fields include `session_id`, `completed`, `interrupted`, `reason`,
 `old_session_id`, and `new_session_id` where available.
 
-`on_session_end` is turn/run scoped. It is not necessarily the final lifetime
-boundary for a chat identity. Use `on_session_finalize` and `on_session_reset`
-for lifecycle cleanup that must happen once per session identity.
+Do not use `on_session_end` as an exactly-once turn signal: teardown callers may
+not have a current `turn_id`. Use `on_turn_end` for turn observers, and
+`on_session_finalize` / `on_session_reset` for lifecycle cleanup tied to a
+session identity.
 
 ### Turn-Scoped LLM Hooks
 
@@ -106,6 +107,7 @@ These hooks frame the user turn, not individual provider API attempts:
 | --- | --- |
 | `pre_llm_call` | Before the tool loop begins for a user turn. |
 | `post_llm_call` | After the turn completes with final assistant output. |
+| `on_turn_end` | Exactly once after a turn that reached the turn prologue, including failed and interrupted outcomes. |
 
 Common `pre_llm_call` fields include `session_id`, `turn_id`,
 `user_message`, `conversation_history`, `is_first_turn`, `model`, `platform`,
@@ -117,6 +119,9 @@ Common `post_llm_call` fields include `session_id`, `turn_id`,
 
 Use request-scoped API hooks for LLM span telemetry. Use `pre_llm_call` and
 `post_llm_call` for turn-level context, compatibility, and final turn summary.
+Use `on_turn_end` for external lifecycle observers that require
+`event_scope="turn"`, a stable `event_id`, `turn_id`, outcome flags, and
+`duration_ms` without receiving prompt or response content.
 
 ### Request-Scoped API Hooks
 

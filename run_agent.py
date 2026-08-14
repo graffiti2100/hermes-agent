@@ -5819,18 +5819,85 @@ class AIAgent:
         from agent.conversation_loop import run_conversation
         from agent.auxiliary_client import scoped_runtime_main
 
-        with scoped_runtime_main({}):
-            return run_conversation(
-                self,
-                user_message,
-                system_message,
-                conversation_history,
-                task_id,
-                stream_callback,
-                persist_user_message,
-                persist_user_timestamp=persist_user_timestamp,
-                moa_config=moa_config,
-            )
+        previous_turn_id = getattr(self, "_current_turn_id", "") or ""
+        started_at = time.time()
+        started_monotonic = time.monotonic()
+        result: Optional[Dict[str, Any]] = None
+        raised: Optional[BaseException] = None
+
+        try:
+            with scoped_runtime_main({}):
+                result = run_conversation(
+                    self,
+                    user_message,
+                    system_message,
+                    conversation_history,
+                    task_id,
+                    stream_callback,
+                    persist_user_message,
+                    persist_user_timestamp=persist_user_timestamp,
+                    moa_config=moa_config,
+                )
+                return result
+        except BaseException as exc:
+            raised = exc
+            raise
+        finally:
+            # A new turn ID is assigned in the conversation prologue. If the
+            # call failed before that point, there is no turn event to emit.
+            turn_id = getattr(self, "_current_turn_id", "") or ""
+            if turn_id and turn_id != previous_turn_id:
+                try:
+                    from hermes_cli import plugins as _plugins
+
+                    if _plugins.has_hook("on_turn_end"):
+                        ended_at = time.time()
+                        interrupted = isinstance(
+                            raised, (KeyboardInterrupt, SystemExit)
+                        )
+                        failed = raised is not None
+                        completed = False
+                        if raised is None and isinstance(result, dict):
+                            interrupted = bool(result.get("interrupted"))
+                            failed = bool(result.get("failed"))
+                            completed = (
+                                bool(result.get("completed"))
+                                and not failed
+                                and not interrupted
+                            )
+                            if not (completed or failed or interrupted):
+                                failed = True
+
+                        outcome = (
+                            "interrupted" if interrupted else
+                            "failed" if failed else
+                            "completed" if completed else
+                            "failed"
+                        )
+                        _plugins.invoke_hook(
+                            "on_turn_end",
+                            event_scope="turn",
+                            event_id=f"turn:{self.session_id or 'session'}:{turn_id}:end",
+                            session_id=self.session_id or "",
+                            task_id=getattr(self, "_current_task_id", task_id) or "",
+                            turn_id=turn_id,
+                            platform=getattr(self, "platform", "") or "",
+                            model=getattr(self, "model", "") or "",
+                            outcome=outcome,
+                            completed=outcome == "completed",
+                            failed=outcome == "failed",
+                            interrupted=outcome == "interrupted",
+                            started_at=started_at,
+                            ended_at=ended_at,
+                            duration_ms=max(
+                                0,
+                                round((time.monotonic() - started_monotonic) * 1000),
+                            ),
+                        )
+                except Exception:
+                    # Lifecycle observers must never affect the user-facing
+                    # turn, including when a third-party plugin misbehaves.
+                    logger.warning("on_turn_end hook failed", exc_info=True)
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """
