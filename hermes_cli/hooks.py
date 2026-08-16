@@ -161,6 +161,8 @@ _DEFAULT_PAYLOADS = {
         "completed": True,
         "failed": False,
         "interrupted": False,
+        "cancelled": False,
+        "turn_exit_reason": "text_response",
         "duration_ms": 1234,
     },
     "on_session_finalize": {"session_id": "test-session"},

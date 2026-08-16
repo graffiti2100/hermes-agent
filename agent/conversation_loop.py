@@ -1753,7 +1753,9 @@ def run_conversation(
                                 "messages": messages,
                                 "api_calls": api_call_count,
                                 "completed": False,
+                                "failed": False,
                                 "interrupted": True,
+                                "turn_exit_reason": "interrupted_by_user",
                             }
                         time.sleep(0.2)
                         # Touch activity every ~30s so the gateway's inactivity
@@ -2470,6 +2472,7 @@ def run_conversation(
                 api_elapsed = time.time() - api_start_time
                 agent._vprint(f"{agent.log_prefix}⚡ Interrupted during API call.", force=True)
                 interrupted = True
+                _turn_exit_reason = "interrupted_by_user"
                 # Preserve any assistant text already streamed to the user
                 # before the stop landed. Dropping it leaves history with no
                 # record of the half-finished reply on screen, so the next turn
@@ -3201,7 +3204,9 @@ def run_conversation(
                         "messages": messages,
                         "api_calls": api_call_count,
                         "completed": False,
+                        "failed": False,
                         "interrupted": True,
+                        "turn_exit_reason": "interrupted_by_user",
                     }
                 
                 # A Codex connection that produced no first event gets exactly
@@ -4409,7 +4414,9 @@ def run_conversation(
                             "messages": messages,
                             "api_calls": api_call_count,
                             "completed": False,
+                            "failed": False,
                             "interrupted": True,
+                            "turn_exit_reason": "interrupted_by_user",
                         }
                     time.sleep(0.2)  # Check interrupt every 200ms
                     # Touch activity every ~30s so the gateway's inactivity
@@ -4423,7 +4430,7 @@ def run_conversation(
         
         # If the API call was interrupted, skip response processing
         if interrupted:
-            _turn_exit_reason = "interrupted_during_api_call"
+            _turn_exit_reason = _turn_exit_reason or "interrupted_by_user"
             break
 
         if _retry.restart_with_compressed_messages:

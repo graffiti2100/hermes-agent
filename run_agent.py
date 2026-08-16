@@ -5852,12 +5852,18 @@ class AIAgent:
 
                     if _plugins.has_hook("on_turn_end"):
                         ended_at = time.time()
-                        interrupted = isinstance(
-                            raised, (KeyboardInterrupt, SystemExit)
-                        )
-                        failed = raised is not None
-                        completed = False
-                        if raised is None and isinstance(result, dict):
+                        turn_exit_reason = ""
+                        if isinstance(raised, KeyboardInterrupt):
+                            outcome = "cancelled"
+                            turn_exit_reason = "keyboard_interrupt"
+                        elif isinstance(raised, SystemExit):
+                            outcome = "interrupted"
+                            turn_exit_reason = "system_exit"
+                        elif raised is not None:
+                            outcome = "failed"
+                            turn_exit_reason = "exception"
+                        elif isinstance(result, dict):
+                            turn_exit_reason = str(result.get("turn_exit_reason") or "")
                             interrupted = bool(result.get("interrupted"))
                             failed = bool(result.get("failed"))
                             completed = (
@@ -5865,15 +5871,23 @@ class AIAgent:
                                 and not failed
                                 and not interrupted
                             )
-                            if not (completed or failed or interrupted):
-                                failed = True
+                            if interrupted:
+                                outcome = (
+                                    "cancelled"
+                                    if turn_exit_reason == "interrupted_by_user"
+                                    else "interrupted"
+                                )
+                            elif failed:
+                                outcome = "failed"
+                            elif completed:
+                                outcome = "completed"
+                            else:
+                                outcome = "failed"
+                                turn_exit_reason = turn_exit_reason or "unknown_terminal_result"
+                        else:
+                            outcome = "failed"
+                            turn_exit_reason = "missing_terminal_result"
 
-                        outcome = (
-                            "interrupted" if interrupted else
-                            "failed" if failed else
-                            "completed" if completed else
-                            "failed"
-                        )
                         _plugins.invoke_hook(
                             "on_turn_end",
                             event_scope="turn",
@@ -5887,6 +5901,8 @@ class AIAgent:
                             completed=outcome == "completed",
                             failed=outcome == "failed",
                             interrupted=outcome == "interrupted",
+                            cancelled=outcome == "cancelled",
+                            turn_exit_reason=turn_exit_reason,
                             started_at=started_at,
                             ended_at=ended_at,
                             duration_ms=max(

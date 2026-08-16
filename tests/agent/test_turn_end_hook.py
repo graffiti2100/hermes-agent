@@ -66,6 +66,50 @@ def test_classifies_non_success_results(result, expected):
     assert invoke_hook.call_args.kwargs["outcome"] == expected
 
 
+def test_user_interrupt_result_is_classified_as_cancelled():
+    invoke_hook = _run(
+        _agent(),
+        {
+            "completed": False,
+            "failed": False,
+            "interrupted": True,
+            "turn_exit_reason": "interrupted_by_user",
+        },
+    )
+    event = invoke_hook.call_args.kwargs
+    assert event["outcome"] == "cancelled"
+    assert event["turn_exit_reason"] == "interrupted_by_user"
+
+
+def test_keyboard_interrupt_is_classified_as_user_cancel_and_reraised():
+    invoke_hook = _run(_agent(), error=KeyboardInterrupt())
+    event = invoke_hook.call_args.kwargs
+    assert event["outcome"] == "cancelled"
+    assert event["turn_exit_reason"] == "keyboard_interrupt"
+
+
+def test_system_exit_is_classified_as_abnormal_interruption_and_reraised():
+    invoke_hook = _run(_agent(), error=SystemExit(1))
+    event = invoke_hook.call_args.kwargs
+    assert event["outcome"] == "interrupted"
+    assert event["turn_exit_reason"] == "system_exit"
+
+
+def test_non_user_interrupted_result_remains_abnormal():
+    invoke_hook = _run(
+        _agent(),
+        {
+            "completed": False,
+            "failed": False,
+            "interrupted": True,
+            "turn_exit_reason": "worker_shutdown",
+        },
+    )
+    event = invoke_hook.call_args.kwargs
+    assert event["outcome"] == "interrupted"
+    assert event["turn_exit_reason"] == "worker_shutdown"
+
+
 def test_exception_after_turn_start_emits_failed_event_and_reraises():
     invoke_hook = _run(_agent(), error=RuntimeError("boom"))
     assert invoke_hook.call_args.kwargs["outcome"] == "failed"

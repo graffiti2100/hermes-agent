@@ -107,7 +107,7 @@ These hooks frame the user turn, not individual provider API attempts:
 | --- | --- |
 | `pre_llm_call` | Before the tool loop begins for a user turn. |
 | `post_llm_call` | After the turn completes with final assistant output. |
-| `on_turn_end` | Exactly once after a turn that reached the turn prologue, including failed and interrupted outcomes. |
+| `on_turn_end` | Exactly once after a turn that reached the turn prologue, including completed, failed, user-cancelled, and abnormal interrupted outcomes. |
 
 Common `pre_llm_call` fields include `session_id`, `turn_id`,
 `user_message`, `conversation_history`, `is_first_turn`, `model`, `platform`,
@@ -120,8 +120,11 @@ Common `post_llm_call` fields include `session_id`, `turn_id`,
 Use request-scoped API hooks for LLM span telemetry. Use `pre_llm_call` and
 `post_llm_call` for turn-level context, compatibility, and final turn summary.
 Use `on_turn_end` for external lifecycle observers that require
-`event_scope="turn"`, a stable `event_id`, `turn_id`, outcome flags, and
-`duration_ms` without receiving prompt or response content.
+`event_scope="turn"`, a stable `event_id`, `turn_id`, `outcome`, `cancelled`,
+`turn_exit_reason`, and `duration_ms` without receiving prompt or response
+content. `outcome="cancelled"` is reserved for a proven user stop (including
+CLI `KeyboardInterrupt`); `outcome="interrupted"` means an abnormal non-user
+interruption such as process shutdown.
 
 ### Request-Scoped API Hooks
 
