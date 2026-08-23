@@ -49,7 +49,6 @@ _BUDGET_TOOL_NAME = "__budget_enforcement__"
 _UNSAFE_RESULT_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 _MAX_RESULT_FILENAME_STEM = 120
 _PREVIEW_OMISSION_MARKER = "\n... [middle omitted] ...\n"
-_MCP_HARD_TRUNCATION_MARKER = "MCP RESULT TRUNCATED -"
 
 _spillover_prune_lock = threading.Lock()
 _spillover_pruned_once = False
@@ -267,6 +266,7 @@ def maybe_persist_tool_result(
     env=None,
     config: BudgetConfig = DEFAULT_BUDGET,
     threshold: int | float | None = None,
+    source_is_hard_capped_mcp: bool = False,
 ) -> str:
     """Layer 2: spill oversized text and return a bounded recovery reference.
 
@@ -293,10 +293,6 @@ def maybe_persist_tool_result(
     if len(content) <= effective_threshold:
         return content
 
-    source_is_hard_capped_mcp = (
-        tool_name.startswith("mcp_")
-        and _MCP_HARD_TRUNCATION_MARKER in content
-    )
     preview, has_more = generate_preview(content, max_chars=config.preview_size)
 
     # Never spill a spillover recovery read into another spill file. Keep the

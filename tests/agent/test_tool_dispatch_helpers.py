@@ -310,6 +310,16 @@ class TestUpstreamElisionNotice:
         msg = make_tool_result_message("mcp_example_search", payload, "call-complete")
         assert "hermes note" not in msg["content"]
 
+    def test_short_mcp_elision_marker_gets_incomplete_notice(self):
+        payload = '{"items": [], "has_more": true}'
+        msg = make_tool_result_message("mcp_example_search", payload, "call-short")
+        assert "INCOMPLETE" in msg["content"]
+
+    def test_tail_mcp_elision_marker_gets_incomplete_notice(self):
+        payload = "x" * 70_000 + ' "has_more": true'
+        msg = make_tool_result_message("mcp_example_search", payload, "call-tail")
+        assert "INCOMPLETE" in msg["content"]
+
     def test_trusted_tool_is_never_annotated(self):
         payload = "x" * 1_200 + ' "has_more": true'
         msg = make_tool_result_message("terminal", payload, "call-terminal")

@@ -107,22 +107,44 @@ logger = logging.getLogger(__name__)
 _MCP_HARD_RESULT_CAP_CHARS = 2_000_000
 
 
+class HardCappedMCPResult(str):
+    """String result carrying trusted handler-side hard-cap provenance."""
+
+    was_hard_capped = True
+
+
 def _truncate_mcp_text_result(
     text: str,
     max_chars: int = _MCP_HARD_RESULT_CAP_CHARS,
 ) -> str:
-    """Bound pathological MCP text with a deterministic 40/60 head-tail split."""
+    """Bound MCP text to *max_chars* with a deterministic 40/60 split."""
     if len(text) <= max_chars:
         return text
-    head_chars = int(max_chars * 0.4)
-    tail_chars = max_chars - head_chars
-    omitted = len(text) - head_chars - tail_chars
-    return (
+
+    retained = max_chars
+    marker = ""
+    for _ in range(8):
+        omitted = len(text) - retained
+        marker = (
+            f"\n\n... [MCP RESULT TRUNCATED - {omitted:,} chars omitted "
+            f"out of {len(text):,} total] ...\n\n"
+        )
+        next_retained = max(0, max_chars - len(marker))
+        if next_retained == retained:
+            break
+        retained = next_retained
+
+    if not retained:
+        return HardCappedMCPResult(marker[:max_chars])
+
+    head_chars = int(retained * 0.4)
+    tail_chars = retained - head_chars
+    bounded = (
         text[:head_chars]
-        + f"\n\n... [MCP RESULT TRUNCATED - {omitted:,} chars omitted "
-          f"out of {len(text):,} total] ...\n\n"
+        + marker
         + text[-tail_chars:]
     )
+    return HardCappedMCPResult(bounded)
 
 # Upper bound for the OSV malware preflight during stdio MCP startup. The
 # check makes a blocking urllib HTTPS call whose own timeout can fail to
@@ -3507,13 +3529,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 for block in (result.content or []):
                     if hasattr(block, "text"):
                         error_text += block.text
-                return json.dumps({
+                serialized_error = json.dumps({
                     "error": _sanitize_error(
-                        _truncate_mcp_text_result(
-                            error_text or "MCP tool returned an error"
-                        )
+                        error_text or "MCP tool returned an error"
                     )
                 }, ensure_ascii=False)
+                return _truncate_mcp_text_result(serialized_error)
 
             # Collect text from content blocks. MCP tool results can also
             # include ImageContent blocks (screenshot / Blockbench / Playwright
@@ -3535,7 +3556,6 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 if image_tag:
                     parts.append(image_tag)
             text_result = "\n".join(parts) if parts else ""
-            text_result = _truncate_mcp_text_result(text_result)
 
             # Combine content + structuredContent when both are present.
             # MCP spec: content is model-oriented (text), structuredContent
@@ -3543,25 +3563,20 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
             # is the primary payload; structuredContent supplements it.
             structured = getattr(result, "structuredContent", None)
             if structured is not None:
-                try:
-                    structured_json = json.dumps(
-                        structured, ensure_ascii=False, default=str,
-                    )
-                except (TypeError, ValueError):
-                    structured_json = None
-                if (
-                    structured_json is not None
-                    and len(structured_json) > _MCP_HARD_RESULT_CAP_CHARS
-                ):
-                    structured = _truncate_mcp_text_result(structured_json)
-            if structured is not None:
                 if text_result:
-                    return json.dumps({
+                    serialized_result = json.dumps({
                         "result": text_result,
                         "structuredContent": structured,
-                    }, ensure_ascii=False)
-                return json.dumps({"result": structured}, ensure_ascii=False)
-            return json.dumps({"result": text_result}, ensure_ascii=False)
+                    }, ensure_ascii=False, default=str)
+                else:
+                    serialized_result = json.dumps(
+                        {"result": structured}, ensure_ascii=False, default=str,
+                    )
+            else:
+                serialized_result = json.dumps(
+                    {"result": text_result}, ensure_ascii=False,
+                )
+            return _truncate_mcp_text_result(serialized_result)
 
         def _call_once():
             return _run_on_mcp_loop(_call, timeout=tool_timeout)

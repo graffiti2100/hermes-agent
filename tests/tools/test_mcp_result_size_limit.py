@@ -21,7 +21,8 @@ def test_pathological_result_preserves_head_and_tail():
     assert result.startswith("HEAD")
     assert result.endswith("TAIL")
     assert "MCP RESULT TRUNCATED" in result
-    assert "4,808" in result
+    assert "chars omitted" in result
+    assert len(result) <= 200
 
 
 def test_hard_cap_is_well_above_spillover_threshold():
@@ -40,6 +41,7 @@ def test_hard_capped_mcp_spillover_is_labeled_partial(tmp_path, monkeypatch):
         tool_name="mcp_example_fetch",
         tool_use_id="call-hard-cap",
         config=BudgetConfig(default_result_size=100),
+        source_is_hard_capped_mcp=getattr(hard_capped, "was_hard_capped", False),
     )
 
     assert "Hard-capped partial MCP output saved to:" in result

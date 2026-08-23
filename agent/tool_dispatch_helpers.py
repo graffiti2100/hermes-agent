@@ -428,7 +428,6 @@ _UPSTREAM_ELISION_PATTERNS = (
     re.compile(r"saved to sandbox", re.IGNORECASE),
     re.compile(r"data_preview", re.IGNORECASE),
 )
-_ELISION_SCAN_MIN_CHARS = 1_000
 _ELISION_SCAN_MAX_CHARS = 65_536
 _UPSTREAM_ELISION_NOTICE = (
     '\n[hermes note: this result contains provider-side elision markers '
@@ -439,9 +438,13 @@ _UPSTREAM_ELISION_NOTICE = (
 
 def _detect_upstream_elision(content: Any) -> bool:
     """Return whether bounded scanning finds an explicit elision marker."""
-    if not isinstance(content, str) or len(content) < _ELISION_SCAN_MIN_CHARS:
+    if not isinstance(content, str):
         return False
-    window = content[:_ELISION_SCAN_MAX_CHARS]
+    if len(content) <= _ELISION_SCAN_MAX_CHARS:
+        window = content
+    else:
+        half = _ELISION_SCAN_MAX_CHARS // 2
+        window = content[:half] + content[-half:]
     return any(pattern.search(window) for pattern in _UPSTREAM_ELISION_PATTERNS)
 
 

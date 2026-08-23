@@ -30,6 +30,7 @@ from unittest.mock import MagicMock, patch
 
 from agent.tool_dispatch_helpers import make_tool_result_message
 from run_agent import AIAgent
+from tools.mcp_tool import HardCappedMCPResult
 
 
 def _make_tool_defs(*names: str) -> list:
@@ -158,11 +159,17 @@ def test_execute_tool_calls_sequential_flushes_each_tool_result_before_next_disp
 
     # Ordered event log interleaving real dispatches and DB flushes.
     events: list = []
+    persist_flags: list[bool] = []
 
     def _fake_dispatch(function_name, function_args, effective_task_id, **kwargs):
         # The result for call N must have been flushed before call N+1 fires.
         events.append(("dispatch", kwargs.get("tool_call_id")))
-        return f"result-{kwargs.get('tool_call_id')}"
+        value = f"result-{kwargs.get('tool_call_id')}"
+        return HardCappedMCPResult(value) if kwargs.get("tool_call_id") == "c1" else value
+
+    def _record_persist(**kwargs):
+        persist_flags.append(kwargs["source_is_hard_capped_mcp"])
+        return kwargs["content"]
 
     def _record_flush(flush_messages, conversation_history=None):
         # Snapshot the tail tool result that triggered this flush.
@@ -175,7 +182,7 @@ def test_execute_tool_calls_sequential_flushes_each_tool_result_before_next_disp
         patch("run_agent.handle_function_call", side_effect=_fake_dispatch) as disp,
         patch(
             "agent.tool_executor.maybe_persist_tool_result",
-            side_effect=lambda **kwargs: kwargs["content"],
+            side_effect=_record_persist,
         ),
     ):
         agent._execute_tool_calls_sequential(assistant_message, messages, "task-1")
@@ -196,6 +203,7 @@ def test_execute_tool_calls_sequential_flushes_each_tool_result_before_next_disp
         ("dispatch", "c2"),
         ("flush", "tool", "c2"),
     ]
+    assert persist_flags == [True, False]
 
 
 # ---------------------------------------------------------------------------
@@ -213,10 +221,16 @@ def test_execute_tool_calls_concurrent_flushes_each_tool_result_in_order():
     assistant_message = SimpleNamespace(content="", tool_calls=tool_calls)
 
     invoked_ids: list = []
+    persist_flags: list[bool] = []
 
     def _fake_invoke(function_name, function_args, effective_task_id, tool_call_id, **kwargs):
         invoked_ids.append(tool_call_id)
-        return f"result-{tool_call_id}"
+        value = f"result-{tool_call_id}"
+        return HardCappedMCPResult(value) if tool_call_id == "c1" else value
+
+    def _record_persist(**kwargs):
+        persist_flags.append(kwargs["source_is_hard_capped_mcp"])
+        return kwargs["content"]
 
     # Each flush must observe exactly one more tool result than the previous
     # flush, in append order — i.e. the tail tool_call_id sequence is c1, c2.
@@ -233,7 +247,7 @@ def test_execute_tool_calls_concurrent_flushes_each_tool_result_in_order():
         patch.object(agent, "_invoke_tool", side_effect=_fake_invoke) as inv,
         patch(
             "agent.tool_executor.maybe_persist_tool_result",
-            side_effect=lambda **kwargs: kwargs["content"],
+            side_effect=_record_persist,
         ),
     ):
         agent._execute_tool_calls_concurrent(assistant_message, messages, "task-1")
@@ -250,3 +264,4 @@ def test_execute_tool_calls_concurrent_flushes_each_tool_result_in_order():
     # production flush call breaks one of these assertions.
     assert flushed_tool_ids == ["c1", "c2"]
     assert flush_lengths == [1, 2]
+    assert persist_flags == [True, False]

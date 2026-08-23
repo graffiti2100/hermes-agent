@@ -189,6 +189,13 @@ class TestResolveThreshold:
         assert cfg.resolve_threshold("read_file") == 100_000
 
     @patch("tools.registry.registry")
+    def test_read_file_stays_finite_when_registry_returns_infinity(self, mock_registry):
+        mock_registry.get_max_result_size.return_value = float("inf")
+        cfg = BudgetConfig(default_result_size=30_000)
+        assert cfg.resolve_threshold("read_file") == 30_000
+        mock_registry.get_max_result_size.assert_not_called()
+
+    @patch("tools.registry.registry")
     def test_registry_value_capped_at_default(self, mock_registry):
         """A scaled-down budget caps an oversized registry value (#23767).
 

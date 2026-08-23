@@ -141,3 +141,80 @@ class TestStructuredContentPreservation:
         raw = handler({})
         data = json.loads(raw)
         assert data["result"] == payload
+
+
+class TestFinalMCPResultHardCap:
+    """The cap applies to the exact serialized string returned by the handler."""
+
+    @pytest.fixture(autouse=True)
+    def _small_hard_cap(self, monkeypatch):
+        original = mcp_tool._truncate_mcp_text_result
+        monkeypatch.setattr(
+            mcp_tool,
+            "_truncate_mcp_text_result",
+            lambda text: original(text, max_chars=200),
+        )
+
+    @staticmethod
+    def _handler(session, result):
+        session.call_tool = AsyncMock(return_value=result)
+        return mcp_tool._make_tool_handler("test-server", "my-tool", 30.0)
+
+    def test_text_only_final_serialization_is_bounded(self, _patch_mcp_server):
+        handler = self._handler(
+            _patch_mcp_server,
+            _FakeCallToolResult(content=[_FakeContentBlock('"' * 180)]),
+        )
+        raw = handler({})
+        assert len(raw) <= 200
+        assert "MCP RESULT TRUNCATED" in raw
+        assert getattr(raw, "was_hard_capped", False) is True
+
+    def test_structured_only_final_serialization_is_bounded(self, _patch_mcp_server):
+        handler = self._handler(
+            _patch_mcp_server,
+            _FakeCallToolResult(content=[], structuredContent={"data": "s" * 250}),
+        )
+        raw = handler({})
+        assert len(raw) <= 200
+        assert "MCP RESULT TRUNCATED" in raw
+        assert getattr(raw, "was_hard_capped", False) is True
+
+    def test_combined_subcap_components_are_finally_bounded(self, _patch_mcp_server):
+        handler = self._handler(
+            _patch_mcp_server,
+            _FakeCallToolResult(
+                content=[_FakeContentBlock("t" * 140)],
+                structuredContent={"data": "s" * 140},
+            ),
+        )
+        raw = handler({})
+        assert len(raw) <= 200
+        assert "MCP RESULT TRUNCATED" in raw
+        assert getattr(raw, "was_hard_capped", False) is True
+
+    def test_both_pathological_components_have_one_final_cap(self, _patch_mcp_server):
+        handler = self._handler(
+            _patch_mcp_server,
+            _FakeCallToolResult(
+                content=[_FakeContentBlock("t" * 300)],
+                structuredContent={"data": "s" * 300},
+            ),
+        )
+        raw = handler({})
+        assert len(raw) <= 200
+        assert raw.count("MCP RESULT TRUNCATED") == 1
+        assert getattr(raw, "was_hard_capped", False) is True
+
+    def test_error_final_serialization_and_escaping_are_bounded(self, _patch_mcp_server):
+        handler = self._handler(
+            _patch_mcp_server,
+            _FakeCallToolResult(
+                content=[_FakeContentBlock('"' * 180)],
+                is_error=True,
+            ),
+        )
+        raw = handler({})
+        assert len(raw) <= 200
+        assert "MCP RESULT TRUNCATED" in raw
+        assert getattr(raw, "was_hard_capped", False) is True

@@ -70,6 +70,8 @@ class BudgetConfig:
         """
         if tool_name in PINNED_THRESHOLDS:
             return PINNED_THRESHOLDS[tool_name]
+        if tool_name == "read_file":
+            return self.default_result_size
         if tool_name in self.tool_overrides:
             return self.tool_overrides[tool_name]
         if tool_name.startswith(MCP_TOOL_PREFIX):
