@@ -64,13 +64,19 @@ function hermesRuntimeImportProbe() {
  * @param {string} pythonPath - Absolute path to a python.exe / python.
  * @param {object} [opts]
  * @param {object} [opts.env] - Additional environment for the probe.
+ * @param {Function} [opts.execFileSync] - Test-only process runner override.
  * @returns {boolean}
  */
 function canImportHermesCli(pythonPath, opts = {}) {
   if (!pythonPath) return false
   try {
-    execFileSync(pythonPath, ['-c', hermesRuntimeImportProbe()], {
-      env: { ...process.env, ...(opts.env || {}) },
+    const run = opts.execFileSync || execFileSync
+    run(pythonPath, ['-B', '-c', hermesRuntimeImportProbe()], {
+      env: {
+        ...process.env,
+        ...(opts.env || {}),
+        PYTHONDONTWRITEBYTECODE: '1'
+      },
       stdio: 'ignore',
       timeout: PROBE_TIMEOUT_MS,
       windowsHide: true
@@ -100,12 +106,20 @@ function canImportHermesCli(pythonPath, opts = {}) {
  *   .cmd/.bat shims on Windows execFileSync needs shell:true to find
  *   the cmd interpreter; mirrors the same flag isCommandScript() drives
  *   in resolveHermesBackend.
+ * @param {object} [opts.env] - Additional environment for the probe.
+ * @param {Function} [opts.execFileSync] - Test-only process runner override.
  * @returns {boolean}
  */
 function verifyHermesCli(hermesCommand, opts = {}) {
   if (!hermesCommand) return false
   try {
-    execFileSync(hermesCommand, ['--version'], {
+    const run = opts.execFileSync || execFileSync
+    run(hermesCommand, ['--version'], {
+      env: {
+        ...process.env,
+        ...(opts.env || {}),
+        PYTHONDONTWRITEBYTECODE: '1'
+      },
       stdio: 'ignore',
       timeout: PROBE_TIMEOUT_MS,
       shell: Boolean(opts.shell),

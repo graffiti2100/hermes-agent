@@ -46,6 +46,22 @@ test('hermes runtime import probe checks config dependencies', () => {
   assert.match(probe, /\bimport hermes_cli\.config\b/)
 })
 
+test('canImportHermesCli disables bytecode writes for the import probe', () => {
+  let invocation
+  const result = canImportHermesCli('python.exe', {
+    env: { PYTHONPATH: 'runtime-source', PYTHONDONTWRITEBYTECODE: '0' },
+    execFileSync(command, args, options) {
+      invocation = { command, args, options }
+    }
+  })
+
+  assert.equal(result, true)
+  assert.equal(invocation.command, 'python.exe')
+  assert.deepEqual(invocation.args, ['-B', '-c', hermesRuntimeImportProbe()])
+  assert.equal(invocation.options.env.PYTHONPATH, 'runtime-source')
+  assert.equal(invocation.options.env.PYTHONDONTWRITEBYTECODE, '1')
+})
+
 test('verifyHermesCli returns false when command is falsy', () => {
   assert.equal(verifyHermesCli(''), false)
   assert.equal(verifyHermesCli(null), false)
@@ -77,6 +93,24 @@ test('verifyHermesCli returns true when --version exits 0', () => {
       void 0
     }
   }
+})
+
+test('verifyHermesCli disables bytecode writes without changing CLI arguments', () => {
+  let invocation
+  const result = verifyHermesCli('hermes.cmd', {
+    shell: true,
+    env: { HERMES_HOME: 'test-home', PYTHONDONTWRITEBYTECODE: '0' },
+    execFileSync(command, args, options) {
+      invocation = { command, args, options }
+    }
+  })
+
+  assert.equal(result, true)
+  assert.equal(invocation.command, 'hermes.cmd')
+  assert.deepEqual(invocation.args, ['--version'])
+  assert.equal(invocation.options.shell, true)
+  assert.equal(invocation.options.env.HERMES_HOME, 'test-home')
+  assert.equal(invocation.options.env.PYTHONDONTWRITEBYTECODE, '1')
 })
 
 test('verifyHermesCli swallows timeouts (does not throw)', () => {
