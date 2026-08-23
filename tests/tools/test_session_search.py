@@ -93,6 +93,12 @@ class TestSchema:
         # Must explain how to scroll
         assert "scroll FORWARD" in desc or "messages[-1]" in desc
 
+    def test_schema_description_explains_discovery_compaction(self):
+        desc = SESSION_SEARCH_SCHEMA["description"]
+        assert "bounded head+tail preview" in desc
+        assert "omit arguments" in desc
+        assert "Use SCROLL or READ" in desc
+
     def test_no_llm_promise_in_description(self):
         # The new design never calls an LLM
         desc = SESSION_SEARCH_SCHEMA["description"].lower()
@@ -253,6 +259,86 @@ class TestDiscoveryShape:
         result = json.loads(session_search(query="modpack", db=db, current_session_id="s_newest"))
         sids = [r["session_id"] for r in result["results"]]
         assert "s_newest" not in sids
+
+    def test_discovery_bounds_large_message_content_with_head_and_tail(self, db):
+        db.create_session("s_compact", source="cli")
+        content = "compactneedle HEAD-" + ("漢字內容" * 700) + "-TAIL"
+        message_id = db.append_message("s_compact", role="user", content=content)
+        db._conn.commit()
+
+        result = json.loads(session_search(query="compactneedle", limit=1, db=db))
+        hit = result["results"][0]
+        shaped = next(message for message in hit["messages"] if message["id"] == message_id)
+
+        assert len(shaped["content"]) <= 1500
+        assert shaped["content"].startswith("compactneedle HEAD-")
+        assert shaped["content"].endswith("-TAIL")
+        assert shaped["content_truncated"] is True
+        assert shaped["original_chars"] == len(content)
+        assert "session_search discovery preview" in shaped["content"]
+        stored = next(message for message in db.get_messages("s_compact") if message["id"] == message_id)
+        assert stored["content"] == content
+
+    def test_discovery_compacts_tool_call_arguments_but_keeps_identity(self, db):
+        db.create_session("s_tool_calls", source="cli")
+        message_id = db.append_message(
+            "s_tool_calls",
+            role="assistant",
+            content="compactneedle tool planning",
+            tool_calls=[{
+                "id": "call-large",
+                "type": "function",
+                "function": {
+                    "name": "terminal",
+                    "arguments": json.dumps({"command": "x" * 12000}),
+                },
+            }],
+        )
+        db._conn.commit()
+
+        result = json.loads(session_search(query="compactneedle", limit=1, db=db))
+        hit = result["results"][0]
+        shaped = next(message for message in hit["messages"] if message["id"] == message_id)
+
+        assert shaped["tool_calls_compacted"] is True
+        assert shaped["tool_call_count"] == 1
+        assert shaped["tool_calls"] == [{
+            "id": "call-large",
+            "type": "function",
+            "function": {"name": "terminal"},
+        }]
+        assert "arguments" not in shaped["tool_calls"][0]["function"]
+        stored = next(message for message in db.get_messages("s_tool_calls") if message["id"] == message_id)
+        assert stored["tool_calls"][0]["function"]["arguments"] == json.dumps({"command": "x" * 12000})
+
+    def test_scroll_keeps_full_content_and_tool_call_arguments(self, db):
+        db.create_session("s_full_scroll", source="cli")
+        content = "compactneedle HEAD-" + ("z" * 4000) + "-TAIL"
+        arguments = json.dumps({"command": "y" * 12000})
+        message_id = db.append_message(
+            "s_full_scroll",
+            role="assistant",
+            content=content,
+            tool_calls=[{
+                "id": "call-full",
+                "type": "function",
+                "function": {"name": "terminal", "arguments": arguments},
+            }],
+        )
+        db._conn.commit()
+
+        result = json.loads(session_search(
+            session_id="s_full_scroll",
+            around_message_id=message_id,
+            window=1,
+            db=db,
+        ))
+        shaped = next(message for message in result["messages"] if message["id"] == message_id)
+
+        assert shaped["content"] == content
+        assert shaped["tool_calls"][0]["function"]["arguments"] == arguments
+        assert "content_truncated" not in shaped
+        assert "tool_calls_compacted" not in shaped
 
 
 class TestDiscoverySort:

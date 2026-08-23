@@ -55,6 +55,12 @@ _DEMOTED_SESSION_SOURCES = ("cron",)
 # the handful of distinct sessions a typical query returns.
 _DISCOVER_SCAN_LIMIT = 300
 
+# Discovery is a routing step, not a transcript export. Keep enough deterministic
+# head/tail context to identify the right session while leaving full message
+# content and function arguments available through the existing scroll/read
+# shapes. This cap is intentionally aligned with the generic tool-result preview.
+_DISCOVERY_MESSAGE_MAX_CHARS = 1500
+
 
 def _format_timestamp(ts: Union[int, float, str, None]) -> str:
     """Convert a Unix timestamp (float/int) or ISO string to a human-readable date.
@@ -139,6 +145,56 @@ def _shape_message(m: Dict[str, Any], anchor_id: Optional[int] = None) -> Dict[s
     # Strip None values to keep payload tight, but always keep content
     # (absent content is meaningful — tool-call-only assistant turns).
     return {k: v for k, v in entry.items() if v is not None or k in ("content",)}
+
+
+def _compact_discovery_tool_calls(tool_calls: Any) -> List[Dict[str, Any]]:
+    """Keep tool-call identity and name while omitting discovery-only arguments."""
+    if not isinstance(tool_calls, list):
+        return []
+
+    compacted: List[Dict[str, Any]] = []
+    for tool_call in tool_calls:
+        if not isinstance(tool_call, dict):
+            continue
+        item: Dict[str, Any] = {}
+        call_id = tool_call.get("id") or tool_call.get("call_id")
+        if call_id is not None:
+            item["id"] = call_id
+        if tool_call.get("type") is not None:
+            item["type"] = tool_call.get("type")
+        function = tool_call.get("function")
+        if isinstance(function, dict) and function.get("name") is not None:
+            item["function"] = {"name": function.get("name")}
+        if item:
+            compacted.append(item)
+    return compacted
+
+
+def _shape_discovery_message(
+    m: Dict[str, Any],
+    anchor_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Shape a bounded discovery preview without mutating the durable message."""
+    entry = _shape_message(m, anchor_id=anchor_id)
+    content = entry.get("content")
+    if isinstance(content, str) and len(content) > _DISCOVERY_MESSAGE_MAX_CHARS:
+        marker = (
+            "\n...[session_search discovery preview; "
+            f"original_chars={len(content)}]...\n"
+        )
+        available = _DISCOVERY_MESSAGE_MAX_CHARS - len(marker)
+        head_chars = (available + 1) // 2
+        tail_chars = available - head_chars
+        entry["content"] = content[:head_chars] + marker + content[-tail_chars:]
+        entry["content_truncated"] = True
+        entry["original_chars"] = len(content)
+
+    tool_calls = entry.get("tool_calls")
+    if tool_calls:
+        entry["tool_calls"] = _compact_discovery_tool_calls(tool_calls)
+        entry["tool_calls_compacted"] = True
+        entry["tool_call_count"] = len(tool_calls) if isinstance(tool_calls, list) else 1
+    return entry
 
 
 def _resolve_profile_db(profile: str):
@@ -484,9 +540,9 @@ def _title_match_result(
         "matched_role": "session_title",
         "match_message_id": anchor_id,
         "snippet": f"Session title matched: {session_meta.get('title') or title_query}",
-        "bookend_start": [_shape_message(m) for m in (view.get("bookend_start") or messages[:3])],
-        "messages": [_shape_message(m, anchor_id=anchor_id) for m in (view.get("window") or messages[:5])],
-        "bookend_end": [_shape_message(m) for m in (view.get("bookend_end") or messages[-3:])],
+        "bookend_start": [_shape_discovery_message(m) for m in (view.get("bookend_start") or messages[:3])],
+        "messages": [_shape_discovery_message(m, anchor_id=anchor_id) for m in (view.get("window") or messages[:5])],
+        "bookend_end": [_shape_discovery_message(m) for m in (view.get("bookend_end") or messages[-3:])],
         "messages_before": view.get("messages_before", 0),
         "messages_after": view.get("messages_after", max(len(messages) - 5, 0)),
         "_lineage_root": lineage_root,
@@ -596,9 +652,9 @@ def _discover(
             "matched_role": match_info.get("role"),
             "match_message_id": msg_id,
             "snippet": match_info.get("snippet") or "",
-            "bookend_start": [_shape_message(m) for m in (view.get("bookend_start") or [])],
-            "messages": [_shape_message(m, anchor_id=msg_id) for m in (view.get("window") or [])],
-            "bookend_end": [_shape_message(m) for m in (view.get("bookend_end") or [])],
+            "bookend_start": [_shape_discovery_message(m) for m in (view.get("bookend_start") or [])],
+            "messages": [_shape_discovery_message(m, anchor_id=msg_id) for m in (view.get("window") or [])],
+            "bookend_end": [_shape_discovery_message(m) for m in (view.get("bookend_end") or [])],
             "messages_before": view.get("messages_before", 0),
             "messages_after": view.get("messages_after", 0),
         }
@@ -780,6 +836,9 @@ SESSION_SEARCH_SCHEMA = {
         "       - bookend_end: last 3 user+assistant messages of the session "
         "(the resolution / decisions)\n"
         "       - match_message_id, messages_before, messages_after\n"
+        "     Message content is a deterministic bounded head+tail preview, and "
+        "assistant tool calls retain ids/names but omit arguments. Use SCROLL or "
+        "READ when the complete message payload is required.\n"
         "     Bookends + window together let you reconstruct goal → match → resolution "
         "without paying for the whole transcript.\n\n"
         "  2) SCROLL — pass `session_id` + `around_message_id`:\n"
