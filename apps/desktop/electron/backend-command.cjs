@@ -23,6 +23,16 @@ function serveBackendArgs(profile) {
 }
 
 /**
+ * Build argv for a Desktop-managed Python module launch. `-B` is an explicit
+ * interpreter-level guarantee that an immutable runtime cannot gain `.pyc`
+ * files, even if a Windows process boundary drops or normalizes environment
+ * variables unexpectedly.
+ */
+function pythonHermesModuleArgs(backendArgs) {
+  return ['-B', '-m', 'hermes_cli.main', ...backendArgs]
+}
+
+/**
  * Rewrite a resolved backend argv from `serve` to the legacy
  * `dashboard --no-open` form, preserving every other argument (incl. a leading
  * `-m hermes_cli.main` and any `--profile <name>`). Returns a copy; if there is
@@ -46,6 +56,7 @@ function sourceDeclaresServe(dashboardPySource) {
 
 module.exports = {
   serveBackendArgs,
+  pythonHermesModuleArgs,
   dashboardFallbackArgs,
   sourceDeclaresServe
 }

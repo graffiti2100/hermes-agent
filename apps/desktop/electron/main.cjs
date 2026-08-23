@@ -44,7 +44,7 @@ const {
 const { probeGatewayWebSocket } = require('./gateway-ws-probe.cjs')
 const { adoptServedDashboardToken } = require('./dashboard-token.cjs')
 const { waitForDashboardPortAnnouncement } = require('./backend-ready.cjs')
-const { dashboardFallbackArgs, sourceDeclaresServe } = require('./backend-command.cjs')
+const { dashboardFallbackArgs, pythonHermesModuleArgs, sourceDeclaresServe } = require('./backend-command.cjs')
 const { serializeJsonBody, setJsonRequestHeaders } = require('./oauth-net-request.cjs')
 const { fetchMarketplaceThemes, searchMarketplaceThemes } = require('./vscode-marketplace.cjs')
 const { buildDesktopBackendEnv, normalizeHermesHomeRoot } = require('./backend-env.cjs')
@@ -1342,7 +1342,7 @@ function unwrapWindowsVenvHermesCommand(command, backendArgs) {
   return {
     label: `existing Hermes Python at ${python}`,
     command: python,
-    args: ['-m', 'hermes_cli.main', ...backendArgs],
+    args: pythonHermesModuleArgs(backendArgs),
     bootstrap: false,
     env: buildDesktopBackendEnv({
       hermesHome: HERMES_HOME,
@@ -1385,7 +1385,10 @@ function backendSupportsServe(backend) {
 
   if (supported === null) {
     try {
-      const prefix = backend.args && backend.args[0] === '-m' ? backend.args.slice(0, 2) : []
+      const moduleIndex = backend.args?.findIndex(
+        (arg, index) => arg === '-m' && backend.args[index + 1] === 'hermes_cli.main'
+      )
+      const prefix = moduleIndex >= 0 ? backend.args.slice(0, moduleIndex + 2) : []
       execFileSync(backend.command, [...prefix, 'serve', '--help'], {
         cwd: backend.root || undefined,
         env: { ...process.env, HERMES_HOME, ...(backend.env || {}) },
@@ -2907,7 +2910,7 @@ function createPythonBackend(root, label, backendArgs, options = {}) {
     kind: 'python',
     label,
     command,
-    args: ['-m', 'hermes_cli.main', ...backendArgs],
+    args: pythonHermesModuleArgs(backendArgs),
     env: buildDesktopBackendEnv({
       hermesHome: HERMES_HOME,
       pythonPathEntries: [root, ...getVenvSitePackagesEntries(venvRoot)],
@@ -2931,7 +2934,7 @@ function createActiveBackend(backendArgs) {
     kind: 'python',
     label: `Hermes at ${ACTIVE_HERMES_ROOT}`,
     command,
-    args: ['-m', 'hermes_cli.main', ...backendArgs],
+    args: pythonHermesModuleArgs(backendArgs),
     env: buildDesktopBackendEnv({
       hermesHome: HERMES_HOME,
       pythonPathEntries: [ACTIVE_HERMES_ROOT, ...getVenvSitePackagesEntries(VENV_ROOT)],
@@ -3051,7 +3054,7 @@ function resolveHermesBackend(backendArgs) {
         kind: 'python',
         label: `installed hermes_cli module via ${python}`,
         command: python,
-        args: ['-m', 'hermes_cli.main', ...backendArgs],
+        args: pythonHermesModuleArgs(backendArgs),
         bootstrap: false,
         env: {},
         shell: false
@@ -7321,7 +7324,7 @@ async function getUninstallSummary() {
     try {
       const child = spawn(
         py,
-        ['-m', 'hermes_cli.main', 'uninstall', '--gui-summary'],
+        pythonHermesModuleArgs(['uninstall', '--gui-summary']),
         hiddenWindowsChildOptions({
           cwd: agentRoot,
           env: { ...process.env, HERMES_HOME, NO_COLOR: '1' },

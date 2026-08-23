@@ -3,7 +3,12 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 
-const { serveBackendArgs, dashboardFallbackArgs, sourceDeclaresServe } = require('./backend-command.cjs')
+const {
+  serveBackendArgs,
+  pythonHermesModuleArgs,
+  dashboardFallbackArgs,
+  sourceDeclaresServe
+} = require('./backend-command.cjs')
 
 test('serveBackendArgs builds a headless serve invocation', () => {
   assert.deepEqual(serveBackendArgs(), ['serve', '--host', '127.0.0.1', '--port', '0'])
@@ -13,9 +18,21 @@ test('serveBackendArgs pins a profile when provided', () => {
   assert.deepEqual(serveBackendArgs('worker'), ['--profile', 'worker', 'serve', '--host', '127.0.0.1', '--port', '0'])
 })
 
-test('dashboardFallbackArgs rewrites serve -> dashboard --no-open, keeping the -m prefix', () => {
-  const serve = ['-m', 'hermes_cli.main', 'serve', '--host', '127.0.0.1', '--port', '0']
+test('pythonHermesModuleArgs disables bytecode before launching hermes_cli.main', () => {
+  assert.deepEqual(pythonHermesModuleArgs(['serve', '--port', '0']), [
+    '-B',
+    '-m',
+    'hermes_cli.main',
+    'serve',
+    '--port',
+    '0'
+  ])
+})
+
+test('dashboardFallbackArgs rewrites serve -> dashboard --no-open, keeping the -B -m prefix', () => {
+  const serve = ['-B', '-m', 'hermes_cli.main', 'serve', '--host', '127.0.0.1', '--port', '0']
   assert.deepEqual(dashboardFallbackArgs(serve), [
+    '-B',
     '-m',
     'hermes_cli.main',
     'dashboard',
@@ -28,8 +45,9 @@ test('dashboardFallbackArgs rewrites serve -> dashboard --no-open, keeping the -
 })
 
 test('dashboardFallbackArgs preserves a --profile flag ahead of serve', () => {
-  const serve = ['-m', 'hermes_cli.main', '--profile', 'worker', 'serve', '--host', '127.0.0.1', '--port', '0']
+  const serve = ['-B', '-m', 'hermes_cli.main', '--profile', 'worker', 'serve', '--host', '127.0.0.1', '--port', '0']
   assert.deepEqual(dashboardFallbackArgs(serve), [
+    '-B',
     '-m',
     'hermes_cli.main',
     '--profile',
