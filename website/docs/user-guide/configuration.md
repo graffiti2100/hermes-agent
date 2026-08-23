@@ -675,6 +675,27 @@ tool_output:
   max_lines: 500
 ```
 
+### Tool-Result Spillover Budget
+
+Oversized textual tool results are stored temporarily under
+`$HERMES_HOME/cache/spillover/`. Conversation history keeps a deterministic
+head-and-tail preview plus the recovery path, limiting model context and
+`state.db` growth. Spillover files are normally removed after 24 hours, so
+they are a short-term recovery aid rather than permanent transcript storage.
+
+The generic threshold is 100,000 characters and scales down for smaller model
+windows. Tools named `mcp_*` use a 50,000-character default because MCP servers
+often return large unpaginated payloads:
+
+```yaml
+tool_budget:
+  mcp_result_size_chars: 50000
+```
+
+The MCP threshold cannot exceed the context-scaled generic threshold. Hermes
+also labels explicit provider-side elision markers such as `has_more: true` so
+partial enumerations are not mistaken for complete results.
+
 ## Global Toolset Disable
 
 To suppress specific toolsets across the CLI and every gateway platform in one

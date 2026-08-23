@@ -352,6 +352,21 @@ class TestCompress:
         assert len(result) < len(msgs)
         assert all("_db_persisted" not in msg for msg in result)
 
+    def test_fresh_copy_strips_all_row_local_persistence_metadata(self):
+        from agent.context_compressor import _fresh_compaction_message_copy
+
+        source = {
+            "role": "tool",
+            "content": "bounded",
+            "_db_persisted": True,
+            "_db_persisted_row_id": 42,
+            "_db_persisted_content_digest": "abc",
+        }
+        copied = _fresh_compaction_message_copy(source)
+
+        assert not any(key.startswith("_db_persisted") for key in copied)
+        assert source["_db_persisted_row_id"] == 42
+
     def test_compress_terminal_sweep_strips_markers_even_if_a_copy_site_leaks(self, compressor):
         """Regression for #57491, structural: even if a copy site fails to strip
         the marker (simulating a future refactor that adds/reintroduces a leaky

@@ -294,3 +294,52 @@ class TestFileMutationTargets:
             },
         )
         assert targets == ["old/name.py", "new/name.py"]
+
+
+class TestUpstreamElisionNotice:
+    def test_mcp_elision_marker_gets_incomplete_notice_inside_wrapper(self):
+        payload = '{"items": ["' + "x" * 1_200 + '"], "has_more": true}'
+        msg = make_tool_result_message("mcp_example_search", payload, "call-elided")
+        content = msg["content"]
+        assert "INCOMPLETE" in content
+        assert content.count("hermes note") == 1
+        assert content.index("hermes note") < content.index("</untrusted_tool_result>")
+
+    def test_complete_mcp_result_is_not_rewritten(self):
+        payload = "complete result " * 100
+        msg = make_tool_result_message("mcp_example_search", payload, "call-complete")
+        assert "hermes note" not in msg["content"]
+
+    def test_trusted_tool_is_never_annotated(self):
+        payload = "x" * 1_200 + ' "has_more": true'
+        msg = make_tool_result_message("terminal", payload, "call-terminal")
+        assert msg["content"] == payload
+
+    def test_notice_survives_spill_when_marker_was_in_omitted_middle(
+        self, tmp_path, monkeypatch,
+    ):
+        from agent.tool_dispatch_helpers import _maybe_append_elision_notice
+        from tools.tool_result_storage import maybe_persist_tool_result
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        raw = (
+            "HEAD"
+            + "x" * 30_000
+            + ' "has_more": true '
+            + "y" * 30_000
+            + "TAIL"
+        )
+        annotated = _maybe_append_elision_notice("mcp_example_search", raw)
+        bounded = maybe_persist_tool_result(
+            annotated,
+            "mcp_example_search",
+            "call-middle-elision",
+            env=None,
+            threshold=50_000,
+        )
+        msg = make_tool_result_message(
+            "mcp_example_search", bounded, "call-middle-elision",
+        )
+
+        assert msg["content"].count("hermes note") == 1
+        assert "INCOMPLETE" in msg["content"]

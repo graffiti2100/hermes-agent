@@ -259,6 +259,8 @@ _MAX_TOOL_WORKERS = 8
 # every top-level ``_``-prefixed key before the request leaves the process, so
 # this never reaches a strict OpenAI-compatible gateway.
 _DB_PERSISTED_MARKER = "_db_persisted"
+_DB_PERSISTED_ROW_ID = "_db_persisted_row_id"
+_DB_PERSISTED_CONTENT_DIGEST = "_db_persisted_content_digest"
 
 
 # Guard so the OpenRouter metadata pre-warm thread is only spawned once per
@@ -1833,6 +1835,24 @@ class AIAgent:
                 if _is_ephemeral_scaffolding(msg):
                     continue
                 if msg.get(_DB_PERSISTED_MARKER):
+                    # Tool results are crash-safely appended as soon as each
+                    # call finishes. The aggregate turn budget may later
+                    # replace one of those bodies with a spillover reference.
+                    # Reconcile that bounded body into the same row so resume
+                    # does not re-expand context and no duplicate is created.
+                    if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
+                        row_id = msg.get(_DB_PERSISTED_ROW_ID)
+                        content_digest = hashlib.sha256(
+                            msg["content"].encode("utf-8", errors="surrogatepass")
+                        ).hexdigest()
+                        if row_id is not None and content_digest != msg.get(_DB_PERSISTED_CONTENT_DIGEST):
+                            updated = self._session_db.update_message_content(
+                                session_id=self.session_id,
+                                message_id=row_id,
+                                content=msg["content"],
+                            )
+                            if updated:
+                                msg[_DB_PERSISTED_CONTENT_DIGEST] = content_digest
                     continue
                 # Already-durable messages: either carried over from the loaded
                 # history copy, or seeded by a caller. Stamp them so future
@@ -1874,7 +1894,7 @@ class AIAgent:
                     ]
                 elif isinstance(msg.get("tool_calls"), list):
                     tool_calls_data = msg["tool_calls"]
-                self._session_db.append_message(
+                row_id = self._session_db.append_message(
                     session_id=self.session_id,
                     role=role,
                     content=content,
@@ -1889,6 +1909,11 @@ class AIAgent:
                     codex_message_items=msg.get("codex_message_items") if role == "assistant" else None,
                     timestamp=_row_timestamp,
                 )
+                msg[_DB_PERSISTED_ROW_ID] = row_id
+                if role == "tool" and isinstance(content, str):
+                    msg[_DB_PERSISTED_CONTENT_DIGEST] = hashlib.sha256(
+                        content.encode("utf-8", errors="surrogatepass")
+                    ).hexdigest()
                 msg[_DB_PERSISTED_MARKER] = True
             # The intrinsic markers are now the sole source of truth. Reset the
             # one-shot seed so no id() outlives this flush to alias a message

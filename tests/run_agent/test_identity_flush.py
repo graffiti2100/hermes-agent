@@ -31,6 +31,84 @@ def _contents(db, session_id=SESSION_ID):
 
 
 class TestIdentityFlush:
+    def test_aggregate_budget_replay_matches_final_in_memory_results(
+        self, tmp_path, monkeypatch,
+    ):
+        """Six medium results are incrementally durable, then aggregate
+        budgeting rewrites selected rows in place before session resume.
+        """
+        from hermes_state import SessionDB
+        from tools.budget_config import BudgetConfig
+        from tools.tool_result_storage import enforce_turn_budget
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        db = SessionDB(db_path=tmp_path / "aggregate.db")
+        try:
+            agent = _make_agent(db)
+            messages = []
+            for index in range(6):
+                messages.append({
+                    "role": "tool",
+                    "tool_name": "terminal",
+                    "tool_call_id": f"aggregate-{index}",
+                    "content": chr(65 + index) * 42_000,
+                })
+                agent._flush_messages_to_session_db(messages, [])
+
+            enforce_turn_budget(
+                messages,
+                env=None,
+                config=BudgetConfig(turn_budget=200_000),
+            )
+            agent._flush_messages_to_session_db(messages, [])
+
+            replay = db.get_messages_as_conversation(SESSION_ID)
+            assert len(replay) == 6
+            assert [row["content"] for row in replay] == [
+                msg["content"] for msg in messages
+            ]
+            assert sum(len(row["content"]) for row in replay) <= 200_000
+            assert sum(
+                "<persisted-output>" in row["content"] for row in replay
+            ) >= 2
+        finally:
+            db.close()
+
+    def test_mutated_persisted_tool_result_updates_same_db_row(self):
+        """Aggregate budgeting may bound a tool result after its crash-safe
+        incremental append. A second flush must update that row rather than
+        leaving resume with the pre-budget payload or appending a duplicate.
+        """
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SessionDB(db_path=Path(tmpdir) / "t.db")
+            try:
+                agent = _make_agent(db)
+                messages = [
+                    {
+                        "role": "tool",
+                        "tool_name": "terminal",
+                        "tool_call_id": "call-budget",
+                        "content": "ORIGINAL_BUDGET_TOKEN " + "x" * 42_000,
+                    },
+                ]
+
+                agent._flush_messages_to_session_db(messages, [])
+                messages[0]["content"] = (
+                    "<persisted-output>BOUNDED_BUDGET_TOKEN</persisted-output>"
+                )
+                agent._flush_messages_to_session_db(messages, [])
+
+                rows = db.get_messages_as_conversation(SESSION_ID)
+                assert len(rows) == 1
+                assert rows[0]["content"] == messages[0]["content"]
+                assert rows[0]["tool_call_id"] == "call-budget"
+                assert db.search_messages("ORIGINAL_BUDGET_TOKEN") == []
+                assert len(db.search_messages("BOUNDED_BUDGET_TOKEN")) == 1
+            finally:
+                db.close()
+
     def test_repair_shrunk_messages_below_history_length_still_persists_assistant(self):
         """When repair shortens messages below conversation_history, don't slice empty."""
         from hermes_state import SessionDB

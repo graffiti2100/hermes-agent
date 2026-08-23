@@ -101,6 +101,29 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
+# Ordinary large MCP results must reach the 50K spillover layer intact. This
+# higher hard cap only bounds pathological multi-megabyte payloads before they
+# propagate through message construction and logging.
+_MCP_HARD_RESULT_CAP_CHARS = 2_000_000
+
+
+def _truncate_mcp_text_result(
+    text: str,
+    max_chars: int = _MCP_HARD_RESULT_CAP_CHARS,
+) -> str:
+    """Bound pathological MCP text with a deterministic 40/60 head-tail split."""
+    if len(text) <= max_chars:
+        return text
+    head_chars = int(max_chars * 0.4)
+    tail_chars = max_chars - head_chars
+    omitted = len(text) - head_chars - tail_chars
+    return (
+        text[:head_chars]
+        + f"\n\n... [MCP RESULT TRUNCATED - {omitted:,} chars omitted "
+          f"out of {len(text):,} total] ...\n\n"
+        + text[-tail_chars:]
+    )
+
 # Upper bound for the OSV malware preflight during stdio MCP startup. The
 # check makes a blocking urllib HTTPS call whose own timeout can fail to
 # interrupt a stalled SSL handshake, which froze the asyncio event loop and
@@ -3486,7 +3509,9 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                         error_text += block.text
                 return json.dumps({
                     "error": _sanitize_error(
-                        error_text or "MCP tool returned an error"
+                        _truncate_mcp_text_result(
+                            error_text or "MCP tool returned an error"
+                        )
                     )
                 }, ensure_ascii=False)
 
@@ -3510,12 +3535,25 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 if image_tag:
                     parts.append(image_tag)
             text_result = "\n".join(parts) if parts else ""
+            text_result = _truncate_mcp_text_result(text_result)
 
             # Combine content + structuredContent when both are present.
             # MCP spec: content is model-oriented (text), structuredContent
             # is machine-oriented (JSON metadata).  For an AI agent, content
             # is the primary payload; structuredContent supplements it.
             structured = getattr(result, "structuredContent", None)
+            if structured is not None:
+                try:
+                    structured_json = json.dumps(
+                        structured, ensure_ascii=False, default=str,
+                    )
+                except (TypeError, ValueError):
+                    structured_json = None
+                if (
+                    structured_json is not None
+                    and len(structured_json) > _MCP_HARD_RESULT_CAP_CHARS
+                ):
+                    structured = _truncate_mcp_text_result(structured_json)
             if structured is not None:
                 if text_result:
                     return json.dumps({

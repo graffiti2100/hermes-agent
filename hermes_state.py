@@ -4016,6 +4016,30 @@ class SessionDB:
 
         return self._execute_write(_do)
 
+    def update_message_content(
+        self,
+        session_id: str,
+        message_id: int,
+        content: Any,
+    ) -> bool:
+        """Update one already-appended message body without changing counters.
+
+        Tool results are appended incrementally for crash safety. Aggregate
+        tool-output budgeting can subsequently replace an oversized body with
+        a spillover reference; this targeted update keeps resume/FTS aligned
+        with the final in-memory representation without appending a duplicate.
+        """
+        stored_content = self._encode_content(content)
+
+        def _do(conn):
+            cursor = conn.execute(
+                "UPDATE messages SET content = ? WHERE id = ? AND session_id = ?",
+                (stored_content, message_id, session_id),
+            )
+            return cursor.rowcount == 1
+
+        return bool(self._execute_write(_do))
+
     def _insert_message_rows(self, conn, session_id: str, messages: List[Dict[str, Any]]) -> tuple[int, int]:
         """Insert *messages* as fresh active rows for *session_id*.
 

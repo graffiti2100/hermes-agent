@@ -6,10 +6,11 @@ Per-tool resolution: pinned > config overrides > registry > default.
 from dataclasses import dataclass, field
 from typing import Dict
 
-# Tools whose thresholds must never be overridden.
-# read_file=inf prevents infinite persist->read->persist loops.
+# Tools whose thresholds must never be overridden. ``read_file`` deliberately
+# is not pinned to infinity: tool_result_storage bounds oversized reads inline
+# without creating another spill file, preventing both context re-expansion
+# and persist->read->persist recursion.
 PINNED_THRESHOLDS: Dict[str, float] = {
-    "read_file": float("inf"),
 }
 
 # Defaults matching the current hardcoded values in tool_result_storage.py.
@@ -17,6 +18,26 @@ PINNED_THRESHOLDS: Dict[str, float] = {
 DEFAULT_RESULT_SIZE_CHARS: int = 100_000
 DEFAULT_TURN_BUDGET_CHARS: int = 200_000
 DEFAULT_PREVIEW_SIZE_CHARS: int = 1_500
+DEFAULT_MCP_RESULT_SIZE_CHARS: int = 50_000
+MCP_TOOL_PREFIX: str = "mcp_"
+
+
+def _configured_mcp_result_size() -> int:
+    """Read the MCP spill threshold through the sanctioned readonly loader."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        data = load_config_readonly()
+        block = data.get("tool_budget") if isinstance(data, dict) else None
+        if isinstance(block, dict):
+            raw = block.get("mcp_result_size_chars")
+            if raw is not None:
+                value = int(raw)
+                if value > 0:
+                    return value
+    except Exception:
+        pass
+    return DEFAULT_MCP_RESULT_SIZE_CHARS
 
 
 @dataclass(frozen=True)
@@ -32,6 +53,7 @@ class BudgetConfig:
     default_result_size: int = DEFAULT_RESULT_SIZE_CHARS
     turn_budget: int = DEFAULT_TURN_BUDGET_CHARS
     preview_size: int = DEFAULT_PREVIEW_SIZE_CHARS
+    mcp_result_size: int = DEFAULT_MCP_RESULT_SIZE_CHARS
     tool_overrides: Dict[str, int] = field(default_factory=dict)
 
     def resolve_threshold(self, tool_name: str) -> int | float:
@@ -50,6 +72,8 @@ class BudgetConfig:
             return PINNED_THRESHOLDS[tool_name]
         if tool_name in self.tool_overrides:
             return self.tool_overrides[tool_name]
+        if tool_name.startswith(MCP_TOOL_PREFIX):
+            return min(self.mcp_result_size, self.default_result_size)
         from tools.registry import registry
         registry_value = registry.get_max_result_size(tool_name, default=self.default_result_size)
         if registry_value == float("inf"):
@@ -95,8 +119,12 @@ def budget_for_context_window(context_length: int | None) -> BudgetConfig:
     small models proportionally to their window, floored so a usable preview
     always survives.
     """
+    mcp_result_size = _configured_mcp_result_size()
+
     if not context_length or context_length <= 0:
-        return DEFAULT_BUDGET
+        if mcp_result_size == DEFAULT_MCP_RESULT_SIZE_CHARS:
+            return DEFAULT_BUDGET
+        return BudgetConfig(mcp_result_size=mcp_result_size)
 
     window_chars = context_length * _CHARS_PER_TOKEN
     per_result = int(window_chars * _PER_RESULT_WINDOW_FRACTION)
@@ -111,4 +139,5 @@ def budget_for_context_window(context_length: int | None) -> BudgetConfig:
         default_result_size=per_result,
         turn_budget=per_turn,
         preview_size=DEFAULT_PREVIEW_SIZE_CHARS,
+        mcp_result_size=mcp_result_size,
     )

@@ -36,6 +36,7 @@ from agent.tool_dispatch_helpers import (
     _is_multimodal_tool_result,
     _multimodal_text_summary,
     _append_subdir_hint_to_multimodal,
+    _maybe_append_elision_notice,
     make_tool_result_message,
 )
 from tools.terminal_tool import (
@@ -109,6 +110,25 @@ def _flush_session_db_after_tool_progress(
         agent._flush_messages_to_session_db(messages)
     except Exception as exc:
         logger.warning("Incremental tool-call persistence failed after %s: %s", stage, exc)
+
+
+def _enforce_turn_budget_and_reconcile(
+    agent,
+    messages: list,
+    tool_messages: list[dict],
+    *,
+    env,
+    config,
+) -> None:
+    """Bound a tool round and reconcile any changed incremental DB rows."""
+    before = [msg.get("content") for msg in tool_messages]
+    enforce_turn_budget(tool_messages, env=env, config=config)
+    if any(msg.get("content") != old for msg, old in zip(tool_messages, before)):
+        _flush_session_db_after_tool_progress(
+            agent,
+            messages,
+            stage="aggregate tool-result budgeting",
+        )
 
 
 def _ra():
@@ -909,6 +929,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             except Exception as cb_err:
                 logging.debug(f"Tool complete callback error: {cb_err}")
 
+        function_result = _maybe_append_elision_notice(name, function_result)
         function_result = maybe_persist_tool_result(
             content=function_result,
             tool_name=name,
@@ -951,7 +972,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     num_tools = len(parsed_calls)
     if num_tools > 0:
         turn_tool_msgs = messages[-num_tools:]
-        enforce_turn_budget(turn_tool_msgs, env=get_active_env(effective_task_id), config=_tool_budget)
+        _enforce_turn_budget_and_reconcile(
+            agent,
+            messages,
+            turn_tool_msgs,
+            env=get_active_env(effective_task_id),
+            config=_tool_budget,
+        )
 
     # ── /steer injection ──────────────────────────────────────────────
     # Append any pending user steer text to the last tool result so the
@@ -1565,6 +1592,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             except Exception as cb_err:
                 logging.debug(f"Tool complete callback error: {cb_err}")
 
+        function_result = _maybe_append_elision_notice(function_name, function_result)
         function_result = maybe_persist_tool_result(
             content=function_result,
             tool_name=function_name,
@@ -1629,7 +1657,13 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     # ── Per-turn aggregate budget enforcement ─────────────────────────
     num_tools_seq = len(assistant_message.tool_calls)
     if num_tools_seq > 0:
-        enforce_turn_budget(messages[-num_tools_seq:], env=get_active_env(effective_task_id), config=_tool_budget)
+        _enforce_turn_budget_and_reconcile(
+            agent,
+            messages,
+            messages[-num_tools_seq:],
+            env=get_active_env(effective_task_id),
+            config=_tool_budget,
+        )
 
     # ── /steer injection ──────────────────────────────────────────────
     # See _execute_tool_calls_parallel for the rationale. Same hook,

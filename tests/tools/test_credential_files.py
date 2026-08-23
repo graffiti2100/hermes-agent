@@ -451,6 +451,18 @@ class TestMapCachePathToContainer:
             == "/root/.hermes/cache/images/generated.png"
         )
 
+    def test_maps_tool_result_spillover_path(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / ".hermes"
+        spill_dir = hermes_home / "cache" / "spillover"
+        spill_dir.mkdir(parents=True)
+        host_path = str(spill_dir / "call_123.txt")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+        assert (
+            map_cache_path_to_container(host_path)
+            == "/root/.hermes/cache/spillover/call_123.txt"
+        )
+
     def test_custom_container_base_for_remote_home(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / ".hermes"
         img_dir = hermes_home / "cache" / "images"

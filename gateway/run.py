@@ -20099,6 +20099,7 @@ def _start_gateway_housekeeping(stop_event: threading.Event, adapters=None, loop
     """
     from gateway.platforms.base import cleanup_image_cache, cleanup_document_cache
     from hermes_cli.debug import _sweep_expired_pastes
+    from tools.tool_result_storage import cleanup_spillover_cache
 
     IMAGE_CACHE_EVERY = 60   # ticks — once per hour at default 60s interval
     CHANNEL_DIR_EVERY = 5    # ticks — every 5 minutes
@@ -20140,6 +20141,12 @@ def _start_gateway_housekeeping(stop_event: threading.Event, adapters=None, loop
                     logger.info("Document cache cleanup: removed %d stale file(s)", removed)
             except Exception as e:
                 logger.debug("Document cache cleanup error: %s", e)
+            try:
+                removed = cleanup_spillover_cache(max_age_hours=24)
+                if removed:
+                    logger.info("Spillover cleanup: removed %d stale file(s)", removed)
+            except Exception as e:
+                logger.debug("Spillover cleanup error: %s", e)
 
         if tick_count % PASTE_SWEEP_EVERY == 0:
             try:

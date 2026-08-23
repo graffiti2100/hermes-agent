@@ -378,7 +378,10 @@ def make_tool_result_message(name: str, content: Any, tool_call_id: str) -> dict
     The outer list itself is rebuilt rather than returned by identity, so
     callers should compare by value, not by ``is``.
     """
-    wrapped = _maybe_wrap_untrusted(name, content)
+    # Detect explicit provider-side elision on the raw payload before adding
+    # the untrusted-data wrapper, so the warning remains inside that boundary
+    # and is generated once at message construction time (cache-stable).
+    wrapped = _maybe_wrap_untrusted(name, _maybe_append_elision_notice(name, content))
     return {
         "role": "tool",
         "name": name,
@@ -417,6 +420,38 @@ def _is_untrusted_tool(name: Optional[str]) -> bool:
     if name in _UNTRUSTED_TOOL_NAMES:
         return True
     return any(name.startswith(p) for p in _UNTRUSTED_TOOL_PREFIXES)
+
+
+_UPSTREAM_ELISION_PATTERNS = (
+    re.compile(r"\.\.\.\s*\d+\s+more\s+items?", re.IGNORECASE),
+    re.compile(r'"has_more"\s*:\s*true', re.IGNORECASE),
+    re.compile(r"saved to sandbox", re.IGNORECASE),
+    re.compile(r"data_preview", re.IGNORECASE),
+)
+_ELISION_SCAN_MIN_CHARS = 1_000
+_ELISION_SCAN_MAX_CHARS = 65_536
+_UPSTREAM_ELISION_NOTICE = (
+    '\n[hermes note: this result contains provider-side elision markers '
+    '(for example "...N more items" or has_more:true). The data shown is '
+    'INCOMPLETE; page or fetch the remainder before treating it as complete.]'
+)
+
+
+def _detect_upstream_elision(content: Any) -> bool:
+    """Return whether bounded scanning finds an explicit elision marker."""
+    if not isinstance(content, str) or len(content) < _ELISION_SCAN_MIN_CHARS:
+        return False
+    window = content[:_ELISION_SCAN_MAX_CHARS]
+    return any(pattern.search(window) for pattern in _UPSTREAM_ELISION_PATTERNS)
+
+
+def _maybe_append_elision_notice(name: str, content: Any) -> Any:
+    """Label incomplete untrusted results without rewriting ordinary output."""
+    if isinstance(content, str) and _UPSTREAM_ELISION_NOTICE in content:
+        return content
+    if _is_untrusted_tool(name) and _detect_upstream_elision(content):
+        return content + _UPSTREAM_ELISION_NOTICE
+    return content
 
 
 def _neutralize_delimiters(content: str) -> str:
@@ -499,5 +534,7 @@ __all__ = [
     "_extract_landed_file_mutation_paths",
     "_extract_error_preview",
     "_trajectory_normalize_msg",
+    "_detect_upstream_elision",
+    "_maybe_append_elision_notice",
     "make_tool_result_message",
 ]

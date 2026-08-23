@@ -13,6 +13,7 @@ import pytest
 
 from tools.budget_config import (
     DEFAULT_BUDGET,
+    DEFAULT_MCP_RESULT_SIZE_CHARS,
     DEFAULT_PREVIEW_SIZE_CHARS,
     DEFAULT_RESULT_SIZE_CHARS,
     DEFAULT_TURN_BUDGET_CHARS,
@@ -39,16 +40,18 @@ class TestModuleConstants:
     def test_default_preview_size(self):
         assert DEFAULT_PREVIEW_SIZE_CHARS == 1_500
 
+    def test_default_mcp_result_size(self):
+        assert DEFAULT_MCP_RESULT_SIZE_CHARS == 50_000
+
 
 class TestPinnedThresholds:
     """PINNED_THRESHOLDS – tools whose values must never be overridden."""
 
-    def test_read_file_is_inf(self):
-        assert PINNED_THRESHOLDS["read_file"] == float("inf")
-        assert math.isinf(PINNED_THRESHOLDS["read_file"])
+    def test_read_file_is_not_pinned_to_infinity(self):
+        assert "read_file" not in PINNED_THRESHOLDS
 
-    def test_pinned_is_not_empty(self):
-        assert len(PINNED_THRESHOLDS) >= 1
+    def test_no_default_threshold_is_infinite(self):
+        assert not any(math.isinf(value) for value in PINNED_THRESHOLDS.values())
 
 
 # ---------------------------------------------------------------------------
@@ -139,16 +142,24 @@ class TestResolveThreshold:
     """Priority: pinned > tool_overrides > registry > default."""
 
     def test_pinned_wins_over_override(self):
-        """Even if tool_overrides contains read_file, pinned value wins."""
-        cfg = BudgetConfig(tool_overrides={"read_file": 1})
-        result = cfg.resolve_threshold("read_file")
-        assert result == float("inf")
+        """An explicitly pinned value still wins over a config override."""
+        with patch.dict(PINNED_THRESHOLDS, {"pinned_tool": 99}, clear=True):
+            cfg = BudgetConfig(tool_overrides={"pinned_tool": 1})
+            assert cfg.resolve_threshold("pinned_tool") == 99
 
     def test_tool_override_wins_over_default(self):
         """tool_overrides should be returned before falling back to registry."""
         cfg = BudgetConfig(tool_overrides={"my_tool": 42})
         result = cfg.resolve_threshold("my_tool")
         assert result == 42
+
+    def test_mcp_tools_use_tighter_default(self):
+        cfg = BudgetConfig()
+        assert cfg.resolve_threshold("mcp_example_search") == 50_000
+
+    def test_mcp_threshold_is_capped_by_scaled_default(self):
+        cfg = BudgetConfig(default_result_size=30_000)
+        assert cfg.resolve_threshold("mcp_example_search") == 30_000
 
     @patch("tools.registry.registry")
     def test_falls_back_to_registry(self, mock_registry):
@@ -171,10 +182,11 @@ class TestResolveThreshold:
             "unknown_tool", default=50_000
         )
 
-    def test_pinned_read_file_returns_inf(self):
-        """Canonical case: read_file must always return inf."""
+    @patch("tools.registry.registry")
+    def test_read_file_uses_bounded_registry_threshold(self, mock_registry):
+        mock_registry.get_max_result_size.return_value = 100_000
         cfg = BudgetConfig()
-        assert cfg.resolve_threshold("read_file") == float("inf")
+        assert cfg.resolve_threshold("read_file") == 100_000
 
     @patch("tools.registry.registry")
     def test_registry_value_capped_at_default(self, mock_registry):
@@ -255,3 +267,12 @@ class TestBudgetForContextWindow:
         threshold = cfg.resolve_threshold("mcp_firecrawl_firecrawl_search")
         assert threshold < huge_len
         assert cfg.default_result_size < huge_len
+
+    def test_configured_mcp_threshold_uses_readonly_loader(self):
+        with patch(
+            "hermes_cli.config.load_config_readonly",
+            return_value={"tool_budget": {"mcp_result_size_chars": 40_000}},
+        ):
+            cfg = budget_for_context_window(200_000)
+        assert cfg.mcp_result_size == 40_000
+        assert cfg.resolve_threshold("mcp_example_search") == 40_000

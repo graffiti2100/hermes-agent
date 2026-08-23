@@ -1,5 +1,7 @@
 """Tests for tools/tool_result_storage.py -- 3-layer tool result persistence."""
 
+import os
+import time
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -18,8 +20,10 @@ from tools.tool_result_storage import (
     _resolve_storage_dir,
     _safe_result_filename,
     _write_to_sandbox,
+    cleanup_spillover_cache,
     enforce_turn_budget,
     generate_preview,
+    get_spillover_dir,
     maybe_persist_tool_result,
 )
 
@@ -39,18 +43,21 @@ class TestGeneratePreview:
         assert len(preview) <= 2000
         assert has_more is True
 
-    def test_truncates_at_newline_boundary(self):
-        # 1500 chars + newline + 600 chars  (past halfway)
-        text = "a" * 1500 + "\n" + "b" * 600
-        preview, has_more = generate_preview(text, max_chars=2000)
-        assert preview == "a" * 1500 + "\n"
+    def test_long_content_preserves_head_and_tail(self):
+        text = "HEAD_MARKER\n" + "middle\n" * 1000 + "TAIL_MARKER"
+        preview, has_more = generate_preview(text, max_chars=400)
+        assert preview.startswith("HEAD_MARKER")
+        assert preview.endswith("TAIL_MARKER")
+        assert "middle omitted" in preview
+        assert len(preview) <= 400
         assert has_more is True
 
-    def test_ignores_early_newline(self):
-        # Newline at position 100, well before halfway of 2000
-        text = "a" * 100 + "\n" + "b" * 3000
-        preview, has_more = generate_preview(text, max_chars=2000)
-        assert len(preview) == 2000
+    def test_unicode_head_and_tail_remain_valid(self):
+        text = "開頭🧪" + "測試資料" * 2000 + "結尾✅"
+        preview, has_more = generate_preview(text, max_chars=300)
+        assert preview.startswith("開頭🧪")
+        assert preview.endswith("結尾✅")
+        preview.encode("utf-8")
         assert has_more is True
 
     def test_empty_content(self):
@@ -252,7 +259,11 @@ class TestMaybePersistToolResult:
         """Content is persisted verbatim — no JSON extraction."""
         import json
         env = MagicMock()
-        env.execute.return_value = {"output": "", "returncode": 0}
+        env.execute.side_effect = [
+            {"output": "", "returncode": 1},  # mounted-path probe
+            {"output": "", "returncode": 0},  # fallback sandbox copy
+        ]
+        env.get_temp_dir.return_value = ""
         raw = "line1\nline2\n" * 5_000
         content = json.dumps({"output": raw, "exit_code": 0, "error": None})
         result = maybe_persist_tool_result(
@@ -265,9 +276,12 @@ class TestMaybePersistToolResult:
         assert PERSISTED_OUTPUT_TAG in result
         # Content is delivered through stdin (no longer embedded in the
         # command string — see test_large_content_via_stdin for why).
-        assert env.execute.call_args[1]["stdin_data"] == content
+        assert env.execute.call_args_list[-1][1]["stdin_data"] == content
 
-    def test_above_threshold_no_env_truncates_inline(self):
+    def test_above_threshold_no_env_persists_to_host_spillover(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        import tools.tool_result_storage as trs
+        monkeypatch.setattr(trs, "_spillover_pruned_once", False)
         content = "x" * 60_000
         result = maybe_persist_tool_result(
             content=content,
@@ -276,8 +290,10 @@ class TestMaybePersistToolResult:
             env=None,
             threshold=30_000,
         )
-        assert PERSISTED_OUTPUT_TAG not in result
-        assert "Truncated" in result
+        spill_file = get_spillover_dir() / "tc_789.txt"
+        assert PERSISTED_OUTPUT_TAG in result
+        assert spill_file.read_text(encoding="utf-8") == content
+        assert str(spill_file) in result
         assert len(result) < len(content)
 
     def test_env_write_failure_falls_back_to_truncation(self):
@@ -307,18 +323,25 @@ class TestMaybePersistToolResult:
         )
         assert "Truncated" in result
 
-    def test_read_file_never_persisted(self):
-        """read_file has threshold=inf, should never be persisted."""
+    def test_large_read_file_is_bounded_without_recursive_persist(
+        self, tmp_path, monkeypatch,
+    ):
+        """Recovery reads are bounded inline and never create another spill."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
         env = MagicMock()
-        content = "x" * 200_000
+        content = "READ_HEAD" + "x" * 200_000 + "READ_TAIL"
         result = maybe_persist_tool_result(
             content=content,
             tool_name="read_file",
             tool_use_id="tc_rf",
             env=env,
-            threshold=float("inf"),
+            threshold=100_000,
         )
-        assert result == content
+        assert result.startswith("READ_HEAD")
+        assert "READ_TAIL" in result
+        assert "Bounded read_file result" in result
+        assert "offset and limit" in result
+        assert not get_spillover_dir().exists()
         env.execute.assert_not_called()
 
     def test_uses_registry_threshold_when_not_provided(self):
@@ -392,7 +415,10 @@ class TestMaybePersistToolResult:
 
     def test_tool_use_id_cannot_escape_storage_dir(self):
         env = MagicMock()
-        env.execute.return_value = {"output": "", "returncode": 0}
+        env.execute.side_effect = [
+            {"output": "", "returncode": 1},
+            {"output": "", "returncode": 0},
+        ]
         env.get_temp_dir.return_value = ""
         content = "x" * 60_000
         result = maybe_persist_tool_result(
@@ -402,8 +428,8 @@ class TestMaybePersistToolResult:
             env=env,
             threshold=30_000,
         )
-        cmd = env.execute.call_args[0][0]
-        target = cmd.split("cat > ", 1)[1].split(" <<", 1)[0]
+        cmd = env.execute.call_args_list[-1][0][0]
+        target = cmd.split("cat > ", 1)[1]
 
         assert "Full output saved to: /tmp/hermes-results/outside_whoami_x_" in result
         assert "/tmp/hermes-results/../" not in result
@@ -426,9 +452,26 @@ class TestMaybePersistToolResult:
         )
         assert "DISTINCTIVE_START_MARKER" in result
 
+    def test_preview_includes_distinctive_tail(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        content = "DISTINCTIVE_START_MARKER" + "x" * 60_000 + "TRACEBACK_TAIL_MARKER"
+        result = maybe_persist_tool_result(
+            content=content,
+            tool_name="terminal",
+            tool_use_id="tc_tail",
+            env=None,
+            threshold=30_000,
+        )
+        assert "DISTINCTIVE_START_MARKER" in result
+        assert "TRACEBACK_TAIL_MARKER" in result
+        assert "middle omitted" in result
+
     def test_env_temp_dir_changes_persisted_path(self):
         env = MagicMock()
-        env.execute.return_value = {"output": "", "returncode": 0}
+        env.execute.side_effect = [
+            {"output": "", "returncode": 1},
+            {"output": "", "returncode": 0},
+        ]
         env.get_temp_dir.return_value = "/data/data/com.termux/files/usr/tmp"
         content = "x" * 60_000
         result = maybe_persist_tool_result(
@@ -439,7 +482,7 @@ class TestMaybePersistToolResult:
             threshold=30_000,
         )
         assert "/data/data/com.termux/files/usr/tmp/hermes-results/tc_termux.txt" in result
-        cmd = env.execute.call_args[0][0]
+        cmd = env.execute.call_args_list[-1][0][0]
         assert "mkdir -p /data/data/com.termux/files/usr/tmp/hermes-results" in cmd
 
     def test_threshold_zero_forces_persist(self):
@@ -527,6 +570,28 @@ class TestEnforceTurnBudget:
     def test_empty_messages(self):
         result = enforce_turn_budget([], env=None, config=BudgetConfig(turn_budget=200_000))
         assert result == []
+
+
+class TestSpilloverCleanup:
+    @pytest.fixture(autouse=True)
+    def _isolated_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        import tools.tool_result_storage as trs
+        monkeypatch.setattr(trs, "_spillover_pruned_once", False)
+
+    def test_removes_only_files_older_than_24_hours(self):
+        spill_dir = get_spillover_dir()
+        spill_dir.mkdir(parents=True)
+        old = spill_dir / "old.txt"
+        recent = spill_dir / "recent.txt"
+        old.write_text("old", encoding="utf-8")
+        recent.write_text("recent", encoding="utf-8")
+        stale = time.time() - (25 * 3600)
+        os.utime(old, (stale, stale))
+
+        assert cleanup_spillover_cache(max_age_hours=24) == 1
+        assert not old.exists()
+        assert recent.exists()
 
 
 # ── Per-tool threshold integration ────────────────────────────────────

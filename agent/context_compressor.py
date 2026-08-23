@@ -89,6 +89,14 @@ LEGACY_SUMMARY_PREFIX = "[CONTEXT SUMMARY]:"
 # "is_compressed_summary" would reach the wire and trip exactly that.
 COMPRESSED_SUMMARY_METADATA_KEY = "_compressed_summary"
 _DB_PERSISTED_MARKER = "_db_persisted"
+_DB_PERSISTED_METADATA_PREFIX = "_db_persisted"
+
+
+def _drop_persistence_metadata(msg: Dict[str, Any]) -> None:
+    """Remove row-local persistence identity from a copied message."""
+    for key in tuple(msg):
+        if key.startswith(_DB_PERSISTED_METADATA_PREFIX):
+            msg.pop(key, None)
 
 
 def _fresh_compaction_message_copy(msg: Dict[str, Any]) -> Dict[str, Any]:
@@ -106,7 +114,7 @@ def _fresh_compaction_message_copy(msg: Dict[str, Any]) -> Dict[str, Any]:
     a future refactor adds.
     """
     fresh = msg.copy()
-    fresh.pop(_DB_PERSISTED_MARKER, None)
+    _drop_persistence_metadata(fresh)
     return fresh
 
 
@@ -126,7 +134,7 @@ def _strip_persistence_markers(messages: List[Dict[str, Any]]) -> None:
     """
     for msg in messages:
         if isinstance(msg, dict):
-            msg.pop(_DB_PERSISTED_MARKER, None)
+            _drop_persistence_metadata(msg)
 
 
 # Appended to every standalone summary message (and to the merged-into-tail

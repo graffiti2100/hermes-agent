@@ -438,6 +438,16 @@ compression:
   # auxiliary section below (auxiliary.compression.provider / model).
 
 # =============================================================================
+# Tool-result spillover budget (optional)
+# =============================================================================
+# Oversized results are stored under $HERMES_HOME/cache/spillover for up to
+# 24 hours; only a bounded head+tail preview and recovery path enter history.
+# MCP tools use a tighter threshold than the generic 100K default.
+#
+# tool_budget:
+#   mcp_result_size_chars: 50000
+
+# =============================================================================
 # Anthropic prompt caching TTL
 # =============================================================================
 # When prompt caching is active (Claude via OpenRouter or native Anthropic),
