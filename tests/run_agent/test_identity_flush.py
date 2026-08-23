@@ -1,5 +1,6 @@
 """Regression tests for identity-based SessionDB flushing (#46053)."""
 
+import hashlib
 import os
 import tempfile
 from pathlib import Path
@@ -39,7 +40,7 @@ class TestIdentityFlush:
         """
         from hermes_state import SessionDB
         from tools.budget_config import BudgetConfig
-        from tools.tool_result_storage import enforce_turn_budget
+        from agent.tool_executor import _enforce_turn_budget_and_reconcile
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
         db = SessionDB(db_path=tmp_path / "aggregate.db")
@@ -55,12 +56,13 @@ class TestIdentityFlush:
                 })
                 agent._flush_messages_to_session_db(messages, [])
 
-            enforce_turn_budget(
+            _enforce_turn_budget_and_reconcile(
+                agent,
+                messages,
                 messages,
                 env=None,
                 config=BudgetConfig(turn_budget=200_000),
             )
-            agent._flush_messages_to_session_db(messages, [])
 
             replay = db.get_messages_as_conversation(SESSION_ID)
             assert len(replay) == 6
@@ -98,7 +100,12 @@ class TestIdentityFlush:
                 messages[0]["content"] = (
                     "<persisted-output>BOUNDED_BUDGET_TOKEN</persisted-output>"
                 )
-                agent._flush_messages_to_session_db(messages, [])
+                messages[0]["_db_persisted_content_dirty"] = True
+                with patch("run_agent.hashlib.sha256", wraps=hashlib.sha256) as sha256:
+                    agent._flush_messages_to_session_db(messages, [])
+
+                sha256.assert_called_once()
+                assert "_db_persisted_content_dirty" not in messages[0]
 
                 rows = db.get_messages_as_conversation(SESSION_ID)
                 assert len(rows) == 1
@@ -106,6 +113,64 @@ class TestIdentityFlush:
                 assert rows[0]["tool_call_id"] == "call-budget"
                 assert db.search_messages("ORIGINAL_BUDGET_TOKEN") == []
                 assert len(db.search_messages("BOUNDED_BUDGET_TOKEN")) == 1
+            finally:
+                db.close()
+
+    def test_failed_dirty_row_update_remains_retryable(self):
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SessionDB(db_path=Path(tmpdir) / "t.db")
+            try:
+                agent = _make_agent(db)
+                messages = [{
+                    "role": "tool",
+                    "tool_name": "terminal",
+                    "tool_call_id": "retry-dirty",
+                    "content": "before",
+                }]
+                agent._flush_messages_to_session_db(messages, [])
+                messages[0]["content"] = "after"
+                messages[0]["_db_persisted_content_dirty"] = True
+
+                with patch.object(db, "update_message_content", return_value=False):
+                    agent._flush_messages_to_session_db(messages, [])
+                assert messages[0]["_db_persisted_content_dirty"] is True
+                assert _contents(db) == ["before"]
+
+                agent._flush_messages_to_session_db(messages, [])
+                assert "_db_persisted_content_dirty" not in messages[0]
+                assert _contents(db) == ["after"]
+            finally:
+                db.close()
+
+    def test_clean_historical_tool_messages_are_not_rehashed(self):
+        """Only explicitly dirty persisted tool rows need content hashing."""
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SessionDB(db_path=Path(tmpdir) / "t.db")
+            try:
+                agent = _make_agent(db)
+                messages = [
+                    {
+                        "role": "tool",
+                        "tool_name": "terminal",
+                        "tool_call_id": f"clean-{index}",
+                        "content": "x" * 1_800,
+                    }
+                    for index in range(1_000)
+                ]
+                agent._flush_messages_to_session_db(messages, [])
+
+                # Resumed history has persisted markers but no process-local
+                # row identity. Clean current-process rows have row identities;
+                # neither class should be rehashed on an unchanged flush.
+                messages[0].pop("_db_persisted_row_id")
+                with patch("run_agent.hashlib.sha256", wraps=hashlib.sha256) as sha256:
+                    agent._flush_messages_to_session_db(messages, [])
+
+                sha256.assert_not_called()
             finally:
                 db.close()
 

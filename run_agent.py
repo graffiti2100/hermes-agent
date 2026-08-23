@@ -261,6 +261,7 @@ _MAX_TOOL_WORKERS = 8
 _DB_PERSISTED_MARKER = "_db_persisted"
 _DB_PERSISTED_ROW_ID = "_db_persisted_row_id"
 _DB_PERSISTED_CONTENT_DIGEST = "_db_persisted_content_digest"
+_DB_PERSISTED_CONTENT_DIRTY = "_db_persisted_content_dirty"
 
 
 # Guard so the OpenRouter metadata pre-warm thread is only spawned once per
@@ -1842,10 +1843,19 @@ class AIAgent:
                     # does not re-expand context and no duplicate is created.
                     if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
                         row_id = msg.get(_DB_PERSISTED_ROW_ID)
-                        content_digest = hashlib.sha256(
-                            msg["content"].encode("utf-8", errors="surrogatepass")
-                        ).hexdigest()
-                        if row_id is not None and content_digest != msg.get(_DB_PERSISTED_CONTENT_DIGEST):
+                        is_dirty = bool(msg.get(_DB_PERSISTED_CONTENT_DIRTY))
+                        if row_id is None:
+                            # Resumed history has no process-local row identity,
+                            # so targeted reconciliation is impossible and a
+                            # content digest would be wasted work.
+                            msg.pop(_DB_PERSISTED_CONTENT_DIRTY, None)
+                        elif is_dirty:
+                            content_digest = hashlib.sha256(
+                                msg["content"].encode("utf-8", errors="surrogatepass")
+                            ).hexdigest()
+                            if content_digest == msg.get(_DB_PERSISTED_CONTENT_DIGEST):
+                                msg.pop(_DB_PERSISTED_CONTENT_DIRTY, None)
+                                continue
                             updated = self._session_db.update_message_content(
                                 session_id=self.session_id,
                                 message_id=row_id,
@@ -1853,6 +1863,7 @@ class AIAgent:
                             )
                             if updated:
                                 msg[_DB_PERSISTED_CONTENT_DIGEST] = content_digest
+                                msg.pop(_DB_PERSISTED_CONTENT_DIRTY, None)
                     continue
                 # Already-durable messages: either carried over from the loaded
                 # history copy, or seeded by a caller. Stamp them so future

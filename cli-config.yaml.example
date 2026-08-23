@@ -443,6 +443,8 @@ compression:
 # Oversized results are stored under $HERMES_HOME/cache/spillover for up to
 # 24 hours; only a bounded head+tail preview and recovery path enter history.
 # MCP tools use a tighter threshold than the generic 100K default.
+# Pathological MCP payloads above the 2M hard cap are already partial before
+# spillover; their recovery file does not contain the complete upstream payload.
 #
 # tool_budget:
 #   mcp_result_size_chars: 50000

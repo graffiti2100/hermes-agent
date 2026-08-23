@@ -8,11 +8,13 @@ Defense against context-window overflow operates at three levels:
 
 2. **Per-result persistence** (maybe_persist_tool_result): After a tool
    returns, if its output exceeds the tool's registered threshold
-   (registry.get_max_result_size), the full output is written to canonical
-   host-side ``$HERMES_HOME/cache/spillover`` storage. The in-context content
-   is replaced with a bounded head+tail preview and recovery path. Remote
-   backends use the mounted/synced cache path when readable, with a sandbox
-   copy as fallback. Spillover files are normally cleaned after 24 hours.
+   (registry.get_max_result_size), the complete text received by this budget
+   layer is written to canonical host-side ``$HERMES_HOME/cache/spillover``
+   storage. An upstream provider or the pathological MCP hard cap may already
+   have made that text partial. The in-context content is replaced with a
+   bounded head+tail preview and recovery path. Remote backends use the
+   mounted/synced cache path when readable, with a sandbox copy as fallback.
+   Spillover files are normally cleaned after 24 hours.
 
 3. **Per-turn aggregate budget** (enforce_turn_budget): After all tool
    results in a single assistant turn are collected, if the total exceeds
@@ -47,6 +49,7 @@ _BUDGET_TOOL_NAME = "__budget_enforcement__"
 _UNSAFE_RESULT_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 _MAX_RESULT_FILENAME_STEM = 120
 _PREVIEW_OMISSION_MARKER = "\n... [middle omitted] ...\n"
+_MCP_HARD_TRUNCATION_MARKER = "MCP RESULT TRUNCATED -"
 
 _spillover_prune_lock = threading.Lock()
 _spillover_pruned_once = False
@@ -227,6 +230,7 @@ def _build_persisted_message(
     has_more: bool,
     original_size: int,
     file_path: str,
+    source_is_hard_capped_mcp: bool = False,
 ) -> str:
     """Build the <persisted-output> replacement block."""
     size_kb = original_size / 1024
@@ -237,7 +241,14 @@ def _build_persisted_message(
 
     msg = f"{PERSISTED_OUTPUT_TAG}\n"
     msg += f"This tool result was too large ({original_size:,} characters, {size_str}).\n"
-    msg += f"Full output saved to: {file_path}\n"
+    if source_is_hard_capped_mcp:
+        msg += f"Hard-capped partial MCP output saved to: {file_path}\n"
+        msg += (
+            "This spillover file preserves the text received by the budget layer, "
+            "but it does not contain the complete upstream MCP payload.\n"
+        )
+    else:
+        msg += f"Full output saved to: {file_path}\n"
     msg += (
         "Use read_file with offset/limit or execute_code to inspect it without "
         "re-requesting the remote API. Spillover files are temporary and are "
@@ -282,6 +293,10 @@ def maybe_persist_tool_result(
     if len(content) <= effective_threshold:
         return content
 
+    source_is_hard_capped_mcp = (
+        tool_name.startswith("mcp_")
+        and _MCP_HARD_TRUNCATION_MARKER in content
+    )
     preview, has_more = generate_preview(content, max_chars=config.preview_size)
 
     # Never spill a spillover recovery read into another spill file. Keep the
@@ -308,7 +323,13 @@ def maybe_persist_tool_result(
                 "Persisted large tool result: %s (%s, %d chars -> %s)",
                 tool_name, tool_use_id, len(content), host_path,
             )
-            return _build_persisted_message(preview, has_more, len(content), host_path)
+            return _build_persisted_message(
+                preview,
+                has_more,
+                len(content),
+                host_path,
+                source_is_hard_capped_mcp=source_is_hard_capped_mcp,
+            )
     elif env is not None:
         if host_path is not None:
             visible = _sandbox_visible_spillover_path(host_path, env)
@@ -317,7 +338,13 @@ def maybe_persist_tool_result(
                     "Persisted large tool result: %s (%s, %d chars -> %s [host: %s])",
                     tool_name, tool_use_id, len(content), visible, host_path,
                 )
-                return _build_persisted_message(preview, has_more, len(content), visible)
+                return _build_persisted_message(
+                    preview,
+                    has_more,
+                    len(content),
+                    visible,
+                    source_is_hard_capped_mcp=source_is_hard_capped_mcp,
+                )
 
         storage_dir = _resolve_storage_dir(env)
         remote_path = f"{storage_dir}/{filename}"
@@ -327,7 +354,13 @@ def maybe_persist_tool_result(
                     "Persisted large tool result: %s (%s, %d chars -> %s)",
                     tool_name, tool_use_id, len(content), remote_path,
                 )
-                return _build_persisted_message(preview, has_more, len(content), remote_path)
+                return _build_persisted_message(
+                    preview,
+                    has_more,
+                    len(content),
+                    remote_path,
+                    source_is_hard_capped_mcp=source_is_hard_capped_mcp,
+                )
         except Exception as exc:
             logger.warning("Sandbox write failed for %s: %s", tool_use_id, exc)
 
@@ -335,10 +368,17 @@ def maybe_persist_tool_result(
         "Inline-truncating large tool result: %s (%d chars, no sandbox write)",
         tool_name, len(content),
     )
+    if source_is_hard_capped_mcp:
+        failure_detail = (
+            "The available hard-capped MCP text could not be saved to "
+            "spillover or sandbox storage; the complete upstream MCP payload "
+            "was already unavailable."
+        )
+    else:
+        failure_detail = "Full output could not be saved to spillover or sandbox storage."
     return (
         f"{preview}\n\n"
-        f"[Truncated: tool response was {len(content):,} chars. "
-        f"Full output could not be saved to spillover or sandbox storage.]"
+        f"[Truncated: tool response was {len(content):,} chars. {failure_detail}]"
     )
 
 

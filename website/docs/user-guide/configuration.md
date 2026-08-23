@@ -696,6 +696,12 @@ The MCP threshold cannot exceed the context-scaled generic threshold. Hermes
 also labels explicit provider-side elision markers such as `has_more: true` so
 partial enumerations are not mistaken for complete results.
 
+Pathological MCP text payloads above the 2,000,000-character hard cap are
+bounded before they reach spillover. Their recovery file contains the
+deterministic hard-capped head-and-tail representation, not the complete
+upstream MCP payload; completeness-critical MCP workflows should use
+pagination, a source file, or a dedicated export artifact.
+
 ## Global Toolset Disable
 
 To suppress specific toolsets across the CLI and every gateway platform in one

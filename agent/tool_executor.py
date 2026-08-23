@@ -123,7 +123,16 @@ def _enforce_turn_budget_and_reconcile(
     """Bound a tool round and reconcile any changed incremental DB rows."""
     before = [msg.get("content") for msg in tool_messages]
     enforce_turn_budget(tool_messages, env=env, config=config)
-    if any(msg.get("content") != old for msg, old in zip(tool_messages, before)):
+    changed_messages = [
+        msg
+        for msg, old in zip(tool_messages, before)
+        if msg.get("content") != old
+    ]
+    if changed_messages:
+        run_agent = _ra()
+        for msg in changed_messages:
+            if msg.get(run_agent._DB_PERSISTED_MARKER):
+                msg[run_agent._DB_PERSISTED_CONTENT_DIRTY] = True
         _flush_session_db_after_tool_progress(
             agent,
             messages,
