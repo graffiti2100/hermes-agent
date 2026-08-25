@@ -1,0 +1,122 @@
+{
+  "schema": "terminal-orphan-p1-review-packet/v2",
+  "source_baseline_head": "e776cba914df71be166034ba410c014e4524a95c",
+  "source_baseline_tree": "07ab32f376808b13bd173d169e5a8aded6c9dcfc",
+  "scope": "bounded design rereview; selected complete source snapshots only; not a complete Git tree",
+  "files": [
+    {
+      "path": "hermes_state.py",
+      "git_blob_oid": "6159d300e1c08282300fa626146a5dedb6907744",
+      "canonical_blob_size": 350702,
+      "canonical_blob_sha256": "b54d42bd4320623657ed8a1119bd5c6d1a21612da6838270e9f918be446dd400"
+    },
+    {
+      "path": "agent/tool_executor.py",
+      "git_blob_oid": "4c5c2798049b3ca7f71c57db76ae07d9a45c28aa",
+      "canonical_blob_size": 91661,
+      "canonical_blob_sha256": "a607a5abe02ee22cff6008d49f3080002641fc0ee2c31dd15fac6cf45661c7b1"
+    },
+    {
+      "path": "agent/conversation_loop.py",
+      "git_blob_oid": "02717ed66aecf1640c3f96399d600072354d86f5",
+      "canonical_blob_size": 314053,
+      "canonical_blob_sha256": "e7b1914d063a2a2c7170abd8b760f46447b1494ac1572a1e320f16ffd3bfaf93"
+    },
+    {
+      "path": "agent/replay_cleanup.py",
+      "git_blob_oid": "12de7a5c7e9e8e822af7d7d692b76f29bc6a75a5",
+      "canonical_blob_size": 5602,
+      "canonical_blob_sha256": "7f8aae246af9f04f9f15d6ebdaf42e81e81a930f8872ff85ee5d73695d755953"
+    },
+    {
+      "path": "agent/turn_context.py",
+      "git_blob_oid": "7ebd259cbd1a4d35b4e2d223f68db3f72ebda1f0",
+      "canonical_blob_size": 23858,
+      "canonical_blob_sha256": "f3adc91739685ccf749ac97966c94791b7539654b85d1c0b17501b3c088d0c5f"
+    },
+    {
+      "path": "agent/chat_completion_helpers.py",
+      "git_blob_oid": "40ac6da9c2b0fedbe0bf211c857f9171b8a680d0",
+      "canonical_blob_size": 159572,
+      "canonical_blob_sha256": "a1369d36bf47d79f50be1c22f39d51a4c093994d54d90d8ce02bdae2db76d2d5"
+    },
+    {
+      "path": "agent/core_runtime/repository.py",
+      "git_blob_oid": "7ec092a4066deff54fdd3f84a0ada50eeb14f0a1",
+      "canonical_blob_size": 66973,
+      "canonical_blob_sha256": "c7d1db4a57e3284f8e0c9a9b859ea43adad3382d64134e21d3fe5bf10bc3f2a0"
+    },
+    {
+      "path": "agent/core_runtime/adoption.py",
+      "git_blob_oid": "2cd5b7f9ea2fa193d3edbb623dcbd129d03ee75c",
+      "canonical_blob_size": 44524,
+      "canonical_blob_sha256": "fbc59717774328b703162450bf70d0ed6fa7fcc0126dfa6700bd764aa30f2f73"
+    },
+    {
+      "path": "run_agent.py",
+      "git_blob_oid": "81d7df2bff9b9a50525a01abf1b4b36cfcaab44a",
+      "canonical_blob_size": 278818,
+      "canonical_blob_sha256": "9150bd1073f9e5c360079db2224c2c05b0f272e1b56a8399fe282730ae0ddc0e"
+    },
+    {
+      "path": "model_tools.py",
+      "git_blob_oid": "49f4ca004ceeadfdf05c552d66462c4bc5e49ec0",
+      "canonical_blob_size": 63480,
+      "canonical_blob_sha256": "89934ec37d0cd1ebd21f91ec036fa40fb23ad66bf705513f0f20dbb7497e672f"
+    },
+    {
+      "path": "tools/terminal_tool.py",
+      "git_blob_oid": "8d4e8e7e33ea0c671ba785d6824023cb9d47e58d",
+      "canonical_blob_size": 138534,
+      "canonical_blob_sha256": "30a31fa9d92317aa256f85ec6a30837d6e195269931c1abb88398893fe95ca83"
+    },
+    {
+      "path": "gateway/run.py",
+      "git_blob_oid": "5b6629f147428c82a5add1ef425082ee19ef53ff",
+      "canonical_blob_size": 1008915,
+      "canonical_blob_sha256": "9a7d1ef4c9f2579f57e06a5c8846308efaa1065e55d651cedaec8482c7c16b4b"
+    },
+    {
+      "path": "tui_gateway/server.py",
+      "git_blob_oid": "c9bc7cf987f3d4636fdbc22c46b89d9790cbad21",
+      "canonical_blob_size": 577598,
+      "canonical_blob_sha256": "e360ac51d155324c4170bbce9c291970db2223130f9ed06b529f404910d39ed8"
+    },
+    {
+      "path": "tui_gateway/slash_worker.py",
+      "git_blob_oid": "00e83bedf148789be3b6db094e97159b3f13580a",
+      "canonical_blob_size": 5651,
+      "canonical_blob_sha256": "17bbe9d6102749e63ccdde4cfc2b6b01d6671f3971e36addf477e422b5665078"
+    },
+    {
+      "path": "hermes_cli/continuation_leases.py",
+      "git_blob_oid": "673f6a39ea7adfaacd620599a583b65a5021522f",
+      "canonical_blob_size": 9877,
+      "canonical_blob_sha256": "a697526ab1fcaab756990a47acce1c219fbd307a1cf54100a7015fbecd381712"
+    },
+    {
+      "path": "hermes_cli/session_inbox.py",
+      "git_blob_oid": "cf74551686782d3f06e9a91c21581ade57ca7c01",
+      "canonical_blob_size": 7293,
+      "canonical_blob_sha256": "4b0dd1dbb4f45d14e02cad1c1559cab7760171edc45a7ef276685735df686a05"
+    },
+    {
+      "path": "docs/reviews/terminal-orphan-p1/p1-design-v2.md",
+      "git_blob_oid": "3e5fe64a89be983bcc98b6ece678fd277178a462",
+      "canonical_blob_size": 15918,
+      "canonical_blob_sha256": "6ee11ed6eacdb8b3725f60675a1c48d33ce1e811c6d0dbb428ad6c51c48b15e3"
+    },
+    {
+      "path": "docs/reviews/terminal-orphan-p1/pro-review-disposition.md",
+      "git_blob_oid": "e8d5deeabb8f1755b8920cdf479c03e09ce4f5fd",
+      "canonical_blob_size": 4508,
+      "canonical_blob_sha256": "4d352c46acfa3596d58b3be1f95f57a183bcafa6b765508729075cd7f7c1d924"
+    },
+    {
+      "path": "docs/reviews/terminal-orphan-p1/implementation-plan-v2.md",
+      "git_blob_oid": "a33d9e06330f79c0e8385139665c81d17ef26eaa",
+      "canonical_blob_size": 7138,
+      "canonical_blob_sha256": "5e77f95a43a30cd981e1a66734937a9b1e782733badc08cbfe4f91cf16f8764b"
+    }
+  ]
+}
