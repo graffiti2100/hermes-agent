@@ -44,7 +44,8 @@ from tools.interrupt import is_interrupted
 
 logger = logging.getLogger(__name__)
 
-_WINDOWS_POST_EXIT_DRAIN_GRACE_SECONDS = 0.35
+_WINDOWS_POST_EXIT_IDLE_GRACE_SECONDS = 0.30
+_WINDOWS_POST_EXIT_ABSOLUTE_CAP_SECONDS = 1.0
 _WINDOWS_PIPE_CLOSED_ERRORS = frozenset({6, 109, 232, 233})
 
 
@@ -606,6 +607,7 @@ class BaseEnvironment(ABC):
             "output_truncated": False,
             "truncation_reason": None,
             "pipe_probe_error": None,
+            "pipe_closed": False,
         }
 
         # Non-blocking drain via select().
@@ -684,29 +686,26 @@ class BaseEnvironment(ABC):
             # descendant retaining the writer becomes explicit truncation
             # instead of an indefinite terminal stall.
             if os.name == "nt":
-                post_exit_deadline: float | None = None
+                post_exit_idle_deadline: float | None = None
+                post_exit_absolute_deadline: float | None = None
                 try:
                     while True:
                         state, available, error_code = _windows_pipe_probe(fd)
                         if state == "closed":
+                            drain_state["pipe_closed"] = True
                             break
                         if state == "error":
                             drain_state["pipe_probe_error"] = error_code
 
                         now = time.monotonic()
                         if proc.poll() is not None:
-                            if post_exit_deadline is None:
-                                post_exit_deadline = (
-                                    now + _WINDOWS_POST_EXIT_DRAIN_GRACE_SECONDS
+                            if post_exit_idle_deadline is None:
+                                post_exit_idle_deadline = (
+                                    now + _WINDOWS_POST_EXIT_IDLE_GRACE_SECONDS
                                 )
-                            if now >= post_exit_deadline:
-                                drain_state["output_truncated"] = True
-                                drain_state["truncation_reason"] = (
-                                    "pipe_probe_error_after_root_exit"
-                                    if drain_state["pipe_probe_error"] is not None
-                                    else "inherited_writer_after_root_exit"
+                                post_exit_absolute_deadline = (
+                                    now + _WINDOWS_POST_EXIT_ABSOLUTE_CAP_SECONDS
                                 )
-                                break
 
                         if state != "error" and available:
                             try:
@@ -716,7 +715,36 @@ class BaseEnvironment(ABC):
                             if not chunk:
                                 break
                             output_chunks.append(decoder.decode(chunk))
+                            if post_exit_idle_deadline is not None:
+                                post_exit_idle_deadline = (
+                                    time.monotonic()
+                                    + _WINDOWS_POST_EXIT_IDLE_GRACE_SECONDS
+                                )
+                                if time.monotonic() >= post_exit_absolute_deadline:
+                                    drain_state["output_truncated"] = True
+                                    drain_state["truncation_reason"] = (
+                                        "post_exit_absolute_cap_expired"
+                                    )
+                                    break
                             continue
+
+                        if post_exit_idle_deadline is not None:
+                            if now >= post_exit_absolute_deadline:
+                                drain_state["output_truncated"] = True
+                                drain_state["truncation_reason"] = (
+                                    "pipe_probe_error_after_root_exit"
+                                    if drain_state["pipe_probe_error"] is not None
+                                    else "post_exit_absolute_cap_expired"
+                                )
+                                break
+                            if now >= post_exit_idle_deadline:
+                                drain_state["output_truncated"] = True
+                                drain_state["truncation_reason"] = (
+                                    "pipe_probe_error_after_root_exit"
+                                    if drain_state["pipe_probe_error"] is not None
+                                    else "post_exit_idle_grace_expired"
+                                )
+                                break
                         time.sleep(0.05)
                 finally:
                     try:
@@ -801,10 +829,17 @@ class BaseEnvironment(ABC):
                         )
                     self._kill_process(proc)
                     drain_thread.join(timeout=2)
-                    return {
+                    interrupted_result = {
                         "output": "".join(output_chunks) + "\n[Command interrupted]",
                         "returncode": 130,
                     }
+                    if os.name == "nt":
+                        interrupted_result.update({
+                            "process_status": "interrupted",
+                            "root_exit_observed": proc.poll() is not None,
+                            "cleanup_confirmed": False,
+                        })
+                    return interrupted_result
                 if time.monotonic() > deadline:
                     if _DEBUG_INTERRUPT:
                         logger.info(
@@ -816,12 +851,19 @@ class BaseEnvironment(ABC):
                     drain_thread.join(timeout=2)
                     partial = "".join(output_chunks)
                     timeout_msg = f"\n[Command timed out after {timeout}s]"
-                    return {
+                    timeout_result = {
                         "output": partial + timeout_msg
                         if partial
                         else timeout_msg.lstrip(),
                         "returncode": 124,
                     }
+                    if os.name == "nt":
+                        timeout_result.update({
+                            "process_status": "timed_out",
+                            "root_exit_observed": proc.poll() is not None,
+                            "cleanup_confirmed": False,
+                        })
+                    return timeout_result
                 # Periodic activity touch so the gateway knows we're alive
                 touch_activity_if_due(_activity_state, "terminal command running")
 
@@ -899,11 +941,19 @@ class BaseEnvironment(ABC):
             )
 
         result = {"output": "".join(output_chunks), "returncode": proc.returncode}
+        if os.name == "nt":
+            result.update({
+                "process_status": "completed",
+                "root_exit_observed": proc.poll() is not None,
+                "cleanup_confirmed": not drain_thread.is_alive(),
+            })
         if drain_state["output_truncated"]:
             result["output_truncated"] = True
             result["truncation_reason"] = drain_state["truncation_reason"]
         if drain_state["pipe_probe_error"] is not None:
             result["pipe_probe_error"] = drain_state["pipe_probe_error"]
+        if os.name == "nt":
+            result["pipe_closed"] = bool(drain_state["pipe_closed"])
         return result
 
     def _kill_process(self, proc: ProcessHandle):

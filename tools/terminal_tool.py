@@ -2724,6 +2724,10 @@ def terminal_tool(
             output_truncated = result.get("output_truncated") is True
             truncation_reason = result.get("truncation_reason")
             pipe_probe_error = result.get("pipe_probe_error")
+            pipe_closed = result.get("pipe_closed")
+            process_status = result.get("process_status")
+            root_exit_observed = result.get("root_exit_observed")
+            cleanup_confirmed = result.get("cleanup_confirmed")
 
             # Add helpful message for sudo failures in messaging context
             output = _handle_sudo_failure(output, env_type)
@@ -2807,6 +2811,14 @@ def terminal_tool(
                     result_dict["truncation_reason"] = str(truncation_reason)
             if pipe_probe_error is not None:
                 result_dict["pipe_probe_error"] = pipe_probe_error
+            if pipe_closed is not None:
+                result_dict["pipe_closed"] = bool(pipe_closed)
+            if process_status is not None:
+                result_dict["process_status"] = process_status
+            if root_exit_observed is not None:
+                result_dict["root_exit_observed"] = bool(root_exit_observed)
+            if cleanup_confirmed is not None:
+                result_dict["cleanup_confirmed"] = bool(cleanup_confirmed)
             try:
                 from agent.verification_evidence import record_terminal_result
 
