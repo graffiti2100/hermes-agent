@@ -162,7 +162,11 @@ def _resolve_mcp_invocation(
     try:
         proc = subprocess.run(
             [driver_cmd, "manifest"],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
             stdin=subprocess.DEVNULL,
         )
     except Exception:
@@ -248,7 +252,11 @@ def cua_driver_update_check(*, timeout: float = 8.0) -> Optional[Dict[str, Any]]
     try:
         proc = subprocess.run(
             [_CUA_DRIVER_CMD, "check-update", "--json"],
-            capture_output=True, text=True, timeout=timeout,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
             # Some older drivers don't have the verb and fall through to a
             # stdin-reading mode rather than erroring — DEVNULL gives them EOF
             # so they exit fast instead of blocking until the timeout.
@@ -584,21 +592,27 @@ class _CuaDriverSession:
         different task than it was entered in" warning emitted by the
         previous _aenter/_aexit split.
         """
-        import time as _time
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
-        from tools.environments.local import _sanitize_subprocess_env
-
-        # Build the shutdown event on the loop's thread so the asyncio
-        # primitive belongs to the correct loop.
-        self._shutdown_event = asyncio.Event()
-        _t0 = _time.monotonic()
-        # Phase marker surfaced by the ready-timeout error (issue #57025):
-        # when startup wedges, the caller reports HOW FAR it got instead of
-        # an opaque "never reached ready".
-        self._startup_phase = "binary-check"
-
+        # Set a phase before importing optional dependencies.  Imports used to
+        # sit outside the settlement guard below, so a missing transitive
+        # dependency completed the lifecycle future exceptionally without
+        # setting _ready_event.  The synchronous caller then waited 30 seconds
+        # and reported the misleading phase "unknown".
+        self._startup_phase = "dependency-import"
         try:
+            import time as _time
+            from mcp import ClientSession, StdioServerParameters
+            from mcp.client.stdio import stdio_client
+            from tools.environments.local import _sanitize_subprocess_env
+
+            # Build the shutdown event on the loop's thread so the asyncio
+            # primitive belongs to the correct loop.
+            self._shutdown_event = asyncio.Event()
+            _t0 = _time.monotonic()
+            # Phase marker surfaced by the ready-timeout error (issue #57025):
+            # when startup wedges, the caller reports HOW FAR it got instead of
+            # an opaque "never reached ready".
+            self._startup_phase = "binary-check"
+
             if not cua_driver_binary_available():
                 raise RuntimeError(cua_driver_install_hint())
 
@@ -704,6 +718,7 @@ class _CuaDriverSession:
         self._ready_event = threading.Event()
         self._setup_error = None
         self._shutdown_event = None
+        self._startup_phase = "lifecycle-scheduling"
         # Fire-and-forget schedule on the bridge loop. The future tracks
         # completion of the WHOLE lifecycle (open → wait → close), not
         # just the open step — start() waits on _ready_event separately.
@@ -713,6 +728,11 @@ class _CuaDriverSession:
         self._lifecycle_future = asyncio.run_coroutine_threadsafe(
             self._lifecycle_coro(), loop
         )
+        # A closed/stopped bridge can reject the coroutine before its body
+        # starts, so _lifecycle_coro's own exception handler never gets a
+        # chance to signal _ready_event.  Settle that edge here instead of
+        # turning it into a false 30-second startup timeout.
+        self._lifecycle_future.add_done_callback(self._settle_startup_future)
         if not self._ready_event.wait(timeout=30.0):
             # Best-effort: signal shutdown if the future is still alive.
             self._signal_shutdown_locked()
@@ -733,6 +753,20 @@ class _CuaDriverSession:
             raise RuntimeError(
                 f"cua-driver session setup failed: {self._setup_error}"
             ) from self._setup_error
+
+    def _settle_startup_future(self, future: Any) -> None:
+        """Wake a pending starter if the lifecycle exits before readiness."""
+        if self._ready_event.is_set():
+            return
+        try:
+            future.result()
+        except BaseException as e:
+            self._setup_error = e
+        else:
+            self._setup_error = RuntimeError(
+                "cua-driver lifecycle completed before reaching ready"
+            )
+        self._ready_event.set()
 
     def stop(self) -> None:
         with self._lock:
@@ -911,7 +945,12 @@ class _CuaDriverSession:
             for attempt in range(attempts):
                 try:
                     proc = _subprocess.run(
-                        cmd, capture_output=True, text=True, timeout=max(15.0, timeout)
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=max(15.0, timeout),
                     )
                 except Exception as e:  # pragma: no cover - subprocess spawn failure
                     raise RuntimeError(f"cua-driver CLI fallback for {name} failed to spawn: {e}") from e

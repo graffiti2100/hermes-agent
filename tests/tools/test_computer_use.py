@@ -1221,6 +1221,18 @@ class TestUpdateCheck:
             assert cua_backend.cua_driver_update_check() is None
             assert cua_backend.cua_driver_update_nudge() is None
 
+    def test_update_check_decodes_driver_output_as_utf8(self):
+        from tools.computer_use import cua_backend
+
+        fake = MagicMock()
+        fake.stdout = '{"current_version":"0.14.2","update_available":false}'
+        with patch("tools.computer_use.cua_backend.subprocess.run",
+                   return_value=fake) as run:
+            assert cua_backend.cua_driver_update_check() is not None
+
+        assert run.call_args.kwargs["encoding"] == "utf-8"
+        assert run.call_args.kwargs["errors"] == "replace"
+
 
 class TestLazyMcpInstall:
     """`mcp` is an optional extra; the backend lazy-installs it on start().
@@ -1572,14 +1584,18 @@ class TestCuaDriverSessionReconnect:
             returncode = 0
             stderr = ""
             # Daemon returns a path, not inline base64.
-            stdout = ('{"element_count": 7, "tree_markdown": "- [0] AXButton",'
-                      ' "screenshot_file_path": "%s"}' % str(shot))
+            stdout = json.dumps({
+                "element_count": 7,
+                "tree_markdown": "- [0] AXButton",
+                "screenshot_file_path": str(shot),
+            })
 
         import subprocess as _sp
         orig_run = _sp.run
 
         def fake_run(cmd, **kw):
             captured_cmd["cmd"] = cmd
+            captured_cmd["kwargs"] = kw
             return FakeProc()
 
         _sp.run = fake_run
@@ -1594,6 +1610,8 @@ class TestCuaDriverSessionReconnect:
         # tree_markdown surfaced as the data text blob with the element-count summary.
         assert "AXButton" in out["data"]
         assert "7 elements" in out["data"]
+        assert captured_cmd["kwargs"]["encoding"] == "utf-8"
+        assert captured_cmd["kwargs"]["errors"] == "replace"
 
 
 class TestCaptureEmptyResultClipFallback:
@@ -2142,6 +2160,22 @@ class TestMcpInvocationResolution:
         with patch("subprocess.run", new=self._fake_run(stdout=manifest)):
             cmd, args = _resolve_mcp_invocation("cua-driver")
         assert args == ["mcp-stdio", "--strict"]
+
+    def test_manifest_decodes_driver_output_as_utf8(self):
+        from tools.computer_use.cua_backend import _resolve_mcp_invocation
+
+        manifest = (
+            '{"mcp_invocation":'
+            '{"command":"cua-driver","args":["mcp"]}}'
+        )
+        fake = MagicMock(stdout=manifest, returncode=0)
+        with patch("subprocess.run", return_value=fake) as run:
+            assert _resolve_mcp_invocation("cua-driver") == (
+                "cua-driver", ["mcp"]
+            )
+
+        assert run.call_args.kwargs["encoding"] == "utf-8"
+        assert run.call_args.kwargs["errors"] == "replace"
 
     def test_falls_back_when_manifest_missing_command(self):
         """If the manifest knows the args but not the command, keep our
@@ -3099,10 +3133,8 @@ class TestStartupTimeoutPhaseDetail:
 
         session = cast(Any, _CuaDriverSession.__new__(_CuaDriverSession))
         session._lock = threading.Lock()
-        session._ready_event = threading.Event()  # never set → timeout path
         session._setup_error = None
         session._shutdown_event = None
-        session._startup_phase = "mcp-initialize"
         session._signal_shutdown_locked = lambda: None
 
         fake_bridge = MagicMock()
@@ -3111,8 +3143,17 @@ class TestStartupTimeoutPhaseDetail:
 
         import asyncio
         from unittest.mock import patch as _patch
-        with _patch.object(session._ready_event, "wait", return_value=False), \
-             _patch.object(asyncio, "run_coroutine_threadsafe", return_value=MagicMock()), \
+        ready_event = MagicMock()
+        ready_event.wait.return_value = False
+
+        def schedule(*args, **kwargs):
+            session._startup_phase = "mcp-initialize"
+            return MagicMock()
+
+        with _patch("tools.computer_use.cua_backend.threading.Event",
+                    return_value=ready_event), \
+             _patch.object(asyncio, "run_coroutine_threadsafe",
+                           side_effect=schedule), \
              _patch.object(_CuaDriverSession, "_lifecycle_coro", lambda self: None):
             try:
                 session._start_lifecycle_locked()
@@ -3122,7 +3163,7 @@ class TestStartupTimeoutPhaseDetail:
                 assert "stuck in phase: mcp-initialize" in msg
                 assert "computer-use doctor" in msg
 
-    def test_timeout_error_defaults_to_unknown_phase(self):
+    def test_timeout_error_has_scheduling_phase_before_coroutine_entry(self):
         import threading
         from typing import Any, cast
         from unittest.mock import MagicMock, patch as _patch
@@ -3131,20 +3172,61 @@ class TestStartupTimeoutPhaseDetail:
 
         session = cast(Any, _CuaDriverSession.__new__(_CuaDriverSession))
         session._lock = threading.Lock()
-        session._ready_event = threading.Event()
         session._setup_error = None
         session._shutdown_event = None
-        # no _startup_phase attribute at all
         session._signal_shutdown_locked = lambda: None
         fake_bridge = MagicMock()
         fake_bridge._loop = MagicMock()
         session._bridge = fake_bridge
 
-        with _patch.object(session._ready_event, "wait", return_value=False), \
+        ready_event = MagicMock()
+        ready_event.wait.return_value = False
+        with _patch("tools.computer_use.cua_backend.threading.Event",
+                    return_value=ready_event), \
              _patch.object(asyncio, "run_coroutine_threadsafe", return_value=MagicMock()), \
              _patch.object(_CuaDriverSession, "_lifecycle_coro", lambda self: None):
             try:
                 session._start_lifecycle_locked()
                 assert False, "expected RuntimeError"
             except RuntimeError as e:
-                assert "stuck in phase: unknown" in str(e)
+                assert "stuck in phase: lifecycle-scheduling" in str(e)
+
+
+class TestStartupSettlement:
+    """Startup failures must settle the synchronous waiter immediately."""
+
+    def test_dependency_import_failure_sets_error_and_ready_event(self):
+        import asyncio
+        import builtins
+        from tools.computer_use.cua_backend import _AsyncBridge, _CuaDriverSession
+
+        session = _CuaDriverSession(_AsyncBridge())
+        real_import = builtins.__import__
+
+        def fail_mcp_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "mcp" or name.startswith("mcp."):
+                raise ModuleNotFoundError("No module named 'attrs'")
+            return real_import(name, globals, locals, fromlist, level)
+
+        with patch("builtins.__import__", side_effect=fail_mcp_import):
+            with pytest.raises(ModuleNotFoundError, match="attrs"):
+                asyncio.run(session._lifecycle_coro())
+
+        assert session._startup_phase == "dependency-import"
+        assert isinstance(session._setup_error, ModuleNotFoundError)
+        assert session._ready_event.is_set()
+
+    def test_future_failure_before_coroutine_entry_settles_waiter(self):
+        from concurrent.futures import Future
+        from tools.computer_use.cua_backend import _AsyncBridge, _CuaDriverSession
+
+        session = _CuaDriverSession(_AsyncBridge())
+        session._startup_phase = "lifecycle-scheduling"
+        future = Future()
+        failure = RuntimeError("bridge loop rejected startup")
+        future.set_exception(failure)
+
+        session._settle_startup_future(future)
+
+        assert session._setup_error is failure
+        assert session._ready_event.is_set()
