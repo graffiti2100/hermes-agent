@@ -19,6 +19,7 @@ import os
 import random
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from agent.display import (
@@ -73,6 +74,19 @@ _MAX_TOOL_WORKERS = 8
 # Keep this above the stock auxiliary.web_extract timeout (360s) so the batch
 # guard does not preempt a slow-but-valid summarization attempt.
 _DEFAULT_CONCURRENT_TOOL_TIMEOUT_S = 420.0
+_TERMINAL_SETTLEMENT_ALLOWANCE_S = 2.0
+
+
+@dataclass(frozen=True)
+class ToolTurnHalt:
+    """Executor signal that the current turn must not make another model call."""
+
+    reason: str
+    message: str
+
+
+class ToolResultPersistenceError(RuntimeError):
+    """The selected tool result could not be made durable."""
 
 
 def _resolve_concurrent_tool_timeout() -> float | None:
@@ -98,6 +112,7 @@ def _flush_session_db_after_tool_progress(
     messages: list,
     *,
     stage: str,
+    strict: bool = False,
 ) -> None:
     """Best-effort incremental SessionDB flush for tool-call progress.
 
@@ -107,9 +122,16 @@ def _flush_session_db_after_tool_progress(
     transcript survives destructive-but-valid tool calls.
     """
     try:
-        agent._flush_messages_to_session_db(messages)
+        if strict:
+            agent._flush_messages_to_session_db(messages, raise_on_error=True)
+        else:
+            agent._flush_messages_to_session_db(messages)
     except Exception as exc:
         logger.warning("Incremental tool-call persistence failed after %s: %s", stage, exc)
+        if strict:
+            raise ToolResultPersistenceError(
+                f"terminal result persistence failed after {stage}: {exc}"
+            ) from exc
 
 
 def _enforce_turn_budget_and_reconcile(
@@ -193,6 +215,200 @@ def _cancelled_tool_result(reason: str = "user interrupt") -> str:
         },
         ensure_ascii=False,
     )
+
+
+def _terminal_outcome_unknown(
+    *,
+    reason: str,
+    execution_budget_s: float,
+    elapsed_s: float,
+) -> str:
+    return json.dumps(
+        {
+            "status": "outcome_unknown",
+            "error": (
+                "Terminal execution outcome could not be confirmed within the "
+                "bounded settlement window. The command will not be retried "
+                "automatically."
+            ),
+            "outcome_reason": reason,
+            "exit_code": None,
+            "cleanup_confirmed": False,
+            "retry_safe": False,
+            "turn_terminal": True,
+            "execution_budget_seconds": execution_budget_s,
+            "elapsed_seconds": round(elapsed_s, 3),
+            "settled_by": "terminal_executor",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _terminal_result_requires_unknown(result: Any) -> str | None:
+    try:
+        payload = json.loads(result) if isinstance(result, str) else result
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("cleanup_confirmed") is False:
+        return "backend_cleanup_unconfirmed"
+    if os.name == "nt" and payload.get("exit_code") in {124, 130}:
+        if payload.get("cleanup_confirmed") is not True:
+            return "windows_timeout_or_interrupt_cleanup_unconfirmed"
+    return None
+
+
+def _execute_single_terminal_with_settlement(
+    agent,
+    *,
+    function_args: dict,
+    effective_task_id: str,
+    tool_call_id: str,
+    middleware_trace: list[dict[str, Any]],
+) -> tuple[Any, float, ToolTurnHalt | None]:
+    """Run one foreground terminal call with executor-owned hard settlement."""
+    from model_tools import apply_deferred_tool_result_effects
+    from tools.terminal_tool import (
+        defer_terminal_verification,
+        finalize_terminal_verification_result,
+        resolve_terminal_timeout_seconds,
+    )
+
+    execution_budget = resolve_terminal_timeout_seconds(function_args.get("timeout"))
+    started = time.monotonic()
+    execution_deadline = started + execution_budget
+    settlement_deadline = execution_deadline + _TERMINAL_SETTLEMENT_ALLOWANCE_S
+    done = threading.Event()
+    registered = threading.Event()
+    winner_decided = threading.Event()
+    result_box: dict[str, Any] = {}
+    worker_tid_box: dict[str, int] = {}
+
+    def _worker() -> None:
+        worker_tid = threading.current_thread().ident
+        if worker_tid is not None:
+            worker_tid_box["tid"] = worker_tid
+            with agent._tool_worker_threads_lock:
+                agent._tool_worker_threads.add(worker_tid)
+        registered.set()
+        try:
+            from tools.environments.base import set_activity_callback
+
+            set_activity_callback(agent._touch_activity)
+        except Exception:
+            pass
+        try:
+            with defer_terminal_verification():
+                result_box["result"] = _ra().handle_function_call(
+                    "terminal",
+                    function_args,
+                    effective_task_id,
+                    tool_call_id=tool_call_id,
+                    session_id=agent.session_id or "",
+                    turn_id=getattr(agent, "_current_turn_id", "") or "",
+                    api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                    enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
+                    skip_pre_tool_call_hook=True,
+                    skip_tool_request_middleware=True,
+                    enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                    disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                    tool_request_middleware_trace=list(middleware_trace),
+                    defer_result_effects=True,
+                )
+        except BaseException as exc:  # worker never owns visible settlement
+            result_box["result"] = json.dumps(
+                {"status": "error", "error": f"terminal backend raised: {exc}"},
+                ensure_ascii=False,
+            )
+            logger.exception("terminal settlement worker raised")
+        finally:
+            done.set()
+            if winner_decided.is_set():
+                logger.warning(
+                    "late terminal worker result discarded (tool_call_id=%s)",
+                    tool_call_id,
+                )
+            if worker_tid is not None:
+                with agent._tool_worker_threads_lock:
+                    agent._tool_worker_threads.discard(worker_tid)
+                try:
+                    _ra()._set_interrupt(False, worker_tid)
+                except Exception:
+                    pass
+
+    worker = threading.Thread(
+        target=propagate_context_to_thread(_worker),
+        name=f"terminal-settlement-{tool_call_id[:12]}",
+        daemon=True,
+    )
+    worker.start()
+    registered.wait(timeout=min(0.25, execution_budget))
+
+    interrupt_requested = False
+    while not done.is_set():
+        now = time.monotonic()
+        if now >= execution_deadline and not interrupt_requested:
+            interrupt_requested = True
+            worker_tid = worker_tid_box.get("tid")
+            if worker_tid is not None:
+                try:
+                    _ra()._set_interrupt(True, worker_tid)
+                except Exception:
+                    logger.debug("terminal settlement interrupt request failed", exc_info=True)
+        if now >= settlement_deadline:
+            break
+        done.wait(timeout=min(0.05, settlement_deadline - now))
+
+    elapsed = time.monotonic() - started
+    if done.is_set():
+        function_result = result_box.get("result")
+        unknown_reason = _terminal_result_requires_unknown(function_result)
+        if unknown_reason is None:
+            halt = None
+        else:
+            function_result = _terminal_outcome_unknown(
+                reason=unknown_reason,
+                execution_budget_s=execution_budget,
+                elapsed_s=elapsed,
+            )
+            halt = ToolTurnHalt(
+                reason="terminal_outcome_unknown",
+                message="Terminal outcome is unknown; automatic continuation was stopped.",
+            )
+    else:
+        function_result = _terminal_outcome_unknown(
+            reason="settlement_deadline_expired",
+            execution_budget_s=execution_budget,
+            elapsed_s=elapsed,
+        )
+        halt = ToolTurnHalt(
+            reason="terminal_outcome_unknown",
+            message="Terminal outcome is unknown; automatic continuation was stopped.",
+        )
+
+    winner_decided.set()
+    cwd = function_args.get("workdir") or os.getenv("TERMINAL_CWD") or os.getcwd()
+    function_result = finalize_terminal_verification_result(
+        function_result,
+        command=str(function_args.get("command", "")),
+        cwd=str(cwd),
+        session_key=agent.session_id or effective_task_id or "default",
+        task_id=effective_task_id,
+    )
+    function_result = apply_deferred_tool_result_effects(
+        function_name="terminal",
+        function_args=function_args,
+        result=function_result,
+        task_id=effective_task_id,
+        session_id=agent.session_id or "",
+        tool_call_id=tool_call_id,
+        turn_id=getattr(agent, "_current_turn_id", "") or "",
+        api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+        duration_ms=int(elapsed * 1000),
+        middleware_trace=list(middleware_trace),
+    )
+    return function_result, elapsed, halt
 
 
 def _emit_cancelled_terminal_post_tool_call(
@@ -1171,6 +1387,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 pass  # never block tool execution
 
         tool_start_time = time.time()
+        _terminal_halt: ToolTurnHalt | None = None
 
         if _block_msg is not None:
             # Tool blocked by plugin policy — return error without executing.
@@ -1433,7 +1650,22 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     spinner.stop(cute_msg)
                 elif agent._should_emit_quiet_tool_messages():
                     agent._vprint(f"  {cute_msg}")
+        elif (
+            function_name == "terminal"
+            and len(assistant_message.tool_calls) == 1
+            and not bool(function_args.get("background", False))
+        ):
+            function_result, tool_duration, _terminal_halt = (
+                _execute_single_terminal_with_settlement(
+                    agent,
+                    function_args=function_args,
+                    effective_task_id=effective_task_id,
+                    tool_call_id=getattr(tool_call, "id", "") or "",
+                    middleware_trace=list(middleware_trace),
+                )
+            )
         elif agent.quiet_mode:
+            _terminal_halt = None
             spinner = None
             if agent._should_emit_quiet_tool_messages() and agent._should_start_quiet_spinner():
                 face = random.choice(KawaiiSpinner.get_waiting_faces())
@@ -1485,6 +1717,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 elif agent._should_emit_quiet_tool_messages():
                     agent._vprint(f"  {cute_msg}")
         else:
+            _terminal_halt = None
             try:
                 function_result = _ra().handle_function_call(
                     function_name, function_args, effective_task_id,
@@ -1631,11 +1864,28 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         # (see parallel path for rationale). String results pass through.
         _tool_content = agent._tool_result_content_for_active_model(function_name, function_result)
         messages.append(make_tool_result_message(function_name, _tool_content, tool_call.id))
-        _flush_session_db_after_tool_progress(
-            agent,
-            messages,
-            stage=f"tool result {function_name}",
-        )
+        try:
+            _flush_session_db_after_tool_progress(
+                agent,
+                messages,
+                stage=f"tool result {function_name}",
+                strict=(
+                    function_name == "terminal"
+                    and len(assistant_message.tool_calls) == 1
+                    and not bool(function_args.get("background", False))
+                ),
+            )
+        except ToolResultPersistenceError:
+            return ToolTurnHalt(
+                reason="terminal_result_persistence_failed",
+                message=(
+                    "Terminal result could not be persisted; automatic continuation "
+                    "was stopped."
+                ),
+            )
+
+        if _terminal_halt is not None:
+            return _terminal_halt
 
         # ── Per-tool /steer drain ───────────────────────────────────
         # Drain pending steer BETWEEN individual tool calls so the

@@ -161,6 +161,49 @@ def test_transform_tool_result_runs_after_post_tool_call(monkeypatch):
     ]
 
 
+def test_deferred_result_effects_are_silent_until_executor_applies_them(monkeypatch):
+    observed = []
+
+    def _hook(hook_name, **kw):
+        observed.append((hook_name, kw["result"]))
+        if hook_name == "transform_tool_result":
+            return ["rewritten"]
+        return []
+
+    from tools.registry import registry
+
+    monkeypatch.setattr(registry, "dispatch", lambda *_a, **_kw: '{"raw": true}')
+    monkeypatch.setattr(model_tools, "_READ_SEARCH_TOOLS", frozenset())
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _hook)
+    monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda _name: True)
+
+    raw = model_tools.handle_function_call(
+        "dummy_tool",
+        {},
+        task_id="t1",
+        session_id="s1",
+        tool_call_id="tc1",
+        skip_pre_tool_call_hook=True,
+        defer_result_effects=True,
+    )
+    assert raw == '{"raw": true}'
+    assert observed == []
+
+    final = model_tools.apply_deferred_tool_result_effects(
+        function_name="dummy_tool",
+        function_args={},
+        result=raw,
+        task_id="t1",
+        session_id="s1",
+        tool_call_id="tc1",
+    )
+    assert final == "rewritten"
+    assert observed == [
+        ("post_tool_call", '{"raw": true}'),
+        ("transform_tool_result", '{"raw": true}'),
+    ]
+
+
 def test_transform_tool_result_integration_with_real_plugin(monkeypatch, tmp_path):
     """End-to-end: load a real plugin from HERMES_HOME and verify it rewrites results."""
     import yaml

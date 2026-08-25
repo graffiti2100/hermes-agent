@@ -4943,7 +4943,7 @@ def run_conversation(
                         pass
 
                 _tool_message_start = len(messages)
-                agent._execute_tool_calls(
+                _tool_execution_signal = agent._execute_tool_calls(
                     assistant_message,
                     messages,
                     effective_task_id,
@@ -4972,6 +4972,15 @@ def run_conversation(
                             )
                 except Exception:
                     pass
+
+                from agent.tool_executor import ToolTurnHalt
+
+                if isinstance(_tool_execution_signal, ToolTurnHalt):
+                    failed = True
+                    _turn_exit_reason = _tool_execution_signal.reason
+                    final_response = _tool_execution_signal.message
+                    agent._emit_status(f"❌ {final_response}")
+                    break
 
                 if agent._tool_guardrail_halt_decision is not None:
                     decision = agent._tool_guardrail_halt_decision

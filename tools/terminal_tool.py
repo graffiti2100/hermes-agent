@@ -42,12 +42,144 @@ import threading
 import atexit
 import shutil
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from utils import env_var_enabled
 
 logger = logging.getLogger(__name__)
+
+_DEFER_TERMINAL_VERIFICATION: ContextVar[bool] = ContextVar(
+    "defer_terminal_verification",
+    default=False,
+)
+
+
+@contextmanager
+def defer_terminal_verification():
+    """Fence verification writes until the executor selects a result winner."""
+    token = _DEFER_TERMINAL_VERIFICATION.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_TERMINAL_VERIFICATION.reset(token)
+
+
+def _record_terminal_verification(
+    result_dict: dict,
+    *,
+    command: str,
+    cwd: str,
+    session_key: str,
+) -> None:
+    if result_dict.get("status") == "outcome_unknown":
+        return
+    try:
+        from agent.verification_evidence import record_terminal_result
+
+        evidence = record_terminal_result(
+            command=command,
+            cwd=cwd,
+            session_id=session_key,
+            exit_code=result_dict.get("exit_code"),
+            output=result_dict.get("output", ""),
+        )
+        if evidence:
+            result_dict["verification_evidence"] = {
+                "status": evidence.get("status"),
+                "kind": evidence.get("kind"),
+                "scope": evidence.get("scope"),
+                "canonical_command": evidence.get("canonical_command"),
+            }
+    except Exception:
+        logger.debug("verification evidence recording failed", exc_info=True)
+
+
+def finalize_terminal_verification_result(
+    serialized_result: str,
+    *,
+    command: str,
+    cwd: str,
+    session_key: str,
+    task_id: str = "",
+) -> str:
+    """Apply the executor winner's verification write exactly once."""
+    try:
+        result_dict = json.loads(serialized_result)
+    except (TypeError, json.JSONDecodeError):
+        return serialized_result
+    if not isinstance(result_dict, dict):
+        return serialized_result
+    deferred_output = result_dict.pop("_deferred_terminal_output", None)
+    deferred_env_type = result_dict.pop("_deferred_terminal_env_type", None)
+    if isinstance(deferred_output, str):
+        result_dict["output"] = _canonicalize_foreground_output(
+            output=deferred_output,
+            command=command,
+            returncode=result_dict.get("exit_code"),
+            task_id=task_id,
+            env_type=str(deferred_env_type or "local"),
+            apply_plugin=True,
+        )
+    _record_terminal_verification(
+        result_dict,
+        command=command,
+        cwd=cwd,
+        session_key=session_key,
+    )
+    return json.dumps(result_dict, ensure_ascii=False)
+
+
+def _canonicalize_foreground_output(
+    *,
+    output: str,
+    command: str,
+    returncode: int | None,
+    task_id: str,
+    env_type: str,
+    apply_plugin: bool,
+) -> str:
+    """Apply the foreground output hook and the existing safety transforms."""
+    if apply_plugin:
+        try:
+            from hermes_cli.plugins import invoke_hook
+
+            hook_results = invoke_hook(
+                "transform_terminal_output",
+                command=command,
+                output=output,
+                returncode=returncode,
+                task_id=task_id or "",
+                env_type=env_type,
+            )
+            for hook_result in hook_results:
+                if isinstance(hook_result, str):
+                    output = hook_result
+                    break
+        except Exception:
+            pass
+
+    from tools.tool_output_limits import get_max_bytes
+
+    max_output_chars = get_max_bytes()
+    if len(output) > max_output_chars:
+        head_chars = int(max_output_chars * 0.4)
+        tail_chars = max_output_chars - head_chars
+        omitted = len(output) - head_chars - tail_chars
+        truncated_notice = (
+            f"\n\n... [OUTPUT TRUNCATED - {omitted} chars omitted "
+            f"out of {len(output)} total] ...\n\n"
+        )
+        output = output[:head_chars] + truncated_notice + output[-tail_chars:]
+
+    from tools.ansi_strip import strip_ansi
+
+    output = strip_ansi(output)
+    from agent.redact import redact_terminal_output
+
+    return redact_terminal_output(output.strip(), command) if output else ""
 
 
 # ---------------------------------------------------------------------------
@@ -2067,6 +2199,17 @@ def _resolve_command_cwd(
     return default_cwd
 
 
+def resolve_terminal_timeout_seconds(timeout: Optional[int] = None) -> float:
+    """Return the foreground budget after the terminal's normal defaults/cap."""
+    configured = _get_env_config().get("timeout", 120)
+    value = timeout or configured
+    try:
+        resolved = max(0.001, float(value))
+    except (TypeError, ValueError):
+        resolved = max(0.001, float(configured or 120))
+    return min(resolved, float(FOREGROUND_MAX_TIMEOUT))
+
+
 def terminal_tool(
     command: str,
     background: bool = False,
@@ -2745,56 +2888,21 @@ def terminal_tool(
                         "command."
                     )
 
-            # Foreground terminal output canonicalization seam: plugins receive
-            # the full output string before default truncation and may only
-            # replace it by returning a string from transform_terminal_output.
-            # The hook is fail-open, and the first valid string return wins.
-            try:
-                from hermes_cli.plugins import invoke_hook
-                hook_results = invoke_hook(
-                    "transform_terminal_output",
-                    command=command,
+            deferred_output = None
+            if _DEFER_TERMINAL_VERIFICATION.get():
+                # The worker cannot invoke result hooks. Keep the pre-hook
+                # output private until the executor winner canonicalizes it.
+                deferred_output = output
+                output = ""
+            else:
+                output = _canonicalize_foreground_output(
                     output=output,
+                    command=command,
                     returncode=returncode,
                     task_id=effective_task_id or "",
                     env_type=env_type,
+                    apply_plugin=True,
                 )
-                for hook_result in hook_results:
-                    if isinstance(hook_result, str):
-                        output = hook_result
-                        break
-            except Exception:
-                pass
-            
-            # Truncate output if too long, keeping both head and tail
-            from tools.tool_output_limits import get_max_bytes
-            MAX_OUTPUT_CHARS = get_max_bytes()
-            if len(output) > MAX_OUTPUT_CHARS:
-                head_chars = int(MAX_OUTPUT_CHARS * 0.4)  # 40% head (error messages often appear early)
-                tail_chars = MAX_OUTPUT_CHARS - head_chars  # 60% tail (most recent/relevant output)
-                omitted = len(output) - head_chars - tail_chars
-                truncated_notice = (
-                    f"\n\n... [OUTPUT TRUNCATED - {omitted} chars omitted "
-                    f"out of {len(output)} total] ...\n\n"
-                )
-                output = output[:head_chars] + truncated_notice + output[-tail_chars:]
-
-            # Strip ANSI escape sequences so the model never sees terminal
-            # formatting — prevents it from copying escapes into file writes.
-            from tools.ansi_strip import strip_ansi
-            output = strip_ansi(output)
-
-            # Redact secrets from command output. For source/config dumps
-            # (MAX_TOKENS=100, "apiKey": "x" fixtures, postgresql:// f-string
-            # templates) the ENV/JSON/template passes are skipped to avoid
-            # false positives (code_file=True). But for env-dump commands
-            # (env/printenv/set/export/declare) the output IS a KEY=value
-            # credential dump, so redact_terminal_output runs the ENV pass
-            # (code_file=False) to mask opaque tokens with no vendor prefix.
-            # Real prefixes, auth headers, JWTs, private keys are masked in
-            # both modes. See issue #43025.
-            from agent.redact import redact_terminal_output
-            output = redact_terminal_output(output.strip(), command) if output else ""
 
             # Interpret non-zero exit codes that aren't real errors
             # (e.g. grep=1 means "no matches", diff=1 means "files differ")
@@ -2819,25 +2927,16 @@ def terminal_tool(
                 result_dict["root_exit_observed"] = bool(root_exit_observed)
             if cleanup_confirmed is not None:
                 result_dict["cleanup_confirmed"] = bool(cleanup_confirmed)
-            try:
-                from agent.verification_evidence import record_terminal_result
-
-                evidence = record_terminal_result(
+            if deferred_output is not None:
+                result_dict["_deferred_terminal_output"] = deferred_output
+                result_dict["_deferred_terminal_env_type"] = env_type
+            if not _DEFER_TERMINAL_VERIFICATION.get():
+                _record_terminal_verification(
+                    result_dict,
                     command=command,
                     cwd=command_cwd,
-                    session_id=session_id or task_id or effective_task_id or "default",
-                    exit_code=returncode,
-                    output=output,
+                    session_key=session_id or task_id or effective_task_id or "default",
                 )
-                if evidence:
-                    result_dict["verification_evidence"] = {
-                        "status": evidence.get("status"),
-                        "kind": evidence.get("kind"),
-                        "scope": evidence.get("scope"),
-                        "canonical_command": evidence.get("canonical_command"),
-                    }
-            except Exception:
-                logger.debug("verification evidence recording failed", exc_info=True)
             if approval_note:
                 result_dict["approval"] = approval_note
             if exit_note:
