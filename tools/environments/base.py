@@ -20,11 +20,56 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import IO, Callable, Protocol
 
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _peek_named_pipe = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    _peek_named_pipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _peek_named_pipe.restype = wintypes.BOOL
+else:
+    _peek_named_pipe = None
+
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import windows_hide_flags
 from tools.interrupt import is_interrupted
 
 logger = logging.getLogger(__name__)
+
+_WINDOWS_POST_EXIT_DRAIN_GRACE_SECONDS = 0.35
+_WINDOWS_PIPE_CLOSED_ERRORS = frozenset({6, 109, 232, 233})
+
+
+def _windows_pipe_probe(fd: int) -> tuple[str, int, int | None]:
+    """Return ``(state, available_bytes, error_code)`` for a Windows pipe.
+
+    ``state`` is one of ``open``, ``closed``, or ``error``. The probe never
+    consumes data, so the drain thread can avoid a blocking ``os.read`` when a
+    descendant keeps the pipe's write handle open after the root shell exits.
+    """
+    if os.name != "nt" or _peek_named_pipe is None:
+        return ("error", 0, None)
+    available = wintypes.DWORD()
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        ctypes.set_last_error(0)
+        ok = _peek_named_pipe(handle, None, 0, None, ctypes.byref(available), None)
+    except (OSError, ValueError):
+        return ("closed", 0, None)
+    if ok:
+        return ("open", int(available.value), None)
+    error_code = int(ctypes.get_last_error())
+    if error_code in _WINDOWS_PIPE_CLOSED_ERRORS:
+        return ("closed", 0, error_code)
+    return ("error", 0, error_code)
 
 # Opt-in debug tracing for the interrupt/activity/poll machinery.  Set
 # HERMES_DEBUG_INTERRUPT=1 to log loop entry/exit, periodic heartbeats, and
@@ -557,6 +602,11 @@ class BaseEnvironment(ABC):
         ``sleep 300``-survives-30-min bug Physikal and I both hit.
         """
         output_chunks: list[str] = []
+        drain_state: dict[str, object] = {
+            "output_truncated": False,
+            "truncation_reason": None,
+            "pipe_probe_error": None,
+        }
 
         # Non-blocking drain via select().
         #
@@ -629,17 +679,45 @@ class BaseEnvironment(ABC):
                 _drain_iterable(stream)
                 return
             # select.select does NOT work on pipe fds on Windows (only sockets).
-            # Use blocking os.read in a daemon thread instead — safe because
-            # EOF arrives promptly when bash exits.
+            # PeekNamedPipe lets us read only bytes already available. Once the
+            # tracked root exits, use a fixed grace for buffered tail/EOF; a
+            # descendant retaining the writer becomes explicit truncation
+            # instead of an indefinite terminal stall.
             if os.name == "nt":
+                post_exit_deadline: float | None = None
                 try:
                     while True:
-                        chunk = os.read(fd, 4096)
-                        if not chunk:
+                        state, available, error_code = _windows_pipe_probe(fd)
+                        if state == "closed":
                             break
-                        output_chunks.append(decoder.decode(chunk))
-                except (ValueError, OSError):
-                    pass
+                        if state == "error":
+                            drain_state["pipe_probe_error"] = error_code
+
+                        now = time.monotonic()
+                        if proc.poll() is not None:
+                            if post_exit_deadline is None:
+                                post_exit_deadline = (
+                                    now + _WINDOWS_POST_EXIT_DRAIN_GRACE_SECONDS
+                                )
+                            if now >= post_exit_deadline:
+                                drain_state["output_truncated"] = True
+                                drain_state["truncation_reason"] = (
+                                    "pipe_probe_error_after_root_exit"
+                                    if drain_state["pipe_probe_error"] is not None
+                                    else "inherited_writer_after_root_exit"
+                                )
+                                break
+
+                        if state != "error" and available:
+                            try:
+                                chunk = os.read(fd, min(4096, available))
+                            except (ValueError, OSError):
+                                break
+                            if not chunk:
+                                break
+                            output_chunks.append(decoder.decode(chunk))
+                            continue
+                        time.sleep(0.05)
                 finally:
                     try:
                         tail = decoder.decode(b"", final=True)
@@ -798,15 +876,18 @@ class BaseEnvironment(ABC):
                 pass  # cleanup is best-effort
             raise
 
-        # Drain thread now exits promptly after bash does (~300ms idle
-        # check).  A short join is enough; a long one would be a bug since
-        # it means the non-blocking loop itself stopped cooperating.
+        # The Windows drainer has a fixed post-exit grace. A live thread after
+        # this join is a separate fault and must not be raced by closing the
+        # stream from the main thread.
         drain_thread.join(timeout=2)
-
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
+        if drain_thread.is_alive():
+            drain_state["output_truncated"] = True
+            drain_state["truncation_reason"] = "drain_thread_unresponsive"
+        else:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
 
         if _DEBUG_INTERRUPT:
             logger.info(
@@ -817,7 +898,13 @@ class BaseEnvironment(ABC):
                 proc.returncode,
             )
 
-        return {"output": "".join(output_chunks), "returncode": proc.returncode}
+        result = {"output": "".join(output_chunks), "returncode": proc.returncode}
+        if drain_state["output_truncated"]:
+            result["output_truncated"] = True
+            result["truncation_reason"] = drain_state["truncation_reason"]
+        if drain_state["pipe_probe_error"] is not None:
+            result["pipe_probe_error"] = drain_state["pipe_probe_error"]
+        return result
 
     def _kill_process(self, proc: ProcessHandle):
         """Terminate a process. Subclasses may override for process-group kill."""
