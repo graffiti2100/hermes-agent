@@ -1661,6 +1661,14 @@ WHEN NEW.producer_kind='core_runtime'
 BEGIN SELECT RAISE(ABORT,'core authority fence failed'); END;
 """
 
+_TERMINAL_GUARD_TRIGGERS = tuple(
+    re.findall(
+        r"^CREATE TRIGGER IF NOT EXISTS (terminal_guard_[A-Za-z0-9_]+)\b",
+        SCHEMA_SQL,
+        re.MULTILINE,
+    )
+)
+
 # Indexes that reference columns added in later schema versions must be
 # created AFTER _reconcile_columns() has had a chance to ADD them on
 # existing databases. SCHEMA_SQL above is run by sqlite executescript
@@ -2289,6 +2297,15 @@ class SessionDB(TerminalSettlementMixin):
         # migration was skipped (e.g. due to version renumbering), the
         # column gets created here.
         self._reconcile_columns(cursor)
+
+        # ``CREATE TRIGGER IF NOT EXISTS`` cannot update an existing trigger.
+        # Reconcile every terminal guard after column reconciliation so a DB
+        # opened by an intermediate P1 build cannot retain the retired
+        # connection-local ``terminal_settlement_bound()`` authority or any
+        # other stale guard definition. The surrounding BEGIN IMMEDIATE makes
+        # the whole drop/recreate set atomic and serializes concurrent opens.
+        for trigger_name in _TERMINAL_GUARD_TRIGGERS:
+            self._repair_declared_trigger(cursor, trigger_name)
 
         # Indexes that reference reconciler-added columns must be created
         # AFTER _reconcile_columns runs — declaring them in SCHEMA_SQL

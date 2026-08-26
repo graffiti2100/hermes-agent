@@ -24,6 +24,38 @@ from agent.terminal_settlement import (
 from hermes_state import SessionDB
 
 
+_TERMINAL_GUARD_TRIGGERS = (
+    "terminal_guard_tool_result_insert",
+    "terminal_guard_assistant_update",
+    "terminal_guard_assistant_delete",
+    "terminal_guard_result_update",
+    "terminal_guard_result_delete",
+    "terminal_guard_session_reopen",
+    "terminal_guard_session_delete",
+)
+
+_LEGACY_UDF_TRIGGER = """
+CREATE TRIGGER terminal_guard_tool_result_insert
+BEFORE INSERT ON messages
+WHEN NEW.role = 'tool'
+ AND NEW.tool_call_id IS NOT NULL
+ AND EXISTS (
+     SELECT 1 FROM terminal_executions e
+     WHERE e.session_id = NEW.session_id
+       AND e.tool_call_id = NEW.tool_call_id
+ )
+ AND NOT EXISTS (
+     SELECT 1 FROM terminal_executions e
+     WHERE e.session_id = NEW.session_id
+       AND e.tool_call_id = NEW.tool_call_id
+       AND terminal_settlement_bound(e.execution_id) = 1
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'terminal result requires typed settlement authority');
+END;
+"""
+
+
 def _call(call_id: str = "call-7", *, background: bool = False) -> dict:
     return {
         "id": call_id,
@@ -66,6 +98,229 @@ def _admit(db: SessionDB, assistant_id: int, *, call_id: str = "call-7") -> dict
         turn_id="turn-1",
         api_request_id="request-1",
     )
+
+
+def _replace_terminal_guards_with_drift(db_path: Path) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        for trigger_name in _TERMINAL_GUARD_TRIGGERS:
+            conn.execute(f'DROP TRIGGER IF EXISTS "{trigger_name}"')
+            conn.execute(
+                f'''CREATE TRIGGER "{trigger_name}" BEFORE INSERT ON messages
+                    WHEN 0 BEGIN
+                    SELECT RAISE(ABORT, 'legacy-terminal-guard-drift');
+                    END'''
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_intermediate_p1_legacy_udf_trigger_is_reconciled_on_open(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = SessionDB(db_path)
+    db.create_session("s1", "cli")
+    db.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP TRIGGER terminal_guard_tool_result_insert")
+        conn.executescript(_LEGACY_UDF_TRIGGER)
+        conn.commit()
+    finally:
+        conn.close()
+
+    reopened = SessionDB(db_path)
+    try:
+        sql = reopened._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            ("terminal_guard_tool_result_insert",),
+        ).fetchone()[0]
+        assert "terminal_settlement_bound" not in sql
+        assert "settlement_write_token" in sql
+        assert "source_message_id" in sql
+
+        admission = _admit(reopened, _assistant(reopened, _call()))
+        settled = reopened.terminal_settle_execution(
+            execution_id=admission["execution_id"],
+            attempt_id=admission["attempt_id"],
+            generation=admission["generation"],
+            owner_uuid="owner-a",
+            expected_state_revision=admission["state_revision"],
+            content='{"status":"ok"}',
+            outcome="succeeded",
+            settled_by="executor",
+        )
+        execution = reopened.terminal_get_execution(admission["execution_id"])
+        assert execution["state"] == "settled"
+        assert settled["result_message_id"] == execution["result_message_id"]
+        assert len(
+            [m for m in reopened.get_messages("s1") if m["role"] == "tool"]
+        ) == 1
+    finally:
+        reopened.close()
+
+
+def test_all_terminal_guard_triggers_are_declaratively_reconciled(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = SessionDB(db_path)
+    db.close()
+    _replace_terminal_guards_with_drift(db_path)
+
+    reopened = SessionDB(db_path)
+    try:
+        rows = reopened._conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+            f"AND name IN ({','.join('?' for _ in _TERMINAL_GUARD_TRIGGERS)})",
+            _TERMINAL_GUARD_TRIGGERS,
+        ).fetchall()
+        assert {row["name"] for row in rows} == set(_TERMINAL_GUARD_TRIGGERS)
+        assert all("legacy-terminal-guard-drift" not in row["sql"] for row in rows)
+    finally:
+        reopened.close()
+
+
+def test_pre_p1_database_adds_source_column_before_terminal_guard_use(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = SessionDB(db_path)
+    db.close()
+    conn = sqlite3.connect(db_path)
+    try:
+        for trigger_name in _TERMINAL_GUARD_TRIGGERS:
+            conn.execute(f'DROP TRIGGER IF EXISTS "{trigger_name}"')
+        conn.execute("DROP TABLE terminal_settlement_outbox")
+        conn.execute("DROP TABLE terminal_execution_attempts")
+        conn.execute("DROP TABLE terminal_executions")
+        conn.execute("ALTER TABLE messages DROP COLUMN source_message_id")
+        conn.commit()
+    finally:
+        conn.close()
+
+    upgraded = SessionDB(db_path)
+    try:
+        columns = {
+            row["name"] for row in upgraded._conn.execute("PRAGMA table_info(messages)")
+        }
+        triggers = {
+            row["name"]
+            for row in upgraded._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' "
+                f"AND name IN ({','.join('?' for _ in _TERMINAL_GUARD_TRIGGERS)})",
+                _TERMINAL_GUARD_TRIGGERS,
+            )
+        }
+        assert "source_message_id" in columns
+        assert triggers == set(_TERMINAL_GUARD_TRIGGERS)
+    finally:
+        upgraded.close()
+
+
+def test_concurrent_opens_serialize_terminal_guard_reconciliation(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = SessionDB(db_path)
+    db.close()
+    _replace_terminal_guards_with_drift(db_path)
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def open_peer() -> None:
+        try:
+            barrier.wait(timeout=5)
+            peer = SessionDB(db_path)
+            peer.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    peers = [threading.Thread(target=open_peer) for _ in range(2)]
+    for peer in peers:
+        peer.start()
+    for peer in peers:
+        peer.join(timeout=10)
+
+    assert all(not peer.is_alive() for peer in peers)
+    assert errors == []
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            f"AND name IN ({','.join('?' for _ in _TERMINAL_GUARD_TRIGGERS)})",
+            _TERMINAL_GUARD_TRIGGERS,
+        ).fetchall()
+        assert len(rows) == len(_TERMINAL_GUARD_TRIGGERS)
+        assert all("legacy-terminal-guard-drift" not in row[0] for row in rows)
+    finally:
+        conn.close()
+
+
+def test_current_terminal_guards_do_not_churn_schema_on_reopen(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = SessionDB(db_path)
+    before = db._conn.execute("PRAGMA schema_version").fetchone()[0]
+    db.close()
+
+    reopened = SessionDB(db_path)
+    try:
+        after = reopened._conn.execute("PRAGMA schema_version").fetchone()[0]
+        assert after == before
+    finally:
+        reopened.close()
+
+
+def test_crash_during_terminal_guard_reconciliation_rolls_back_all_ddl(
+    tmp_path: Path,
+):
+    db_path = tmp_path / "state.db"
+    db = SessionDB(db_path)
+    db.close()
+    _replace_terminal_guards_with_drift(db_path)
+    script = tmp_path / "crash_schema_reconcile.py"
+    script.write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from hermes_state import SessionDB\n"
+        "original = SessionDB._repair_declared_trigger\n"
+        "def crash_after_second_terminal_guard(cursor, trigger_name):\n"
+        "    original(cursor, trigger_name)\n"
+        "    if trigger_name == 'terminal_guard_assistant_update':\n"
+        "        os._exit(91)\n"
+        "SessionDB._repair_declared_trigger = staticmethod("
+        "crash_after_second_terminal_guard)\n"
+        "SessionDB(Path(sys.argv[1]))\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+    crashed = subprocess.run(
+        [sys.executable, str(script), str(db_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+    assert crashed.returncode == 91
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            f"AND name IN ({','.join('?' for _ in _TERMINAL_GUARD_TRIGGERS)})",
+            _TERMINAL_GUARD_TRIGGERS,
+        ).fetchall()
+        assert len(rows) == len(_TERMINAL_GUARD_TRIGGERS)
+        assert all("legacy-terminal-guard-drift" in row[0] for row in rows)
+    finally:
+        conn.close()
+
+    repaired = SessionDB(db_path)
+    try:
+        rows = repaired._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            f"AND name IN ({','.join('?' for _ in _TERMINAL_GUARD_TRIGGERS)})",
+            _TERMINAL_GUARD_TRIGGERS,
+        ).fetchall()
+        assert all("legacy-terminal-guard-drift" not in row["sql"] for row in rows)
+    finally:
+        repaired.close()
 
 
 def test_canonical_identity_has_cross_process_golden_vector(tmp_path: Path):
