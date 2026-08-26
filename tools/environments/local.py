@@ -4,6 +4,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -89,6 +90,75 @@ def _resolve_safe_cwd(cwd: str) -> str:
             break
         parent = next_parent
     return tempfile.gettempdir()
+
+
+_IMMUTABLE_RELEASE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+
+
+def _apply_immutable_release_env_guard(
+    child_env: dict,
+    cwd: str | os.PathLike[str] | None,
+) -> dict:
+    """Prevent Python cache writes below an immutable Hermes release.
+
+    The policy is deliberately narrow: it applies only when the execution cwd
+    resolves to ``<HERMES_HOME>/releases/<12-lowercase-hex>/hermes-agent`` or
+    one of that source directory's descendants.  Missing or unresolvable path
+    information leaves ordinary worktrees unchanged.
+
+    ``child_env`` is mutated in place and returned for convenient use at spawn
+    seams.  Existing unrelated ``PYTEST_ADDOPTS`` arguments are preserved.
+    """
+    try:
+        hermes_home_raw = child_env.get("HERMES_HOME")
+        if not hermes_home_raw or not cwd:
+            return child_env
+
+        hermes_home_text = os.fspath(hermes_home_raw)
+        cwd_text = os.fspath(cwd)
+        if _IS_WINDOWS:
+            hermes_home_text = _msys_to_windows_path(hermes_home_text)
+            cwd_text = _msys_to_windows_path(cwd_text)
+
+        hermes_home = Path(hermes_home_text).expanduser().resolve(strict=False)
+        resolved_cwd = Path(cwd_text).expanduser().resolve(strict=False)
+        relative = resolved_cwd.relative_to(hermes_home / "releases")
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return child_env
+
+    parts = relative.parts
+    if (
+        len(parts) < 2
+        or _IMMUTABLE_RELEASE_ID_RE.fullmatch(parts[0]) is None
+        or parts[1] != "hermes-agent"
+    ):
+        return child_env
+
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    existing_addopts = str(child_env.get("PYTEST_ADDOPTS", "")).strip()
+    try:
+        addopt_tokens = shlex.split(existing_addopts)
+    except ValueError:
+        # Preserve malformed caller input verbatim.  Appending the protective
+        # option is safer than dropping or attempting to rewrite it.
+        addopt_tokens = []
+
+    cacheprovider_disabled = any(
+        token == "-pno:cacheprovider"
+        or (
+            token == "-p"
+            and index + 1 < len(addopt_tokens)
+            and addopt_tokens[index + 1] == "no:cacheprovider"
+        )
+        for index, token in enumerate(addopt_tokens)
+    )
+    if not cacheprovider_disabled:
+        child_env["PYTEST_ADDOPTS"] = (
+            f"{existing_addopts} -p no:cacheprovider".strip()
+        )
+
+    return child_env
 
 
 # Hermes-internal env vars that should NOT leak into terminal subprocesses.
@@ -1029,6 +1099,7 @@ class LocalEnvironment(BaseEnvironment):
             self.cwd = safe_cwd
 
         _popen_cwd = self.cwd
+        _apply_immutable_release_env_guard(run_env, _popen_cwd)
 
         _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
 
