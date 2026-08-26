@@ -44,6 +44,10 @@ from agent.core_runtime.repository import (
     RepositoryConflict,
 )
 from hermes_cli.shared_completion import CompletionEnvelope, SharedCompletionManager
+from hermes_cli.session_inbox import (
+    format_inbox_completion,
+    list_session_inbox_candidates,
+)
 from hermes_state import SessionDB
 
 
@@ -265,7 +269,8 @@ def test_non_terminal_truth_is_never_enqueued(completion_stack):
 
 
 def test_startup_reconcile_recovers_after_terminal_commit_before_enqueue(completion_stack):
-    _db, repository, manager = completion_stack
+    db, repository, manager = completion_stack
+    db.create_session("session-origin", "cli")
     envelope = _envelope("root-1")
     _admit(repository, envelope)
     _finish(repository, envelope)
@@ -275,6 +280,20 @@ def test_startup_reconcile_recovers_after_terminal_commit_before_enqueue(complet
     assert recovered == [deterministic_completion_event_id(envelope, terminal_revision=1)]
     assert manager.get(recovered[0]) is not None
     assert repository.list_terminal_without_completion() == []
+    candidates = list_session_inbox_candidates(
+        manager, current_session_id="session-origin"
+    )
+    assert len(candidates) == 1
+    text = format_inbox_completion(candidates[0].event)
+    assert "CORE EXECUTION COMPLETED" in text
+    assert "structured terminal summary" in text
+    assert "focused tests passed" in text
+    assert "synthetic workload" in text
+    assert "keep delivery durable" in text
+    assert "artifact://result/1" in text
+    assert "0 subagent(s)" not in text
+    assert CoreCompletionBridge(repository, manager).reconcile_startup() == []
+    assert len(manager.list_pending()) == 1
 
 
 def test_startup_reconcile_quarantines_orphan_child_as_local_only(completion_stack):
@@ -411,6 +430,11 @@ def test_child_terminal_uses_c1_key_and_routes_to_root_session(completion_stack)
         "child_invocation_id": "child-call-1",
     }
     assert completion.occurrence_id == completion.completion_event_id
+    text = format_inbox_completion(manager.get(completion.completion_event_id))
+    assert "CORE EXECUTION COMPLETED" in text
+    assert "Execution class: managed_child" in text
+    assert "child result" in text
+    assert "0 subagent(s)" not in text
 
 
 def test_non_session_execution_uses_local_only_delivery(completion_stack):

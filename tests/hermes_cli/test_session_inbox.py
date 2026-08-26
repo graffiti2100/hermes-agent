@@ -54,6 +54,63 @@ def _enqueue(manager: SharedCompletionManager, *, event_id: str, origin: str) ->
     )
 
 
+def _enqueue_core(
+    manager: SharedCompletionManager,
+    *,
+    event_id: str,
+    origin: str,
+    terminal_state: str = "completed",
+    include_structured_fields: bool = True,
+) -> None:
+    outcome = {
+        "terminal_state": terminal_state,
+        "summary": f"{terminal_state} durable Core result",
+    }
+    if include_structured_fields:
+        outcome.update(
+            {
+                "verification": ["focused tests passed"],
+                "blockers": (
+                    ["blocked by operator"] if terminal_state == "failed" else []
+                ),
+                "limitations": ["synthetic workload"],
+                "decisions": ["keep delivery durable"],
+                "artifact_handles": ["artifact://result/1"],
+            }
+        )
+    assert manager.enqueue(
+        CompletionEnvelope(
+            completion_event_id=event_id,
+            work_type="core_execution",
+            work_id=f"core-{event_id}",
+            terminal_revision=1,
+            origin_session_id=origin,
+            origin_session_generation=f"generation-{origin}",
+            spawn_turn_id=f"request-{event_id}",
+            goal_id=None,
+            epoch_id="7",
+            terminal_state=terminal_state,
+            outcome_reference={
+                "schema_version": 1,
+                "kind": "core_execution_terminal",
+                "execution_id": f"core-{event_id}",
+                "execution_class": "managed_root",
+                "request_id": f"request-{event_id}",
+                "terminal_key": {"execution_id": f"core-{event_id}"},
+                "outcome": outcome,
+            },
+            created_at=time.time(),
+            producer_kind="core_runtime",
+            work_class="finite_job",
+            owner_scope="session",
+            event_kind="terminal",
+            definition_id="core_execution",
+            occurrence_id=f"{event_id}:terminal:1",
+            delivery_mode="session_inbox",
+        )
+    )
+
+
 def test_exact_claim_and_message_commit_before_ack(tmp_path):
     db = SessionDB(tmp_path / "state.db")
     db.create_session("origin-1", "cli")
@@ -137,6 +194,183 @@ def test_restart_scan_uses_durable_truth_and_not_wake_hint_payload(tmp_path):
     text = format_inbox_completion(candidates[0].event)
     assert "durable child result" in text
     assert "tampered wake hint" not in text
+    db.close()
+
+
+def test_core_completion_uses_structured_formatter_with_all_non_empty_fields(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("origin-1", "cli")
+    manager = SharedCompletionManager(db)
+    _enqueue_core(manager, event_id="core-event-1", origin="origin-1")
+
+    event = list_session_inbox_candidates(
+        manager, current_session_id="origin-1"
+    )[0].event
+    text = format_inbox_completion(event)
+
+    assert "CORE EXECUTION COMPLETED" in text
+    assert "core-core-event-1" in text
+    assert "Execution class: managed_root" in text
+    assert "Terminal state: completed" in text
+    assert "completed durable Core result" in text
+    assert "Verification:\n- focused tests passed" in text
+    assert "Limitations:\n- synthetic workload" in text
+    assert "Decisions:\n- keep delivery durable" in text
+    assert "Artifact handles:\n- artifact://result/1" in text
+    assert "Blockers:" not in text
+    assert "0 subagent(s)" not in text
+    assert "ASYNC DELEGATION" not in text
+    db.close()
+
+
+def test_failed_core_completion_surfaces_failure_summary_and_blockers(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("origin-1", "cli")
+    manager = SharedCompletionManager(db)
+    _enqueue_core(
+        manager,
+        event_id="core-event-failed",
+        origin="origin-1",
+        terminal_state="failed",
+    )
+
+    event = manager.get("core-event-failed")
+    text = format_inbox_completion(event)
+
+    assert "CORE EXECUTION FAILED" in text
+    assert "Terminal state: failed" in text
+    assert "failed durable Core result" in text
+    assert "Blockers:\n- blocked by operator" in text
+    assert "0 subagent(s)" not in text
+    assert "ASYNC DELEGATION" not in text
+    db.close()
+
+
+def test_core_completion_omits_absent_structured_fields(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("origin-1", "cli")
+    manager = SharedCompletionManager(db)
+    _enqueue_core(
+        manager,
+        event_id="core-event-minimal",
+        origin="origin-1",
+        include_structured_fields=False,
+    )
+
+    text = format_inbox_completion(manager.get("core-event-minimal"))
+
+    assert "completed durable Core result" in text
+    assert "Verification:" not in text
+    assert "Blockers:" not in text
+    assert "Limitations:" not in text
+    assert "Decisions:" not in text
+    assert "Artifact handles:" not in text
+    assert "null" not in text
+    db.close()
+
+
+def test_legacy_single_delegation_does_not_gain_an_empty_results_batch(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("origin-1", "cli")
+    manager = SharedCompletionManager(db)
+    assert manager.enqueue(
+        CompletionEnvelope(
+            completion_event_id="legacy-single",
+            work_type="async_delegation",
+            work_id="delegation-single",
+            terminal_revision=1,
+            origin_session_id="origin-1",
+            origin_session_generation="origin-1",
+            spawn_turn_id="turn-origin-1",
+            goal_id=None,
+            epoch_id=None,
+            terminal_state="completed",
+            outcome_reference={
+                "kind": "async_delegation",
+                "delegation_id": "delegation-single",
+                "goal": "inspect one result",
+                "summary": "single durable result",
+                "status": "completed",
+            },
+            created_at=time.time(),
+            producer_kind="async_delegation",
+            work_class="finite_job",
+            owner_scope="session",
+            event_kind="terminal",
+            definition_id="delegate_task",
+            occurrence_id="legacy-single:terminal:1",
+            delivery_mode="session_inbox",
+        )
+    )
+
+    text = format_inbox_completion(manager.get("legacy-single"))
+
+    assert "ASYNC DELEGATION COMPLETE" in text
+    assert "single durable result" in text
+    assert "0 subagent(s)" not in text
+    assert "BATCH COMPLETE" not in text
+    db.close()
+
+
+def test_genuine_empty_legacy_batch_remains_explicitly_a_batch(tmp_path):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("origin-1", "cli")
+    manager = SharedCompletionManager(db)
+    assert manager.enqueue(
+        CompletionEnvelope(
+            completion_event_id="legacy-empty-batch",
+            work_type="async_delegation",
+            work_id="delegation-empty-batch",
+            terminal_revision=1,
+            origin_session_id="origin-1",
+            origin_session_generation="origin-1",
+            spawn_turn_id="turn-origin-1",
+            goal_id=None,
+            epoch_id=None,
+            terminal_state="completed",
+            outcome_reference={
+                "kind": "async_delegation_batch",
+                "delegation_id": "delegation-empty-batch",
+                "results": [],
+                "goals": [],
+                "total_duration_seconds": 0,
+            },
+            created_at=time.time(),
+            producer_kind="async_delegation",
+            work_class="finite_job",
+            owner_scope="session",
+            event_kind="terminal",
+            definition_id="delegate_task",
+            occurrence_id="legacy-empty-batch:terminal:1",
+            delivery_mode="session_inbox",
+        )
+    )
+
+    text = format_inbox_completion(manager.get("legacy-empty-batch"))
+
+    assert "ASYNC DELEGATION BATCH COMPLETE" in text
+    assert "0 subagent(s)" in text
+    db.close()
+
+
+def test_legacy_formatter_failure_falls_back_to_durable_payload(
+    tmp_path, monkeypatch
+):
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session("origin-1", "cli")
+    manager = SharedCompletionManager(db)
+    _enqueue(manager, event_id="event-formatter-failure", origin="origin-1")
+
+    def fail_formatter(_event):
+        raise RuntimeError("formatter unavailable")
+
+    monkeypatch.setattr(
+        "tools.process_registry.format_process_notification", fail_formatter
+    )
+    text = format_inbox_completion(manager.get("event-formatter-failure"))
+
+    assert "Background work completed" in text
+    assert "durable child result" in text
     db.close()
 
 

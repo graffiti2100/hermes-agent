@@ -79,27 +79,110 @@ def claim_inbox_candidate(
     )
 
 
-def format_inbox_completion(event: CompletionEvent) -> str:
-    """Format from durable outcome truth, never from a volatile wake payload."""
+def _format_item(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(value).strip()
+
+
+def _append_non_empty_section(
+    lines: list[str], label: str, values: object
+) -> None:
+    items = values if isinstance(values, (list, tuple)) else [values]
+    rendered = [text for value in items if (text := _format_item(value))]
+    if not rendered:
+        return
+    lines.append(f"{label}:")
+    lines.extend(f"- {text}" for text in rendered)
+
+
+def _format_core_execution_terminal(event: CompletionEvent) -> str:
+    envelope = event.envelope
+    reference = envelope.outcome_reference
+    outcome = reference.get("outcome")
+    if not isinstance(outcome, dict):
+        outcome = {}
+
+    execution_id = _format_item(reference.get("execution_id")) or envelope.work_id
+    execution_class = _format_item(reference.get("execution_class"))
+    terminal_state = (
+        _format_item(outcome.get("terminal_state")) or envelope.terminal_state
+    )
+    heading_state = terminal_state.replace("_", " ").upper()
+    summary = _format_item(outcome.get("summary"))
+    lines = [
+        f"[CORE EXECUTION {heading_state} — {execution_id}]",
+    ]
+    if execution_class:
+        lines.append(f"Execution class: {execution_class}")
+    lines.append(f"Terminal state: {terminal_state}")
+    lines.extend(["Summary:", summary or "(none provided)"])
+
+    for key, label in (
+        ("verification", "Verification"),
+        ("blockers", "Blockers"),
+        ("limitations", "Limitations"),
+        ("decisions", "Decisions"),
+        ("artifact_handles", "Artifact handles"),
+    ):
+        _append_non_empty_section(lines, label, outcome.get(key))
+    return "\n".join(lines)
+
+
+def _is_async_delegation_completion(event: CompletionEvent) -> bool:
+    envelope = event.envelope
+    kind = str(envelope.outcome_reference.get("kind") or "")
+    return (
+        envelope.work_type == "async_delegation"
+        or envelope.producer_kind == "async_delegation"
+        or kind in {"async_delegation", "async_delegation_batch"}
+    )
+
+
+def _format_async_delegation_completion(event: CompletionEvent) -> str:
     envelope = event.envelope
     outcome = envelope.outcome_reference
     nested_result = outcome.get("result")
     source = nested_result if isinstance(nested_result, dict) else outcome
     results = source.get("results")
-    goals = source.get("goals") or outcome.get("goals") or []
+    goals = source.get("goals") or outcome.get("goals")
+    is_batch = (
+        outcome.get("kind") == "async_delegation_batch"
+        or outcome.get("is_batch") is True
+        or isinstance(results, list)
+    )
     legacy_event = {
         "type": "async_delegation",
         "delegation_id": outcome.get("delegation_id") or envelope.work_id,
-        "status": envelope.terminal_state,
-        "is_batch": isinstance(results, list),
-        "results": results if isinstance(results, list) else [],
-        "goals": goals if isinstance(goals, list) else [],
+        "status": source.get("status") or outcome.get("status") or envelope.terminal_state,
+        "is_batch": is_batch,
+        "goal": source.get("goal") or outcome.get("goal"),
+        "context": source.get("context") or outcome.get("context"),
+        "toolsets": source.get("toolsets") or outcome.get("toolsets"),
+        "role": source.get("role") or outcome.get("role"),
+        "model": source.get("model") or outcome.get("model"),
+        "summary": source.get("summary") or outcome.get("summary"),
         "error": source.get("error") or outcome.get("error"),
+        "api_calls": source.get("api_calls") or outcome.get("api_calls") or 0,
+        "duration_seconds": (
+            source.get("duration_seconds") or outcome.get("duration_seconds")
+        ),
         "total_duration_seconds": (
             source.get("total_duration_seconds")
             or outcome.get("total_duration_seconds")
         ),
+        "dispatched_at": source.get("dispatched_at") or outcome.get("dispatched_at"),
+        "completed_at": source.get("completed_at") or outcome.get("completed_at"),
     }
+    if isinstance(results, list):
+        legacy_event["results"] = results
+    if isinstance(goals, list):
+        legacy_event["goals"] = goals
     try:
         from tools.process_registry import format_process_notification
 
@@ -109,8 +192,26 @@ def format_inbox_completion(event: CompletionEvent) -> str:
     except Exception:
         logger.debug("Durable inbox formatter fallback", exc_info=True)
     return "[Background work completed]\n" + json.dumps(
-        legacy_event["result"], ensure_ascii=False, sort_keys=True
+        outcome, ensure_ascii=False, sort_keys=True
     )
+
+
+def _format_generic_completion(event: CompletionEvent) -> str:
+    envelope = event.envelope
+    return (
+        f"[BACKGROUND WORK {envelope.terminal_state.upper()} — {envelope.work_id}]\n"
+        + json.dumps(envelope.outcome_reference, ensure_ascii=False, sort_keys=True)
+    )
+
+
+def format_inbox_completion(event: CompletionEvent) -> str:
+    """Format from durable outcome truth, never from a volatile wake payload."""
+    kind = event.envelope.outcome_reference.get("kind")
+    if kind == "core_execution_terminal":
+        return _format_core_execution_terminal(event)
+    if _is_async_delegation_completion(event):
+        return _format_async_delegation_completion(event)
+    return _format_generic_completion(event)
 
 
 def inbox_completion_marker(event: CompletionEvent) -> str:
