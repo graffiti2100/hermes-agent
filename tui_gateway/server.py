@@ -132,6 +132,8 @@ _pending_prompt_payloads: dict[str, tuple[str, dict]] = {}
 _answers: dict[str, str] = {}
 _db = None
 _db_error: str | None = None
+_terminal_supervisors: dict[str, object] = {}
+_terminal_supervisors_lock = threading.Lock()
 _core_query_client = None
 _core_control_client = None
 _stdout_lock = threading.Lock()
@@ -1014,6 +1016,7 @@ def _get_db():
 
         try:
             _db = SessionDB()
+            _ensure_terminal_supervisor(_db)
             _db_error = None
         except Exception as exc:
             _db_error = str(exc)
@@ -1023,6 +1026,37 @@ def _get_db():
             )
             return None
     return _db
+
+
+def _ensure_terminal_supervisor(db):
+    """Start one fail-closed reconciler per canonical DB path in this process."""
+    from agent.terminal_settlement import TerminalExecutionSupervisor
+
+    key = str(Path(db.db_path).resolve()).casefold()
+    with _terminal_supervisors_lock:
+        supervisor = _terminal_supervisors.get(key)
+        if supervisor is not None:
+            if not supervisor.ready.is_set():
+                supervisor.reconcile_startup()
+            return supervisor
+        supervisor = TerminalExecutionSupervisor(db)
+        supervisor.start()
+        _terminal_supervisors[key] = supervisor
+        return supervisor
+
+
+def _shutdown_terminal_supervisors() -> None:
+    with _terminal_supervisors_lock:
+        supervisors = list(_terminal_supervisors.values())
+        _terminal_supervisors.clear()
+    for supervisor in supervisors:
+        try:
+            supervisor.stop(5.0)
+        except Exception:
+            logger.exception("terminal supervisor shutdown failed")
+
+
+atexit.register(_shutdown_terminal_supervisors)
 
 
 def _db_unavailable_error(rid, *, code: int):
@@ -3717,6 +3751,7 @@ def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
             "name": name,
             "context": _tool_ctx(name, args),
         }
+        _add_terminal_revision_payload(payload, session, tool_call_id)
         if _session_verbose(sid):
             args_text = _tool_args_text(args)
             if args_text:
@@ -3734,6 +3769,7 @@ def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result
     if session is not None:
         snapshot = session.setdefault("edit_snapshots", {}).pop(tool_call_id, None)
         started_at = session.setdefault("tool_started_at", {}).pop(tool_call_id, None)
+        _add_terminal_revision_payload(payload, session, tool_call_id)
     duration_s = time.time() - started_at if started_at else None
     if duration_s is not None:
         payload["duration_s"] = duration_s
@@ -3771,6 +3807,26 @@ def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result
         pass
     if _tool_progress_enabled(sid) or payload.get("inline_diff"):
         _emit("tool.complete", sid, payload)
+
+
+def _add_terminal_revision_payload(payload: dict, session: dict, tool_call_id: str) -> None:
+    """Attach durable terminal truth to live events without making UI authoritative."""
+    try:
+        agent = session.get("agent")
+        db = getattr(agent, "_session_db", None)
+        db = getattr(db, "_db", db)
+        session_id = getattr(agent, "session_id", None)
+        if db is None or not session_id:
+            return
+        root = db.terminal_get_latest_execution_by_tool_call(session_id, tool_call_id)
+        if root is None:
+            return
+        payload["execution_id"] = root["execution_id"]
+        payload["terminal_revision"] = int(root["terminal_revision"])
+        if root.get("outcome"):
+            payload["terminal_outcome"] = root["outcome"]
+    except Exception:
+        logger.debug("terminal revision payload lookup failed", exc_info=True)
 
 
 def _on_tool_progress(
@@ -5037,9 +5093,23 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
             tc_info = tool_call_args.get(tc_id) if tc_id else None
             name = (tc_info[0] if tc_info else None) or m.get("tool_name") or "tool"
             args = (tc_info[1] if tc_info else None) or {}
-            messages.append(
-                {"role": "tool", "name": name, "context": _tool_ctx(name, args)}
-            )
+            tool_message = {
+                "role": "tool",
+                "name": name,
+                "context": _tool_ctx(name, args),
+            }
+            for source_key, display_key in (
+                ("_terminal_execution_id", "execution_id"),
+                ("_terminal_revision", "terminal_revision"),
+                ("_terminal_outcome", "terminal_outcome"),
+                (
+                    "_terminal_resume_barrier_state",
+                    "terminal_resume_barrier_state",
+                ),
+            ):
+                if m.get(source_key) is not None:
+                    tool_message[display_key] = m[source_key]
+            messages.append(tool_message)
             continue
         # An assistant turn may carry only reasoning/thinking content with no
         # visible text (extended-thinking turns, thinking-only recovery
@@ -5802,6 +5872,7 @@ def _(rid, params: dict) -> dict:
         from hermes_state import SessionDB
 
         db = SessionDB(db_path=profile_home / "state.db")
+        _ensure_terminal_supervisor(db)
     else:
         db = _get_db()
     if db is None:
@@ -9420,6 +9491,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                     run_kwargs["task_id"] = session["session_key"]
             except (TypeError, ValueError):
                 pass
+            agent._current_turn_is_explicit_user = True
             result = agent.run_conversation(run_message, **run_kwargs)
             if "moa_one_shot_restore" in session:
                 _restore = session.pop("moa_one_shot_restore", None)
@@ -10463,6 +10535,7 @@ def _(rid, params: dict) -> dict:
                 agent_factory=AIAgent,
                 **_background_agent_kwargs(session["agent"], task_id)
             )
+            agent._current_turn_is_explicit_user = False
             result = agent.run_conversation(
                 user_message=text,
                 task_id=task_id,
@@ -10583,6 +10656,7 @@ def _(rid, params: dict) -> dict:
                 **_ephemeral_preview_agent_kwargs(session["agent"], task_id),
                 **_preview_restart_callbacks(parent, task_id),
             )
+            agent._current_turn_is_explicit_user = False
             result = agent.run_conversation(
                 user_message=prompt,
                 task_id=task_id,

@@ -26,10 +26,17 @@ import time
 from pathlib import Path
 
 from agent.memory_manager import sanitize_context
+from agent.terminal_settlement import TerminalSettlementMixin
 from hermes_constants import get_hermes_home
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 logger = logging.getLogger(__name__)
+
+# Schema parsing is an isolated reference operation, not a live DB open. Keep
+# the original constructor so filesystem/WAL test factories patched onto
+# ``sqlite3.connect`` cannot redirect the ``:memory:`` parser to the live test
+# connection or alter optional-tokenizer capability detection.
+_SCHEMA_REFERENCE_CONNECT = sqlite3.connect
 
 def _delegate_from_json(col: str = "model_config") -> str:
     return f"json_extract(COALESCE({col}, '{{}}'), '$._delegate_from')"
@@ -790,6 +797,211 @@ CREATE TABLE IF NOT EXISTS messages (
     source_message_id INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS terminal_executions (
+    execution_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    assistant_message_id INTEGER NOT NULL REFERENCES messages(id),
+    tool_call_id TEXT NOT NULL,
+    tool_call_ordinal INTEGER NOT NULL CHECK (
+        tool_call_ordinal >= 0 AND tool_call_ordinal <= 9223372036854775807
+    ),
+    tool_name TEXT NOT NULL CHECK (tool_name = 'terminal'),
+    canonical_arguments TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    turn_id TEXT,
+    api_request_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('open', 'settled')),
+    current_generation INTEGER NOT NULL CHECK (
+        current_generation > 0 AND current_generation <= 9223372036854775807
+    ),
+    state_revision INTEGER NOT NULL CHECK (
+        state_revision > 0 AND state_revision <= 9223372036854775807
+    ),
+    terminal_revision INTEGER NOT NULL CHECK (
+        terminal_revision >= 0 AND terminal_revision <= 9223372036854775807
+    ),
+    timeout_seconds REAL NOT NULL CHECK (timeout_seconds > 0),
+    settlement_deadline REAL NOT NULL,
+    settlement_write_token TEXT,
+    result_message_id INTEGER REFERENCES messages(id),
+    result_fingerprint TEXT,
+    outcome TEXT CHECK (
+        outcome IN ('succeeded', 'failed', 'cancelled', 'outcome_unknown')
+    ),
+    settled_by TEXT CHECK (settled_by IN ('executor', 'supervisor')),
+    settled_at REAL,
+    resume_barrier_state TEXT NOT NULL DEFAULT 'none' CHECK (
+        resume_barrier_state IN ('none', 'manual_required', 'acknowledged')
+    ),
+    barrier_revision INTEGER NOT NULL DEFAULT 0 CHECK (
+        barrier_revision >= 0 AND barrier_revision <= 9223372036854775807
+    ),
+    explicit_user_turn_id TEXT,
+    barrier_acknowledged_at REAL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(assistant_message_id, tool_call_id),
+    CHECK (
+        (state = 'open' AND result_message_id IS NULL
+         AND result_fingerprint IS NULL AND outcome IS NULL
+         AND settled_by IS NULL AND settled_at IS NULL
+         AND terminal_revision = 0 AND resume_barrier_state = 'none')
+        OR
+        (state = 'settled' AND result_message_id IS NOT NULL
+         AND result_fingerprint IS NOT NULL AND outcome IS NOT NULL
+         AND settled_by IS NOT NULL AND settled_at IS NOT NULL
+         AND terminal_revision > 0 AND settlement_write_token IS NULL)
+    ),
+    CHECK (
+        resume_barrier_state = 'none'
+        OR resume_barrier_state = 'manual_required'
+        OR (resume_barrier_state = 'acknowledged'
+            AND explicit_user_turn_id IS NOT NULL
+            AND barrier_acknowledged_at IS NOT NULL)
+    )
+);
+
+CREATE TABLE IF NOT EXISTS terminal_execution_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL REFERENCES terminal_executions(execution_id),
+    generation INTEGER NOT NULL CHECK (
+        generation > 0 AND generation <= 9223372036854775807
+    ),
+    owner_uuid TEXT NOT NULL,
+    process_id INTEGER,
+    process_create_time TEXT,
+    state TEXT NOT NULL CHECK (state IN ('active', 'settled', 'fenced')),
+    lease_revision INTEGER NOT NULL CHECK (
+        lease_revision > 0 AND lease_revision <= 9223372036854775807
+    ),
+    lease_expires_at REAL NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    settled_at REAL,
+    fenced_at REAL,
+    UNIQUE(execution_id, generation)
+);
+
+CREATE TABLE IF NOT EXISTS terminal_settlement_outbox (
+    execution_id TEXT NOT NULL REFERENCES terminal_executions(execution_id),
+    terminal_revision INTEGER NOT NULL CHECK (
+        terminal_revision > 0 AND terminal_revision <= 9223372036854775807
+    ),
+    payload_json TEXT NOT NULL,
+    payload_fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'claimed', 'delivered')),
+    claim_id TEXT,
+    claimant_id TEXT,
+    claim_revision INTEGER NOT NULL DEFAULT 0 CHECK (
+        claim_revision >= 0 AND claim_revision <= 9223372036854775807
+    ),
+    claim_expires_at REAL,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    delivered_at REAL,
+    last_error TEXT,
+    PRIMARY KEY (execution_id, terminal_revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_terminal_executions_session_open
+    ON terminal_executions(session_id, state, settlement_deadline);
+CREATE INDEX IF NOT EXISTS idx_terminal_executions_state_deadline
+    ON terminal_executions(state, settlement_deadline, execution_id);
+CREATE INDEX IF NOT EXISTS idx_terminal_executions_result_receipt
+    ON terminal_executions(result_message_id)
+    WHERE result_message_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_terminal_attempt_one_active
+    ON terminal_execution_attempts(execution_id)
+    WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS idx_terminal_attempt_lease
+    ON terminal_execution_attempts(state, lease_expires_at, execution_id);
+CREATE INDEX IF NOT EXISTS idx_terminal_outbox_delivery
+    ON terminal_settlement_outbox(state, claim_expires_at, created_at);
+
+CREATE TRIGGER IF NOT EXISTS terminal_guard_tool_result_insert
+BEFORE INSERT ON messages
+WHEN NEW.role = 'tool'
+ AND NEW.tool_call_id IS NOT NULL
+ AND EXISTS (
+     SELECT 1 FROM terminal_executions e
+     WHERE e.session_id = NEW.session_id
+       AND e.tool_call_id = NEW.tool_call_id
+ )
+ AND NOT EXISTS (
+     SELECT 1 FROM terminal_executions e
+     WHERE e.session_id = NEW.session_id
+       AND e.tool_call_id = NEW.tool_call_id
+       AND e.settlement_write_token IS NOT NULL
+       AND NEW.message_kind = 'terminal_settlement:' || e.settlement_write_token
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'terminal result requires typed settlement authority');
+END;
+
+CREATE TRIGGER IF NOT EXISTS terminal_guard_assistant_update
+BEFORE UPDATE ON messages
+WHEN EXISTS (
+    SELECT 1 FROM terminal_executions e
+    WHERE e.assistant_message_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'terminal assistant receipt is protected');
+END;
+
+CREATE TRIGGER IF NOT EXISTS terminal_guard_assistant_delete
+BEFORE DELETE ON messages
+WHEN EXISTS (
+    SELECT 1 FROM terminal_executions e
+    WHERE e.assistant_message_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'terminal assistant receipt is protected');
+END;
+
+CREATE TRIGGER IF NOT EXISTS terminal_guard_result_update
+BEFORE UPDATE ON messages
+WHEN EXISTS (
+    SELECT 1 FROM terminal_executions e
+    WHERE e.result_message_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'terminal result receipt is protected');
+END;
+
+CREATE TRIGGER IF NOT EXISTS terminal_guard_result_delete
+BEFORE DELETE ON messages
+WHEN EXISTS (
+    SELECT 1 FROM terminal_executions e
+    WHERE e.result_message_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'terminal result receipt is protected');
+END;
+
+CREATE TRIGGER IF NOT EXISTS terminal_guard_session_reopen
+BEFORE UPDATE OF ended_at ON sessions
+WHEN OLD.ended_at IS NOT NULL
+ AND NEW.ended_at IS NULL
+ AND EXISTS (
+     SELECT 1 FROM terminal_executions e
+     WHERE e.session_id = OLD.id
+       AND (e.state = 'open' OR e.resume_barrier_state = 'manual_required')
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'terminal execution blocks session reopen');
+END;
+
+CREATE TRIGGER IF NOT EXISTS terminal_guard_session_delete
+BEFORE DELETE ON sessions
+WHEN EXISTS (
+    SELECT 1 FROM terminal_executions e
+    WHERE e.session_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'terminal execution receipts protect session');
+END;
+
 CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -1514,7 +1726,7 @@ END;
 """
 
 
-class SessionDB:
+class SessionDB(TerminalSettlementMixin):
     """
     SQLite-backed session storage with FTS5 search.
 
@@ -1543,6 +1755,9 @@ class SessionDB:
         self._trigram_available = False
         self._fts_unavailable_warned = False
         self._core_authority_binding = None
+        self._terminal_settlement_binding = None
+        self._terminal_fault_hook = None
+        self._terminal_schema_available = False
         self._conn = None
         try:
             if read_only:
@@ -1562,6 +1777,12 @@ class SessionDB:
                     isolation_level=None,
                 )
                 self._conn.row_factory = sqlite3.Row
+                self._terminal_schema_available = bool(
+                    self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='terminal_executions'"
+                    ).fetchone()
+                )
                 return
 
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1586,6 +1807,7 @@ class SessionDB:
                 apply_wal_with_fallback(self._conn, db_label="state.db")
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._init_schema()
+                self._terminal_schema_available = True
 
             try:
                 _connect_and_init()
@@ -1932,7 +2154,7 @@ class SessionDB:
         Adding a column to SCHEMA_SQL is all that's needed; the
         reconciliation loop picks it up automatically.
         """
-        ref = sqlite3.connect(":memory:")
+        ref = _SCHEMA_REFERENCE_CONNECT(":memory:")
         try:
             ref.executescript(schema_sql)
             table_columns: Dict[str, Dict[str, str]] = {}
@@ -2463,6 +2685,9 @@ class SessionDB:
     def reopen_session(self, session_id: str) -> None:
         """Clear ended_at/end_reason so a session can be resumed."""
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="session_reopen"
+            )
             conn.execute(
                 "UPDATE sessions SET ended_at = NULL, end_reason = NULL WHERE id = ?",
                 (session_id,),
@@ -3235,6 +3460,9 @@ class SessionDB:
         Returns True when at least one row was updated.
         """
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="session_archive"
+            )
             cursor = conn.execute(
                 """
                 WITH RECURSIVE
@@ -3970,6 +4198,12 @@ class SessionDB:
             )
 
         def _do(conn):
+            self._terminal_guard_message_insert(
+                conn,
+                session_id=session_id,
+                role=role,
+                tool_call_id=tool_call_id,
+            )
             cursor = conn.execute(
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, timestamp, token_count, finish_reason,
@@ -4161,6 +4395,9 @@ class SessionDB:
         active_clause = " AND active = 1" if active_only else ""
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="replace_messages"
+            )
             conn.execute(
                 f"DELETE FROM messages WHERE session_id = ?{active_clause}",
                 (session_id,),
@@ -4221,6 +4458,9 @@ class SessionDB:
         """
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="archive_and_compact"
+            )
             # Soft-archive the live turns: active=0 hides them from the live
             # context load, compacted=1 marks them as "summarized away" (vs
             # rewind/undo's active=0+compacted=0, which means "user took it
@@ -4261,15 +4501,34 @@ class SessionDB:
         """
         active_clause = "" if include_inactive else " AND active = 1"
         with self._lock:
-            cursor = self._conn.execute(
-                "SELECT * FROM messages WHERE session_id = ?"
-                f"{active_clause} ORDER BY id",
-                (session_id,),
-            )
+            if self._terminal_schema_available:
+                query = (
+                    "SELECT m.*, e.execution_id AS _terminal_execution_id, "
+                    "e.terminal_revision AS _terminal_revision, "
+                    "e.outcome AS _terminal_outcome, "
+                    "e.resume_barrier_state AS _terminal_resume_barrier_state "
+                    "FROM messages m LEFT JOIN terminal_executions e "
+                    "ON e.result_message_id=m.id WHERE m.session_id = ?"
+                    f"{active_clause} ORDER BY m.id"
+                )
+            else:
+                query = (
+                    "SELECT * FROM messages WHERE session_id = ?"
+                    f"{active_clause} ORDER BY id"
+                )
+            cursor = self._conn.execute(query, (session_id,))
             rows = cursor.fetchall()
         result = []
         for row in rows:
             msg = dict(row)
+            for terminal_key in (
+                "_terminal_execution_id",
+                "_terminal_revision",
+                "_terminal_outcome",
+                "_terminal_resume_barrier_state",
+            ):
+                if msg.get(terminal_key) is None:
+                    msg.pop(terminal_key, None)
             if "content" in msg:
                 msg["content"] = self._decode_content(msg["content"])
             if msg.get("tool_calls"):
@@ -4847,6 +5106,9 @@ class SessionDB:
         rewound: List[int] = []
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="rewind_to_message"
+            )
             cursor = conn.execute(
                 "SELECT id FROM messages "
                 "WHERE session_id = ? AND id >= ? AND active = 1",
@@ -4890,6 +5152,9 @@ class SessionDB:
         slash command in v1.
         """
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="restore_rewound"
+            )
             cursor = conn.execute(
                 "SELECT id FROM messages "
                 "WHERE session_id = ? AND id >= ? AND active = 0",
@@ -5596,6 +5861,9 @@ class SessionDB:
     def clear_messages(self, session_id: str) -> None:
         """Delete all messages for a session and reset its counters."""
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="clear_messages"
+            )
             conn.execute(
                 "DELETE FROM messages WHERE session_id = ?", (session_id,)
             )
@@ -5650,6 +5918,9 @@ class SessionDB:
         removed_delegate_ids: List[str] = []
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="delete_session"
+            )
             cursor = conn.execute(
                 "SELECT COUNT(*) FROM sessions WHERE id = ?", (session_id,)
             )
@@ -5767,6 +6038,13 @@ class SessionDB:
             existing = [row["id"] for row in cursor.fetchall()]
             if not existing:
                 return 0
+
+            for existing_id in existing:
+                self._terminal_guard_session_mutation(
+                    conn,
+                    session_id=existing_id,
+                    operation="delete_sessions",
+                )
 
             existing_placeholders = ",".join("?" * len(existing))
             removed_delegate_ids.extend(_delete_delegate_children(conn, existing))
@@ -5976,6 +6254,9 @@ class SessionDB:
             return False
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="arm_continuation_lease"
+            )
             try:
                 cur = conn.execute(
                     """INSERT INTO continuation_leases (
@@ -6014,6 +6295,9 @@ class SessionDB:
         now = time.time()
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="trigger_continuation_lease"
+            )
             conn.execute(
                 """UPDATE continuation_leases
                    SET state='expired', updated_at=?, terminal_reason='lease expired'
@@ -6054,6 +6338,9 @@ class SessionDB:
         now = time.time()
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn, session_id=session_id, operation="claim_continuation_lease"
+            )
             rows = conn.execute(
                 """SELECT lease_id FROM continuation_leases
                    WHERE session_id=? AND goal_id=? AND epoch_id=?
@@ -7064,6 +7351,11 @@ class SessionDB:
         lease_until = current + max(float(lease_seconds), 1.0)
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn,
+                session_id=origin_session_id,
+                operation="claim_completion_event",
+            )
             changed = conn.execute(
                 """UPDATE completion_events
                    SET delivery_state = 'claimed',
@@ -7117,6 +7409,11 @@ class SessionDB:
         when = float(time.time() if now is None else now)
 
         def _do(conn):
+            self._terminal_guard_session_mutation(
+                conn,
+                session_id=origin_session_id,
+                operation="claim_next_completion_event",
+            )
             conn.execute(
                 """UPDATE completion_events
                    SET delivery_state='pending', claim_id=NULL, claimant_id=NULL,

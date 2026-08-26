@@ -132,6 +132,73 @@ def finalize_terminal_verification_result(
     return json.dumps(result_dict, ensure_ascii=False)
 
 
+def prepare_terminal_settlement_result(
+    serialized_result: str,
+    *,
+    command: str,
+    task_id: str = "",
+) -> str:
+    """Purely shape terminal bytes before a durable settlement CAS.
+
+    Plugin transforms and verification-evidence writes are deliberately not
+    run here.  They are arbitrary post-effects and therefore belong after the
+    durable transcript receipt commits.
+    """
+    try:
+        result_dict = json.loads(serialized_result)
+    except (TypeError, json.JSONDecodeError):
+        return serialized_result
+    if not isinstance(result_dict, dict):
+        return serialized_result
+    deferred_output = result_dict.pop("_deferred_terminal_output", None)
+    deferred_env_type = result_dict.pop("_deferred_terminal_env_type", None)
+    if isinstance(deferred_output, str):
+        result_dict["output"] = _canonicalize_foreground_output(
+            output=deferred_output,
+            command=command,
+            returncode=result_dict.get("exit_code"),
+            task_id=task_id,
+            env_type=str(deferred_env_type or "local"),
+            apply_plugin=False,
+        )
+    return json.dumps(result_dict, ensure_ascii=False)
+
+
+def run_terminal_settlement_post_effects(
+    serialized_result: str,
+    *,
+    command: str,
+    cwd: str,
+    session_key: str,
+    task_id: str = "",
+) -> None:
+    """Run best-effort terminal-specific effects after the DB receipt commits."""
+    try:
+        result_dict = json.loads(serialized_result)
+    except (TypeError, json.JSONDecodeError):
+        return
+    if not isinstance(result_dict, dict):
+        return
+    output = result_dict.get("output")
+    if isinstance(output, str):
+        # Invoke the legacy transform hook for compatibility/observation, but
+        # never let an arbitrary post-commit hook rewrite authoritative bytes.
+        _canonicalize_foreground_output(
+            output=output,
+            command=command,
+            returncode=result_dict.get("exit_code"),
+            task_id=task_id,
+            env_type=str(result_dict.get("environment") or "local"),
+            apply_plugin=True,
+        )
+    _record_terminal_verification(
+        dict(result_dict),
+        command=command,
+        cwd=cwd,
+        session_key=session_key,
+    )
+
+
 def _canonicalize_foreground_output(
     *,
     output: str,

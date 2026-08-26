@@ -330,6 +330,44 @@ def build_turn_context(
     # #45499). Idempotent: _ensure_db_session() no-ops once the row exists.
     agent._ensure_db_session()
 
+    # A terminal outcome-unknown barrier may only be cleared by the exact new
+    # explicit user turn.  Acknowledgement, session reopen, and that user-row
+    # insert share one typed transaction, eliminating the crash window between
+    # an ack commit and durable turn admission. Automatic inbox/goal/timer
+    # continuations fail closed and leave both the barrier and transcript
+    # untouched.
+    _session_db = getattr(agent, "_session_db", None)
+    if _session_db is not None and agent.session_id:
+        _barrier = _session_db.get_manual_terminal_resume_barrier(agent.session_id)
+        if _barrier is not None:
+            if not bool(getattr(agent, "_current_turn_is_explicit_user", True)):
+                from agent.terminal_settlement import TerminalExecutionBlocked
+                raise TerminalExecutionBlocked(
+                    "automatic continuation blocked by manual terminal resume barrier"
+                )
+            _persisted_user_content = (
+                persist_user_message
+                if persist_user_message is not None
+                else user_message
+            )
+            _receipt = (
+                _session_db.acknowledge_manual_terminal_resume_and_append_user_turn(
+                    execution_id=_barrier["execution_id"],
+                    expected_barrier_revision=_barrier["barrier_revision"],
+                    explicit_user_turn_id=turn_id,
+                    content=_persisted_user_content,
+                    timestamp=persist_user_timestamp,
+                )
+            )
+            _runtime = ra()
+            user_msg[_runtime._DB_PERSISTED_MARKER] = True
+            user_msg[_runtime._DB_PERSISTED_ROW_ID] = _receipt["user_message_id"]
+        else:
+            _session_db.assert_no_open_terminal_execution(
+                agent.session_id,
+                "prompt_submit",
+            )
+
     # Crash-resilience: persist the inbound user turn as soon as the session row exists.
     try:
         agent._persist_session(messages, conversation_history)

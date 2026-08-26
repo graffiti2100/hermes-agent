@@ -3028,6 +3028,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Initialize session database for session_search tool support
         self._session_db = None
+        self._terminal_supervisor = None
         try:
             from hermes_state import AsyncSessionDB, SessionDB
             self._session_db = AsyncSessionDB(SessionDB())
@@ -6589,6 +6590,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             prepare_managed_root_startup,
             getattr(self._session_db, "_db", self._session_db),
         )
+        # Terminal reconciliation is an acceptance barrier, not a best-effort
+        # task. Complete the bounded startup pass and start the one-per-DB loop
+        # before any platform adapter or auto-resume path can accept work.
+        if self._session_db is None:
+            raise RuntimeError("terminal supervisor requires the session database")
+        from agent.terminal_settlement import TerminalExecutionSupervisor
+        _terminal_db = getattr(self._session_db, "_db", self._session_db)
+        self._terminal_supervisor = TerminalExecutionSupervisor(_terminal_db)
+        await asyncio.to_thread(self._terminal_supervisor.start)
         try:
             self._gateway_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -8284,6 +8294,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # the new gateway tries to open the same file.
             # ``self`` holds the DB at ``_session_db`` (an AsyncSessionDB facade);
             # unwrap to the sync handle. ``session_store`` holds it at ``_db``.
+            _terminal_supervisor = getattr(self, "_terminal_supervisor", None)
+            if _terminal_supervisor is not None:
+                try:
+                    await asyncio.to_thread(_terminal_supervisor.stop, 5.0)
+                except Exception as _e:
+                    logger.error("Terminal supervisor stop failed: %s", _e)
+                    raise
+                finally:
+                    self._terminal_supervisor = None
             _self_db = getattr(self, "_session_db", None)
             _self_db = getattr(_self_db, "_db", _self_db)
             for _db in (_self_db, getattr(getattr(self, "session_store", None), "_db", None)):
@@ -13253,6 +13272,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     fallback_model=self._fallback_model,
                 )
                 try:
+                    agent._current_turn_is_explicit_user = False
                     return agent.run_conversation(
                         user_message=enriched_prompt,
                         task_id=task_id,
@@ -18764,6 +18784,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _conversation_kwargs["moa_config"] = moa_config
                 if _persist_user_timestamp_override is not None:
                     _conversation_kwargs["persist_user_timestamp"] = _persist_user_timestamp_override
+                agent._current_turn_is_explicit_user = not bool(
+                    getattr(event, "internal", False)
+                )
                 result = agent.run_conversation(_api_run_message, **_conversation_kwargs)
             finally:
                 unregister_gateway_notify(_approval_session_key)

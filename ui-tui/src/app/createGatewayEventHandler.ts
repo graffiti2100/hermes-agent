@@ -95,6 +95,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
   // an abandoned-prompt record, so the tool.complete and message.complete
   // paths can't both persist the same prompt twice.
   const persistedAbandonedClarify = new Set<string>()
+  const durableTerminalRevisions = new Map<string, number>()
 
   // When a clarify prompt is dismissed without an answer (the backend _block
   // timed out and returned an empty string), the live ClarifyPrompt overlay is
@@ -718,6 +719,13 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         return
 
       case 'tool.start':
+        if (ev.payload.execution_id) {
+          const incomingRevision = Number(ev.payload.terminal_revision ?? 0)
+          const durableRevision = durableTerminalRevisions.get(ev.payload.execution_id) ?? -1
+          if (incomingRevision < durableRevision) {
+            return
+          }
+        }
         turnController.recordTodos(ev.payload.todos)
         turnController.recordToolStart(
           ev.payload.tool_id,
@@ -728,6 +736,14 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
 
         return
       case 'tool.complete': {
+        if (ev.payload.execution_id) {
+          const incomingRevision = Number(ev.payload.terminal_revision ?? 0)
+          const durableRevision = durableTerminalRevisions.get(ev.payload.execution_id) ?? -1
+          if (incomingRevision < durableRevision) {
+            return
+          }
+          durableTerminalRevisions.set(ev.payload.execution_id, incomingRevision)
+        }
         // The clarify tool finishing with its overlay still live means it was
         // abandoned (backend _block timed out, empty answer). A real answer
         // clears the overlay in answerClarify() before this fires, so this

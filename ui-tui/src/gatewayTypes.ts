@@ -667,7 +667,15 @@ export type GatewayEvent =
   | { payload: { name?: string; preview?: string }; session_id?: string; type: 'tool.progress' }
   | { payload: { name?: string }; session_id?: string; type: 'tool.generating' }
   | {
-      payload: { args_text?: string; context?: string; name?: string; tool_id: string; todos?: unknown[] }
+      payload: {
+        args_text?: string
+        context?: string
+        execution_id?: string
+        name?: string
+        terminal_revision?: number
+        tool_id: string
+        todos?: unknown[]
+      }
       session_id?: string
       type: 'tool.start'
     }
@@ -675,10 +683,13 @@ export type GatewayEvent =
       payload: {
         duration_s?: number
         error?: string
+        execution_id?: string
         inline_diff?: string
         name?: string
         result_text?: string
         summary?: string
+        terminal_outcome?: string
+        terminal_revision?: number
         tool_id: string
         todos?: unknown[]
       }

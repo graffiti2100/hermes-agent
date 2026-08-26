@@ -16,6 +16,8 @@ from agent.tool_executor import (
     ToolTurnHalt,
     _execute_single_terminal_with_settlement,
 )
+from hermes_state import SessionDB
+from agent.terminal_settlement import TerminalExecutionBlocked
 from run_agent import AIAgent
 
 
@@ -292,6 +294,94 @@ def test_normal_success_effects_callbacks_and_persistence_are_once(tmp_path):
     assert events.index("complete_callback") < events.index("persist")
 
 
+def test_durable_admission_precedes_dispatch_and_commit_precedes_callbacks(tmp_path):
+    agent = _make_agent(tmp_path)
+    db = SessionDB(tmp_path / "durable-state.db")
+    agent._session_db = db
+    db.create_session(agent.session_id, "cli")
+    tool_call = _tool_call({"command": "fixture", "timeout": 1})
+    assistant = _assistant_message({"command": "fixture", "timeout": 1})
+    assistant_row_id = db.append_message(
+        agent.session_id,
+        role="assistant",
+        content="",
+        tool_calls=[{
+            "id": tool_call.id,
+            "type": "function",
+            "function": {
+                "name": "terminal",
+                "arguments": tool_call.function.arguments,
+            },
+        }],
+        finish_reason="tool_calls",
+    )
+    messages = [{
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": tool_call.id,
+            "type": "function",
+            "function": {
+                "name": "terminal",
+                "arguments": tool_call.function.arguments,
+            },
+        }],
+        "_db_persisted": True,
+        "_db_persisted_row_id": assistant_row_id,
+    }]
+    observed: list[str] = []
+
+    def backend(*_args, **_kwargs):
+        assert db.has_open_terminal_execution(agent.session_id)
+        observed.append("dispatch")
+        return json.dumps({
+            "output": "ok",
+            "exit_code": 0,
+            "process_status": "completed",
+            "cleanup_confirmed": True,
+        })
+
+    def progress(event, *_args, **_kwargs):
+        if event == "tool.started":
+            assert db.has_open_terminal_execution(agent.session_id)
+        if event == "tool.completed":
+            execution = db.terminal_get_execution_by_message(
+                assistant_row_id, tool_call.id
+            )
+            assert execution["state"] == "settled"
+        observed.append(event)
+
+    agent.tool_progress_callback = progress
+    agent.tool_complete_callback = lambda *_a, **_k: observed.append("complete_callback")
+
+    with (
+        patch("run_agent.handle_function_call", side_effect=backend),
+        patch(
+            "tools.terminal_tool.finalize_terminal_verification_result",
+            side_effect=lambda value, **_: value,
+        ),
+        patch(
+            "model_tools.apply_deferred_tool_result_effects",
+            side_effect=lambda **kw: observed.append("hooks") or kw["result"],
+        ),
+        patch("agent.tool_executor.maybe_persist_tool_result", side_effect=lambda **kw: kw["content"]),
+    ):
+        signal = agent._execute_tool_calls_sequential(
+            assistant,
+            messages,
+            "task-1",
+        )
+
+    assert signal is None
+    execution = db.terminal_get_execution_by_message(assistant_row_id, tool_call.id)
+    assert execution["state"] == "settled"
+    assert messages[-1]["_db_persisted"] is True
+    assert messages[-1]["_db_persisted_row_id"] == execution["result_message_id"]
+    assert observed.index("tool.started") < observed.index("dispatch")
+    assert observed.index("dispatch") < observed.index("hooks")
+    assert observed.index("hooks") < observed.index("tool.completed")
+
+
 def test_persistence_failure_halts_before_another_model_request(tmp_path):
     agent = _make_agent(tmp_path)
     tool_call = _tool_call({"command": "fixture", "timeout": 1})
@@ -343,6 +433,76 @@ def test_persistence_failure_halts_before_another_model_request(tmp_path):
     matching = [m for m in result["messages"] if m.get("tool_call_id") == "terminal-call"]
     assert len(matching) == 1
     assert flush_count >= 2
+
+
+def test_atomic_admission_failure_never_dispatches_or_leaves_assistant(tmp_path):
+    agent = _make_agent(tmp_path)
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session(agent.session_id, "cli")
+    agent._session_db = db
+    agent._session_db_created = True
+    tool_call = _tool_call({"command": "fixture", "timeout": 1})
+    agent.client.chat.completions.create.return_value = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(content="", tool_calls=[tool_call]),
+            finish_reason="tool_calls",
+        )],
+        model="test/model",
+        usage=None,
+    )
+    db._terminal_fault_hook = lambda point: (_ for _ in ()).throw(RuntimeError(point))
+    backend = MagicMock()
+
+    with (
+        patch("run_agent.handle_function_call", backend),
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("run fixture")
+
+    assert result["failed"] is True
+    assert result["turn_exit_reason"] == "terminal_admission_failed"
+    backend.assert_not_called()
+    assert not db.has_open_terminal_execution(agent.session_id)
+    assert [m for m in db.get_messages(agent.session_id) if m["role"] == "assistant"] == []
+
+
+def test_open_root_blocks_new_prompt_before_user_persistence_or_provider(tmp_path):
+    agent = _make_agent(tmp_path)
+    db = SessionDB(tmp_path / "state.db")
+    db.create_session(agent.session_id, "cli")
+    assistant_id = db.append_message(
+        agent.session_id,
+        role="assistant",
+        content="",
+        tool_calls=[{
+            "id": "terminal-call",
+            "type": "function",
+            "function": {
+                "name": "terminal",
+                "arguments": json.dumps({"command": "fixture"}),
+            },
+        }],
+        finish_reason="tool_calls",
+    )
+    db.terminal_admit_execution(
+        session_id=agent.session_id,
+        assistant_message_id=assistant_id,
+        tool_call_id="terminal-call",
+        tool_call_ordinal=0,
+        owner_uuid="crashed-owner",
+        timeout_seconds=30,
+    )
+    agent._session_db = db
+    agent._session_db_created = True
+    before = db.get_messages(agent.session_id)
+
+    with pytest.raises(TerminalExecutionBlocked, match="prompt_submit"):
+        agent.run_conversation("do something else")
+
+    assert db.get_messages(agent.session_id) == before
+    agent.client.chat.completions.create.assert_not_called()
 
 
 def test_strict_session_flush_surfaces_append_failure(tmp_path):

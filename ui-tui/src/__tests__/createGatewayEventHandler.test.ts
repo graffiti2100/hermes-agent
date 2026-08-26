@@ -218,6 +218,33 @@ describe('createGatewayEventHandler', () => {
     expect(getTurnState().todos).toEqual([])
   })
 
+  it('does not let a stale terminal start override a durable terminal revision', () => {
+    const onEvent = createGatewayEventHandler(buildCtx([]))
+    onEvent({
+      payload: {
+        execution_id: 'exec-1',
+        name: 'terminal',
+        terminal_revision: 1,
+        tool_id: 'terminal-1'
+      },
+      type: 'tool.complete'
+    } as any)
+    expect(getTurnState().tools).toEqual([])
+
+    onEvent({
+      payload: {
+        context: 'fixture',
+        execution_id: 'exec-1',
+        name: 'terminal',
+        terminal_revision: 0,
+        tool_id: 'terminal-1'
+      },
+      type: 'tool.start'
+    } as any)
+
+    expect(getTurnState().tools).toEqual([])
+  })
+
   it('persists completed tool rows when message.complete lands immediately after tool.complete', () => {
     const appended: Msg[] = []
 

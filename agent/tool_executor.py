@@ -13,12 +13,14 @@ extracted functions reach back through the ``run_agent`` module via
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
 import random
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -259,6 +261,92 @@ def _terminal_result_requires_unknown(result: Any) -> str | None:
     return None
 
 
+def _admit_durable_terminal_before_dispatch(
+    agent,
+    *,
+    assistant_message,
+    messages: list,
+    function_args: dict,
+    tool_call_id: str,
+) -> dict[str, Any] | None:
+    """Durably admit the exact P1 call before any callback or backend spawn.
+
+    Feature-off/P0 compatibility is represented by the absence of a durable
+    assistant receipt or SessionDB.  Once both exist, admission is fail-closed:
+    old generic result creation may not coexist with a P1 root.
+    """
+    tool_calls = getattr(assistant_message, "tool_calls", None) or []
+    if len(tool_calls) != 1 or bool(function_args.get("background", False)):
+        return None
+    db = getattr(agent, "_session_db", None)
+    session_id = getattr(agent, "session_id", None)
+    if db is None or not session_id:
+        return None
+    run_agent = _ra()
+    assistant_row_id = None
+    assistant_row_message = None
+    for message in reversed(messages):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        persisted_calls = message.get("tool_calls") or []
+        if any(
+            isinstance(call, dict) and call.get("id") == tool_call_id
+            for call in persisted_calls
+        ):
+            assistant_row_message = message
+            if message.get(run_agent._DB_PERSISTED_MARKER):
+                assistant_row_id = message.get(run_agent._DB_PERSISTED_ROW_ID)
+            break
+    if assistant_row_message is None:
+        return None
+    owner_uuid = str(uuid.uuid4())
+    from agent.terminal_settlement import canonical_request_fingerprint
+    from tools.terminal_tool import resolve_terminal_timeout_seconds
+
+    # The request middleware owns the actual dispatched argument object.  Make
+    # that immutable value the assistant receipt as well, so the durable row,
+    # execution fingerprint, and backend invocation cannot diverge.
+    canonical_arguments = json.dumps(
+        function_args,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    for call in assistant_row_message.get("tool_calls") or []:
+        if isinstance(call, dict) and call.get("id") == tool_call_id:
+            function = call.get("function")
+            if isinstance(function, dict):
+                function["arguments"] = canonical_arguments
+    for call in tool_calls:
+        if getattr(call, "id", None) == tool_call_id:
+            call.function.arguments = canonical_arguments
+
+    admission = db.terminal_admit_execution(
+        session_id=session_id,
+        assistant_message_id=assistant_row_id,
+        assistant_message=(assistant_row_message if assistant_row_id is None else None),
+        tool_call_id=tool_call_id,
+        tool_call_ordinal=0,
+        owner_uuid=owner_uuid,
+        timeout_seconds=resolve_terminal_timeout_seconds(function_args.get("timeout")),
+        turn_id=getattr(agent, "_current_turn_id", "") or None,
+        api_request_id=getattr(agent, "_current_api_request_id", "") or None,
+    )
+    assistant_row_message[run_agent._DB_PERSISTED_MARKER] = True
+    assistant_row_message[run_agent._DB_PERSISTED_ROW_ID] = admission[
+        "assistant_message_id"
+    ]
+    if admission["request_fingerprint"] != canonical_request_fingerprint(
+        "terminal", function_args
+    ):
+        raise ToolResultPersistenceError(
+            "terminal middleware changed immutable arguments after assistant receipt"
+        )
+    admission["owner_uuid"] = owner_uuid
+    return admission
+
+
 def _execute_single_terminal_with_settlement(
     agent,
     *,
@@ -266,12 +354,15 @@ def _execute_single_terminal_with_settlement(
     effective_task_id: str,
     tool_call_id: str,
     middleware_trace: list[dict[str, Any]],
+    durable: bool = False,
+    durable_admission: dict[str, Any] | None = None,
 ) -> tuple[Any, float, ToolTurnHalt | None]:
     """Run one foreground terminal call with executor-owned hard settlement."""
     from model_tools import apply_deferred_tool_result_effects
     from tools.terminal_tool import (
         defer_terminal_verification,
         finalize_terminal_verification_result,
+        prepare_terminal_settlement_result,
         resolve_terminal_timeout_seconds,
     )
 
@@ -346,8 +437,31 @@ def _execute_single_terminal_with_settlement(
     registered.wait(timeout=min(0.25, execution_budget))
 
     interrupt_requested = False
+    next_lease_renewal = started + 10.0
     while not done.is_set():
         now = time.monotonic()
+        if durable_admission is not None and now >= next_lease_renewal:
+            try:
+                renewed = agent._session_db.terminal_renew_attempt(
+                    execution_id=durable_admission["execution_id"],
+                    attempt_id=durable_admission["attempt_id"],
+                    generation=durable_admission["generation"],
+                    owner_uuid=durable_admission["owner_uuid"],
+                    expected_lease_revision=durable_admission["lease_revision"],
+                )
+                durable_admission["lease_revision"] = renewed["lease_revision"]
+                durable_admission["lease_expires_at"] = renewed["lease_expires_at"]
+                next_lease_renewal = now + 10.0
+            except Exception:
+                logger.warning(
+                    "terminal lease renewal lost authority (execution_id=%s)",
+                    durable_admission.get("execution_id"),
+                    exc_info=True,
+                )
+                # Lease expiry does not revoke current-generation final-write
+                # authority. Keep waiting for the real result; if a Supervisor
+                # takes over, the settlement generation CAS below will fence it.
+                next_lease_renewal = now + 10.0
         if now >= execution_deadline and not interrupt_requested:
             interrupt_requested = True
             worker_tid = worker_tid_box.get("tid")
@@ -389,25 +503,32 @@ def _execute_single_terminal_with_settlement(
 
     winner_decided.set()
     cwd = function_args.get("workdir") or os.getenv("TERMINAL_CWD") or os.getcwd()
-    function_result = finalize_terminal_verification_result(
-        function_result,
-        command=str(function_args.get("command", "")),
-        cwd=str(cwd),
-        session_key=agent.session_id or effective_task_id or "default",
-        task_id=effective_task_id,
-    )
-    function_result = apply_deferred_tool_result_effects(
-        function_name="terminal",
-        function_args=function_args,
-        result=function_result,
-        task_id=effective_task_id,
-        session_id=agent.session_id or "",
-        tool_call_id=tool_call_id,
-        turn_id=getattr(agent, "_current_turn_id", "") or "",
-        api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-        duration_ms=int(elapsed * 1000),
-        middleware_trace=list(middleware_trace),
-    )
+    if durable:
+        function_result = prepare_terminal_settlement_result(
+            function_result,
+            command=str(function_args.get("command", "")),
+            task_id=effective_task_id,
+        )
+    else:
+        function_result = finalize_terminal_verification_result(
+            function_result,
+            command=str(function_args.get("command", "")),
+            cwd=str(cwd),
+            session_key=agent.session_id or effective_task_id or "default",
+            task_id=effective_task_id,
+        )
+        function_result = apply_deferred_tool_result_effects(
+            function_name="terminal",
+            function_args=function_args,
+            result=function_result,
+            task_id=effective_task_id,
+            session_id=agent.session_id or "",
+            tool_call_id=tool_call_id,
+            turn_id=getattr(agent, "_current_turn_id", "") or "",
+            api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+            duration_ms=int(elapsed * 1000),
+            middleware_trace=list(middleware_trace),
+        )
     return function_result, elapsed, halt
 
 
@@ -1312,6 +1433,32 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 _guardrail_block_decision = guardrail_decision
 
         _execution_blocked = _block_msg is not None or _guardrail_block_decision is not None
+        _terminal_admission: dict[str, Any] | None = None
+        _durable_terminal_message: dict[str, Any] | None = None
+
+        if (
+            not _execution_blocked
+            and function_name == "terminal"
+            and len(assistant_message.tool_calls) == 1
+            and not bool(function_args.get("background", False))
+        ):
+            try:
+                _terminal_admission = _admit_durable_terminal_before_dispatch(
+                    agent,
+                    assistant_message=assistant_message,
+                    messages=messages,
+                    function_args=function_args,
+                    tool_call_id=getattr(tool_call, "id", "") or "",
+                )
+            except Exception as exc:
+                logger.error("durable terminal admission failed: %s", exc, exc_info=True)
+                return ToolTurnHalt(
+                    reason="terminal_admission_failed",
+                    message=(
+                        "Terminal execution was not started because its durable "
+                        "admission could not be committed."
+                    ),
+                )
 
         if _execution_blocked:
             # Tool blocked by plugin or guardrail policy — skip counters,
@@ -1662,6 +1809,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     effective_task_id=effective_task_id,
                     tool_call_id=getattr(tool_call, "id", "") or "",
                     middleware_trace=list(middleware_trace),
+                    durable=_terminal_admission is not None,
+                    durable_admission=_terminal_admission,
                 )
             )
         elif agent.quiet_mode:
@@ -1752,6 +1901,113 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
 
+        if _terminal_admission is not None:
+            # Fix the exact transcript bytes before the CAS. Artifact spillover
+            # is content-addressed and therefore safe to prepare before the
+            # root winner is selected.
+            function_result = _maybe_append_elision_notice(function_name, function_result)
+            function_result = maybe_persist_tool_result(
+                content=function_result,
+                tool_name=function_name,
+                tool_use_id=tool_call.id,
+                env=get_active_env(effective_task_id),
+                config=_tool_budget,
+                source_is_hard_capped_mcp=False,
+            )
+            subdir_hints = agent._subdirectory_hints.check_tool_call(
+                function_name, function_args
+            )
+            if subdir_hints and isinstance(function_result, str):
+                function_result += subdir_hints
+            try:
+                parsed = json.loads(function_result) if isinstance(function_result, str) else function_result
+            except (TypeError, json.JSONDecodeError):
+                parsed = None
+            if _terminal_halt is not None:
+                outcome = "outcome_unknown"
+            elif isinstance(parsed, dict) and parsed.get("status") == "cancelled":
+                outcome = "cancelled"
+            elif isinstance(parsed, dict) and (
+                parsed.get("error") or parsed.get("exit_code") not in {None, 0}
+            ):
+                outcome = "failed"
+            else:
+                outcome = "succeeded"
+            try:
+                receipt = agent._session_db.terminal_settle_execution(
+                    execution_id=_terminal_admission["execution_id"],
+                    attempt_id=_terminal_admission["attempt_id"],
+                    generation=_terminal_admission["generation"],
+                    owner_uuid=_terminal_admission["owner_uuid"],
+                    expected_state_revision=_terminal_admission["state_revision"],
+                    content=function_result,
+                    outcome=outcome,
+                    settled_by="executor",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "terminal settlement CAS lost; suppressing all post-effects: %s",
+                    exc,
+                )
+                return ToolTurnHalt(
+                    reason="terminal_settlement_conflict",
+                    message=(
+                        "Terminal execution was reconciled by another durable owner; "
+                        "automatic continuation was stopped."
+                    ),
+                )
+            _tool_content = agent._tool_result_content_for_active_model(
+                function_name, function_result
+            )
+            _durable_terminal_message = make_tool_result_message(
+                function_name, _tool_content, tool_call.id
+            )
+            run_agent = _ra()
+            _durable_terminal_message[run_agent._DB_PERSISTED_MARKER] = True
+            _durable_terminal_message[run_agent._DB_PERSISTED_ROW_ID] = receipt[
+                "result_message_id"
+            ]
+            if isinstance(_tool_content, str):
+                _durable_terminal_message[run_agent._DB_PERSISTED_CONTENT_DIGEST] = (
+                    hashlib.sha256(
+                        _tool_content.encode("utf-8", errors="surrogatepass")
+                    ).hexdigest()
+                )
+            _durable_terminal_message["_terminal_execution_id"] = receipt["execution_id"]
+            _durable_terminal_message["_terminal_revision"] = receipt["terminal_revision"]
+            messages.append(_durable_terminal_message)
+
+            # Winner-only arbitrary effects are best-effort and cannot mutate
+            # the already-committed authoritative transcript bytes.
+            try:
+                from tools.terminal_tool import run_terminal_settlement_post_effects
+                cwd = function_args.get("workdir") or os.getenv("TERMINAL_CWD") or os.getcwd()
+                run_terminal_settlement_post_effects(
+                    function_result,
+                    command=str(function_args.get("command", "")),
+                    cwd=str(cwd),
+                    session_key=agent.session_id or effective_task_id or "default",
+                    task_id=effective_task_id,
+                )
+            except Exception:
+                logger.debug("terminal post-settlement effects failed", exc_info=True)
+            try:
+                from model_tools import apply_deferred_tool_result_effects
+                apply_deferred_tool_result_effects(
+                    function_name="terminal",
+                    function_args=function_args,
+                    result=function_result,
+                    task_id=effective_task_id,
+                    session_id=agent.session_id or "",
+                    tool_call_id=tool_call.id,
+                    turn_id=getattr(agent, "_current_turn_id", "") or "",
+                    api_request_id=getattr(agent, "_current_api_request_id", "") or "",
+                    duration_ms=int(tool_duration * 1000),
+                    middleware_trace=list(middleware_trace),
+                )
+            except Exception:
+                logger.debug("terminal deferred result effects failed", exc_info=True)
+
         _source_is_hard_capped_mcp = bool(
             getattr(function_result, "was_hard_capped", False)
         )
@@ -1791,12 +2047,14 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 middleware_trace=list(middleware_trace),
             )
         if not _execution_blocked:
-            function_result = agent._append_guardrail_observation(
+            observed_result = agent._append_guardrail_observation(
                 function_name,
                 function_args,
                 function_result,
                 failed=_is_error_result,
             )
+            if _durable_terminal_message is None:
+                function_result = observed_result
             result_preview = function_result if agent.verbose_logging else (
                 function_result[:200] if len(function_result) > 200 else function_result
             )
@@ -1842,47 +2100,48 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             except Exception as cb_err:
                 logging.debug(f"Tool complete callback error: {cb_err}")
 
-        function_result = _maybe_append_elision_notice(function_name, function_result)
-        function_result = maybe_persist_tool_result(
-            content=function_result,
-            tool_name=function_name,
-            tool_use_id=tool_call.id,
-            env=get_active_env(effective_task_id),
-            config=_tool_budget,
-            source_is_hard_capped_mcp=_source_is_hard_capped_mcp,
-        ) if not _is_multimodal_tool_result(function_result) else function_result
+        if _durable_terminal_message is None:
+            function_result = _maybe_append_elision_notice(function_name, function_result)
+            function_result = maybe_persist_tool_result(
+                content=function_result,
+                tool_name=function_name,
+                tool_use_id=tool_call.id,
+                env=get_active_env(effective_task_id),
+                config=_tool_budget,
+                source_is_hard_capped_mcp=_source_is_hard_capped_mcp,
+            ) if not _is_multimodal_tool_result(function_result) else function_result
 
-        # Discover subdirectory context files from tool arguments
-        subdir_hints = agent._subdirectory_hints.check_tool_call(function_name, function_args)
-        if subdir_hints:
-            if _is_multimodal_tool_result(function_result):
-                _append_subdir_hint_to_multimodal(function_result, subdir_hints)
-            else:
-                function_result += subdir_hints
+            # Discover subdirectory context files from tool arguments
+            subdir_hints = agent._subdirectory_hints.check_tool_call(function_name, function_args)
+            if subdir_hints:
+                if _is_multimodal_tool_result(function_result):
+                    _append_subdir_hint_to_multimodal(function_result, subdir_hints)
+                else:
+                    function_result += subdir_hints
 
-        # Unwrap _multimodal dicts to an OpenAI-style content list
-        # (see parallel path for rationale). String results pass through.
-        _tool_content = agent._tool_result_content_for_active_model(function_name, function_result)
-        messages.append(make_tool_result_message(function_name, _tool_content, tool_call.id))
-        try:
-            _flush_session_db_after_tool_progress(
-                agent,
-                messages,
-                stage=f"tool result {function_name}",
-                strict=(
-                    function_name == "terminal"
-                    and len(assistant_message.tool_calls) == 1
-                    and not bool(function_args.get("background", False))
-                ),
-            )
-        except ToolResultPersistenceError:
-            return ToolTurnHalt(
-                reason="terminal_result_persistence_failed",
-                message=(
-                    "Terminal result could not be persisted; automatic continuation "
-                    "was stopped."
-                ),
-            )
+            # Unwrap _multimodal dicts to an OpenAI-style content list
+            # (see parallel path for rationale). String results pass through.
+            _tool_content = agent._tool_result_content_for_active_model(function_name, function_result)
+            messages.append(make_tool_result_message(function_name, _tool_content, tool_call.id))
+            try:
+                _flush_session_db_after_tool_progress(
+                    agent,
+                    messages,
+                    stage=f"tool result {function_name}",
+                    strict=(
+                        function_name == "terminal"
+                        and len(assistant_message.tool_calls) == 1
+                        and not bool(function_args.get("background", False))
+                    ),
+                )
+            except ToolResultPersistenceError:
+                return ToolTurnHalt(
+                    reason="terminal_result_persistence_failed",
+                    message=(
+                        "Terminal result could not be persisted; automatic continuation "
+                        "was stopped."
+                    ),
+                )
 
         if _terminal_halt is not None:
             return _terminal_halt

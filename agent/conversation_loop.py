@@ -1426,6 +1426,17 @@ def run_conversation(
 
                 def _perform_api_call(next_api_kwargs):
                     nonlocal _pressure_dispatch_count
+                    # Final non-DB chokepoint: re-read durable terminal truth
+                    # immediately before every provider dispatch. This closes
+                    # the race between request construction/middleware and an
+                    # admission or Supervisor unknown-settlement commit.
+                    _terminal_db = getattr(agent, "_session_db", None)
+                    if _terminal_db is not None and agent.session_id:
+                        _terminal_db.assert_no_open_terminal_execution(
+                            agent.session_id,
+                            "provider_send",
+                            explicit_user_turn_id=turn_id,
+                        )
                     _pressure_dispatch_count += 1
                     _pressure_request_id = (
                         f"{api_request_id}:dispatch:{_pressure_dispatch_count}"
@@ -4915,20 +4926,38 @@ def run_conversation(
                 agent._post_tool_empty_retried = False
 
                 messages.append(assistant_msg)
-                agent._emit_interim_assistant_message(assistant_msg)
-                try:
-                    # Persist the assistant tool-call turn before any tool
-                    # side effects run. If a destructive tool restarts or
-                    # terminates Hermes mid-turn, resume logic still sees the
-                    # exact tool-call block that already executed.
-                    agent._flush_messages_to_session_db(messages, conversation_history)
-                except Exception as exc:
-                    logger.warning(
-                        "Incremental tool-call persistence failed before execution "
-                        "(session=%s): %s",
-                        agent.session_id or "none",
-                        exc,
-                    )
+                _terminal_atomic_admission_candidate = False
+                if len(assistant_message.tool_calls) == 1:
+                    _candidate_call = assistant_message.tool_calls[0]
+                    if _candidate_call.function.name == "terminal":
+                        try:
+                            _candidate_args = json.loads(
+                                _candidate_call.function.arguments
+                            )
+                        except (TypeError, json.JSONDecodeError):
+                            _candidate_args = None
+                        _terminal_atomic_admission_candidate = (
+                            isinstance(_candidate_args, dict)
+                            and not bool(_candidate_args.get("background", False))
+                            and agent._session_db is not None
+                            and bool(agent.session_id)
+                        )
+
+                # P1's assistant receipt and execution root are inserted by the
+                # executor in one BEGIN IMMEDIATE after middleware/guardrails
+                # and before any callback or backend spawn. All other turns
+                # retain the existing incremental persistence path.
+                if not _terminal_atomic_admission_candidate:
+                    agent._emit_interim_assistant_message(assistant_msg)
+                    try:
+                        agent._flush_messages_to_session_db(messages, conversation_history)
+                    except Exception as exc:
+                        logger.warning(
+                            "Incremental tool-call persistence failed before execution "
+                            "(session=%s): %s",
+                            agent.session_id or "none",
+                            exc,
+                        )
 
                 # Close any open streaming display (response box, reasoning
                 # box) before tool execution begins.  Intermediate turns may
@@ -4949,6 +4978,8 @@ def run_conversation(
                     effective_task_id,
                     api_call_count,
                 )
+                if _terminal_atomic_admission_candidate:
+                    agent._emit_interim_assistant_message(assistant_msg)
                 try:
                     from agent.shadow_activity import record_agent_activity
 
