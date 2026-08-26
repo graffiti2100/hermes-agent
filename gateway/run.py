@@ -18428,6 +18428,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # history and attached to the current addressed message as
             # API-only context, so persisted history stores only the real
             # addressed user turn.
+            _terminal_db = getattr(self._session_db, "_db", self._session_db)
+            if (
+                _terminal_db is not None
+                and session_id
+                and _terminal_db.has_open_terminal_execution(session_id)
+            ):
+                from agent.terminal_settlement import TerminalExecutionBlocked
+
+                raise TerminalExecutionBlocked(
+                    "gateway replay sanitization blocked by an open terminal execution "
+                    f"for session {session_id}"
+                )
             agent_history, observed_group_context = _build_gateway_agent_history(
                 history,
                 channel_prompt=channel_prompt,

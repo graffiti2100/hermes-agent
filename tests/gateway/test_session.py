@@ -3,6 +3,7 @@ import json
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
+from agent.terminal_settlement import TerminalExecutionBlocked
 from gateway.config import Platform, HomeChannel, GatewayConfig, PlatformConfig
 from gateway.platforms.base import MessageEvent
 from gateway.session import (
@@ -699,6 +700,25 @@ class TestSessionStoreSwitchSession:
         assert resumed["ended_at"] is None
         assert resumed["end_reason"] is None
         db.close()
+
+    def test_switch_session_propagates_terminal_reopen_block(self, tmp_path):
+        config = GatewayConfig()
+        with patch("gateway.session.SessionStore._ensure_loaded"):
+            store = SessionStore(sessions_dir=tmp_path / "sessions", config=config)
+        store._loaded = True
+        store._db = MagicMock()
+        store._db.find_latest_gateway_session_for_peer.return_value = None
+        source = SessionSource(
+            platform=Platform.FEISHU,
+            chat_id="chat-1",
+            chat_type="dm",
+            user_id="user-1",
+        )
+        current_entry = store.get_or_create_session(source)
+        store._db.reopen_session.side_effect = TerminalExecutionBlocked("open root")
+
+        with pytest.raises(TerminalExecutionBlocked, match="open root"):
+            store.switch_session(current_entry.session_key, "blocked-session")
 
 
 class TestSessionStoreLookupBySessionId:
@@ -1533,6 +1553,25 @@ class TestGatewaySessionDbRecovery:
         assert recovered.session_id == entry.session_id
         assert recovered.session_key == entry.session_key
         assert recovered_store.load_transcript(recovered.session_id)[0]["content"] == "before restart"
+
+    def test_recovery_propagates_terminal_reopen_block(self, tmp_path):
+        config = GatewayConfig()
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="chat-1",
+            chat_type="dm",
+            user_id="user-1",
+        )
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        store.get_or_create_session(source)
+        (tmp_path / "sessions.json").unlink()
+        recovered_store = SessionStore(sessions_dir=tmp_path, config=config)
+        recovered_store._db.reopen_session = MagicMock(
+            side_effect=TerminalExecutionBlocked("open root")
+        )
+
+        with pytest.raises(TerminalExecutionBlocked, match="open root"):
+            recovered_store.get_or_create_session(source)
 
     def test_agent_close_rows_are_recoverable_but_explicit_resets_are_not(self, tmp_path):
         config = GatewayConfig()

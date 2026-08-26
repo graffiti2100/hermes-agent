@@ -722,7 +722,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         if (ev.payload.execution_id) {
           const incomingRevision = Number(ev.payload.terminal_revision ?? 0)
           const durableRevision = durableTerminalRevisions.get(ev.payload.execution_id) ?? -1
-          if (incomingRevision < durableRevision) {
+          if (durableRevision >= 0 && incomingRevision <= durableRevision) {
             return
           }
         }
@@ -739,7 +739,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         if (ev.payload.execution_id) {
           const incomingRevision = Number(ev.payload.terminal_revision ?? 0)
           const durableRevision = durableTerminalRevisions.get(ev.payload.execution_id) ?? -1
-          if (incomingRevision < durableRevision) {
+          if (durableRevision >= 0 && incomingRevision <= durableRevision) {
             return
           }
           durableTerminalRevisions.set(ev.payload.execution_id, incomingRevision)

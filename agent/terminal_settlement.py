@@ -148,7 +148,7 @@ def canonical_execution_id(
     parts = (
         _utf8(TERMINAL_EXECUTION_SCHEMA_TAG, "schema_tag"),
         _utf8(session_id, "session_id"),
-        str(assistant_message_id).encode("ascii"),
+        struct.pack(">Q", assistant_message_id),
         _utf8(tool_call_id, "tool_call_id"),
         struct.pack(">Q", tool_call_ordinal),
         request_fingerprint.encode("ascii"),
@@ -224,12 +224,28 @@ class TerminalSettlementMixin:
     ) -> None:
         if role != "tool" or not tool_call_id:
             return
-        rows = conn.execute(
-            "SELECT execution_id FROM terminal_executions "
-            "WHERE session_id=? AND tool_call_id=?",
-            (session_id, tool_call_id),
+        protected_execution_id = None
+        assistant_rows = conn.execute(
+            "SELECT id, tool_calls FROM messages WHERE session_id=? "
+            "AND role='assistant' AND active=1 AND tool_calls IS NOT NULL "
+            "ORDER BY id DESC",
+            (session_id,),
         ).fetchall()
-        if rows and not any(self._terminal_settlement_bound(row["execution_id"]) for row in rows):
+        for assistant in assistant_rows:
+            calls = _decode_tool_calls(assistant["tool_calls"])
+            if not any(_call_parts(call)[0] == tool_call_id for call in calls):
+                continue
+            root = conn.execute(
+                "SELECT execution_id FROM terminal_executions "
+                "WHERE assistant_message_id=? AND tool_call_id=?",
+                (assistant["id"], tool_call_id),
+            ).fetchone()
+            if root is not None:
+                protected_execution_id = root["execution_id"]
+            break
+        if protected_execution_id and not self._terminal_settlement_bound(
+            protected_execution_id
+        ):
             raise TerminalSettlementConflict(
                 "matching terminal result requires typed settlement authority"
             )
@@ -637,14 +653,15 @@ class TerminalSettlementMixin:
         cursor = conn.execute(
             """INSERT INTO messages (
                    session_id, role, content, tool_call_id, tool_name,
-                   timestamp, active, compacted, message_kind
-               ) VALUES (?, 'tool', ?, ?, 'terminal', ?, 1, 0, ?)""",
+                   timestamp, active, compacted, message_kind, source_message_id
+                ) VALUES (?, 'tool', ?, ?, 'terminal', ?, 1, 0, ?, ?)""",
             (
                 root["session_id"],
                 content,
                 root["tool_call_id"],
                 now,
                 f"terminal_settlement:{settlement_write_token}",
+                root["assistant_message_id"],
             ),
         )
         result_message_id = int(cursor.lastrowid)
@@ -704,6 +721,17 @@ class TerminalSettlementMixin:
                 "end_reason=CASE WHEN ended_at IS NULL THEN 'orphaned_tool_call' "
                 "ELSE end_reason END WHERE id=?",
                 (now, root["session_id"]),
+            )
+            conn.execute(
+                """UPDATE completion_events SET
+                       delivery_state='disposed', claim_id=NULL, claimant_id=NULL,
+                       claim_expires_at=NULL, disposed_at=?, updated_at=?,
+                       user_visible_disposition='suppressed',
+                       last_error_category='terminal_outcome_unknown'
+                   WHERE origin_session_id=?
+                     AND delivery_mode='session_inbox'
+                     AND delivery_state IN ('pending','claimed')""",
+                (now, now, root["session_id"]),
             )
         payload = json.dumps(
             {
@@ -825,55 +853,6 @@ class TerminalSettlementMixin:
                 (attempt_id,),
             ).fetchone()
             return dict(row)
-
-        return self._execute_write(_do)
-
-    def acknowledge_manual_terminal_resume(
-        self,
-        *,
-        execution_id: str,
-        expected_barrier_revision: int,
-        explicit_user_turn_id: str,
-    ) -> dict[str, Any]:
-        if not explicit_user_turn_id:
-            raise ValueError("explicit_user_turn_id is required")
-
-        def _do(conn):
-            now = _db_now(conn)
-            if expected_barrier_revision >= MAX_TERMINAL_REVISION:
-                raise TerminalSettlementConflict("terminal barrier revision overflow")
-            cursor = conn.execute(
-                """UPDATE terminal_executions SET
-                       resume_barrier_state='acknowledged',
-                       barrier_revision=barrier_revision+1,
-                       explicit_user_turn_id=?, barrier_acknowledged_at=?, updated_at=?
-                   WHERE execution_id=? AND state='settled'
-                     AND resume_barrier_state='manual_required'
-                     AND barrier_revision=?""",
-                (
-                    explicit_user_turn_id,
-                    now,
-                    now,
-                    execution_id,
-                    expected_barrier_revision,
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise TerminalSettlementConflict("manual barrier acknowledgement lost CAS")
-            root = conn.execute(
-                "SELECT * FROM terminal_executions WHERE execution_id=?",
-                (execution_id,),
-            ).fetchone()
-            conn.execute(
-                "UPDATE sessions SET ended_at=NULL, end_reason=NULL WHERE id=?",
-                (root["session_id"],),
-            )
-            return {
-                "execution_id": execution_id,
-                "session_id": root["session_id"],
-                "barrier_revision": root["barrier_revision"],
-                "explicit_user_turn_id": root["explicit_user_turn_id"],
-            }
 
         return self._execute_write(_do)
 
@@ -1208,11 +1187,14 @@ class TerminalExecutionSupervisor:
         interval_seconds: float = 5.0,
         batch_size: int = 100,
         jitter_ratio: float = 0.1,
+        outbox_handler=None,
     ):
         self.db = db
         self.interval_seconds = float(interval_seconds)
         self.batch_size = int(batch_size)
         self.jitter_ratio = max(0.0, min(float(jitter_ratio), 0.5))
+        self.outbox_handler = outbox_handler
+        self._outbox_claimant_id = f"terminal-supervisor:{uuid.uuid4()}"
         self.ready = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1221,6 +1203,7 @@ class TerminalExecutionSupervisor:
     def reconcile_startup(self) -> list[dict[str, Any]]:
         try:
             receipts = self.db.terminal_reconcile_expired(limit=self.batch_size)
+            self._deliver_outbox()
         except BaseException as exc:
             self.last_error = exc
             self.ready.clear()
@@ -1228,6 +1211,38 @@ class TerminalExecutionSupervisor:
         self.last_error = None
         self.ready.set()
         return receipts
+
+    def _deliver_outbox(self) -> None:
+        if self.outbox_handler is None:
+            return
+        claims = self.db.terminal_claim_outbox(
+            claimant_id=self._outbox_claimant_id,
+            limit=self.batch_size,
+            lease_seconds=max(self.interval_seconds * 3.0, 15.0),
+        )
+        for claim in claims:
+            try:
+                delivered = bool(self.outbox_handler(dict(claim)))
+                if not delivered:
+                    raise RuntimeError("terminal settlement has no active delivery target")
+                marked = self.db.terminal_mark_outbox_delivered(
+                    execution_id=claim["execution_id"],
+                    terminal_revision=claim["terminal_revision"],
+                    claim_id=claim["claim_id"],
+                    expected_claim_revision=claim["claim_revision"],
+                )
+                if not marked:
+                    raise TerminalSettlementConflict(
+                        "terminal outbox delivery acknowledgement lost claim"
+                    )
+            except Exception as exc:
+                self.db.terminal_release_outbox_claim(
+                    execution_id=claim["execution_id"],
+                    terminal_revision=claim["terminal_revision"],
+                    claim_id=claim["claim_id"],
+                    expected_claim_revision=claim["claim_revision"],
+                    error=str(exc),
+                )
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -1246,6 +1261,7 @@ class TerminalExecutionSupervisor:
                     break
                 try:
                     self.db.terminal_reconcile_expired(limit=self.batch_size)
+                    self._deliver_outbox()
                     self.last_error = None
                     self.ready.set()
                 except BaseException as exc:

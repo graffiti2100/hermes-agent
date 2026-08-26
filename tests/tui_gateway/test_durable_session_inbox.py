@@ -84,8 +84,12 @@ def test_idle_tui_session_claims_exact_inbox_and_dispatches(monkeypatch, tmp_pat
     monkeypatch.setattr(
         server,
         "_run_prompt_submit",
-        lambda rid, sid, session, text: fired.update(
-            rid=rid, sid=sid, session=session, text=text
+        lambda rid, sid, session, text, *, explicit_user_turn: fired.update(
+            rid=rid,
+            sid=sid,
+            session=session,
+            text=text,
+            explicit_user_turn=explicit_user_turn,
         ),
     )
     session = _session()
@@ -93,6 +97,7 @@ def test_idle_tui_session_claims_exact_inbox_and_dispatches(monkeypatch, tmp_pat
     assert server._drain_session_inbox("rid", "sid", session) is True
     assert fired["rid"] == "rid"
     assert fired["sid"] == "sid"
+    assert fired["explicit_user_turn"] is False
     assert "durable child result" in fired["text"]
     assert "[HERMES_SESSION_INBOX:event-1]" in fired["text"]
     assert session["running"] is True

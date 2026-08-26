@@ -4926,27 +4926,19 @@ def run_conversation(
                 agent._post_tool_empty_retried = False
 
                 messages.append(assistant_msg)
-                _terminal_atomic_admission_candidate = False
-                if len(assistant_message.tool_calls) == 1:
-                    _candidate_call = assistant_message.tool_calls[0]
-                    if _candidate_call.function.name == "terminal":
-                        try:
-                            _candidate_args = json.loads(
-                                _candidate_call.function.arguments
-                            )
-                        except (TypeError, json.JSONDecodeError):
-                            _candidate_args = None
-                        _terminal_atomic_admission_candidate = (
-                            isinstance(_candidate_args, dict)
-                            and not bool(_candidate_args.get("background", False))
-                            and agent._session_db is not None
-                            and bool(agent.session_id)
-                        )
+                _terminal_atomic_admission_candidate = (
+                    len(assistant_message.tool_calls) == 1
+                    and assistant_message.tool_calls[0].function.name == "terminal"
+                    and agent._session_db is not None
+                    and bool(agent.session_id)
+                )
 
                 # P1's assistant receipt and execution root are inserted by the
                 # executor in one BEGIN IMMEDIATE after middleware/guardrails
-                # and before any callback or backend spawn. All other turns
-                # retain the existing incremental persistence path.
+                # and before any callback or backend spawn. Defer every single
+                # terminal row here because middleware owns final eligibility;
+                # the executor strictly flushes a post-middleware non-P1 row
+                # before dispatch. All other turns retain the old path.
                 if not _terminal_atomic_admission_candidate:
                     agent._emit_interim_assistant_message(assistant_msg)
                     try:
@@ -4972,12 +4964,23 @@ def run_conversation(
                         pass
 
                 _tool_message_start = len(messages)
-                _tool_execution_signal = agent._execute_tool_calls(
-                    assistant_message,
-                    messages,
-                    effective_task_id,
-                    api_call_count,
+                _previous_terminal_defer = getattr(
+                    agent, "_terminal_assistant_persistence_deferred", False
                 )
+                agent._terminal_assistant_persistence_deferred = (
+                    _terminal_atomic_admission_candidate
+                )
+                try:
+                    _tool_execution_signal = agent._execute_tool_calls(
+                        assistant_message,
+                        messages,
+                        effective_task_id,
+                        api_call_count,
+                    )
+                finally:
+                    agent._terminal_assistant_persistence_deferred = (
+                        _previous_terminal_defer
+                    )
                 if _terminal_atomic_admission_candidate:
                     agent._emit_interim_assistant_message(assistant_msg)
                 try:

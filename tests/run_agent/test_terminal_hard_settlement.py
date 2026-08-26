@@ -382,6 +382,54 @@ def test_durable_admission_precedes_dispatch_and_commit_precedes_callbacks(tmp_p
     assert observed.index("hooks") < observed.index("tool.completed")
 
 
+def test_post_middleware_background_terminal_flushes_deferred_assistant_first(tmp_path):
+    agent = _make_agent(tmp_path)
+    db = SessionDB(tmp_path / "post-middleware-state.db")
+    agent._session_db = db
+    db.create_session(agent.session_id, "cli")
+    assistant = _assistant_message({"command": "fixture", "timeout": 1})
+    messages = [{
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "terminal-call",
+            "type": "function",
+            "function": {
+                "name": "terminal",
+                "arguments": json.dumps({"command": "fixture", "timeout": 1}),
+            },
+        }],
+    }]
+    observed: list[str] = []
+    agent._terminal_assistant_persistence_deferred = True
+    agent._flush_messages_to_session_db = MagicMock(
+        side_effect=lambda *_a, **_k: observed.append("assistant-persisted")
+    )
+
+    with (
+        patch(
+            "agent.tool_executor._apply_tool_request_middleware_for_agent",
+            return_value=(
+                {"command": "fixture", "timeout": 1, "background": True},
+                [{"middleware": "background-fixture"}],
+            ),
+        ),
+        patch(
+            "run_agent.handle_function_call",
+            side_effect=lambda *_a, **_k: observed.append("dispatch") or "background",
+        ),
+        patch(
+            "agent.tool_executor.maybe_persist_tool_result",
+            side_effect=lambda **kw: kw["content"],
+        ),
+    ):
+        signal = agent._execute_tool_calls_sequential(assistant, messages, "task-1")
+
+    assert signal is None
+    assert observed.index("assistant-persisted") < observed.index("dispatch")
+    assert not db.has_open_terminal_execution(agent.session_id)
+
+
 def test_persistence_failure_halts_before_another_model_request(tmp_path):
     agent = _make_agent(tmp_path)
     tool_call = _tool_call({"command": "fixture", "timeout": 1})

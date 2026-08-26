@@ -132,7 +132,7 @@ _pending_prompt_payloads: dict[str, tuple[str, dict]] = {}
 _answers: dict[str, str] = {}
 _db = None
 _db_error: str | None = None
-_terminal_supervisors: dict[str, object] = {}
+_terminal_supervisors: dict[str, tuple[object, object]] = {}
 _terminal_supervisors_lock = threading.Lock()
 _core_query_client = None
 _core_control_client = None
@@ -1019,9 +1019,16 @@ def _get_db():
             _ensure_terminal_supervisor(_db)
             _db_error = None
         except Exception as exc:
+            failed_db = _db
+            _db = None
+            if failed_db is not None:
+                try:
+                    failed_db.close()
+                except Exception:
+                    pass
             _db_error = str(exc)
-            logger.warning(
-                "TUI session store unavailable — continuing without state.db features: %s",
+            logger.error(
+                "TUI session store unavailable — prompt/resume acceptance is blocked: %s",
                 exc,
             )
             return None
@@ -1031,29 +1038,84 @@ def _get_db():
 def _ensure_terminal_supervisor(db):
     """Start one fail-closed reconciler per canonical DB path in this process."""
     from agent.terminal_settlement import TerminalExecutionSupervisor
+    from hermes_state import SessionDB
 
     key = str(Path(db.db_path).resolve()).casefold()
     with _terminal_supervisors_lock:
-        supervisor = _terminal_supervisors.get(key)
-        if supervisor is not None:
+        existing = _terminal_supervisors.get(key)
+        if existing is not None:
+            supervisor, _owned_db = existing
             if not supervisor.ready.is_set():
                 supervisor.reconcile_startup()
             return supervisor
-        supervisor = TerminalExecutionSupervisor(db)
-        supervisor.start()
-        _terminal_supervisors[key] = supervisor
+        owned_db = SessionDB(db_path=Path(db.db_path))
+        supervisor = TerminalExecutionSupervisor(
+            owned_db,
+            outbox_handler=lambda row: _deliver_terminal_outbox(owned_db, row),
+        )
+        try:
+            supervisor.start()
+        except Exception:
+            owned_db.close()
+            raise
+        _terminal_supervisors[key] = (supervisor, owned_db)
         return supervisor
+
+
+def _deliver_terminal_outbox(db, row: dict) -> bool:
+    root = db.terminal_get_execution(row["execution_id"])
+    if root is None:
+        return False
+    with _sessions_lock:
+        targets = [
+            (sid, session)
+            for sid, session in _sessions.items()
+            if getattr(session.get("agent"), "session_id", None) == root["session_id"]
+        ]
+    if not targets:
+        return False
+    payload = {
+        "tool_id": root["tool_call_id"],
+        "name": "terminal",
+        "execution_id": root["execution_id"],
+        "terminal_revision": int(root["terminal_revision"]),
+        "terminal_outcome": root["outcome"],
+    }
+    for sid, _session in targets:
+        _emit("tool.complete", sid, dict(payload))
+    return True
+
+
+def _require_terminal_supervisor_ready(agent):
+    # Non-terminal agents cannot create a P1 root and do not need the ledger
+    # lifecycle. Real AIAgent instances always expose ``valid_tool_names``;
+    # this also keeps lightweight non-terminal embedders independent of the DB.
+    if "terminal" not in set(getattr(agent, "valid_tool_names", ()) or ()):
+        return None
+    db = getattr(agent, "_session_db", None)
+    db = getattr(db, "_db", db)
+    if db is None:
+        raise RuntimeError("terminal supervisor requires the session database")
+    supervisor = _ensure_terminal_supervisor(db)
+    if not supervisor.ready.is_set():
+        supervisor.reconcile_startup()
+    return supervisor
 
 
 def _shutdown_terminal_supervisors() -> None:
     with _terminal_supervisors_lock:
         supervisors = list(_terminal_supervisors.values())
         _terminal_supervisors.clear()
-    for supervisor in supervisors:
+    for supervisor, owned_db in supervisors:
         try:
             supervisor.stop(5.0)
         except Exception:
             logger.exception("terminal supervisor shutdown failed")
+        finally:
+            try:
+                owned_db.close()
+            except Exception:
+                logger.exception("terminal supervisor database close failed")
 
 
 atexit.register(_shutdown_terminal_supervisors)
@@ -5317,7 +5379,9 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         if queued.get("transport") is not None:
             session["transport"] = queued["transport"]
     try:
-        _run_prompt_submit(rid, sid, session, queued["text"])
+        _run_prompt_submit(
+            rid, sid, session, queued["text"], explicit_user_turn=True
+        )
     except Exception as exc:
         print(
             f"[tui_gateway] queued prompt dispatch failed: "
@@ -5440,7 +5504,9 @@ def _drain_session_inbox(rid: str, sid: str, session: dict) -> bool:
                 }
                 prompt = build_inbox_completion_prompt(claim.event)
             try:
-                _run_prompt_submit(rid, sid, session, prompt)
+                _run_prompt_submit(
+                    rid, sid, session, prompt, explicit_user_turn=False
+                )
                 return True
             except Exception:
                 with session["history_lock"]:
@@ -8811,7 +8877,7 @@ def _(rid, params: dict) -> dict:
                 session["running"] = False
                 _clear_inflight_turn(session)
                 return
-        _run_prompt_submit(rid, sid, session, text)
+        _run_prompt_submit(rid, sid, session, text, explicit_user_turn=True)
 
     run_thread = threading.Thread(target=run_after_agent_ready, daemon=True)
     # Keep a handle so session.interrupt can tell a live turn from a stuck
@@ -9112,7 +9178,13 @@ def _dispatch_background_event(
         }
     try:
         _emit("message.start", sid)
-        _run_prompt_submit(rid, sid, session, prompt_payload["prompt"])
+        _run_prompt_submit(
+            rid,
+            sid,
+            session,
+            prompt_payload["prompt"],
+            explicit_user_turn=False,
+        )
         return True
     except Exception:
         if manager is not None:
@@ -9334,7 +9406,14 @@ def _start_notification_poller(sid: str, session: dict) -> threading.Event:
     return stop
 
 
-def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
+def _run_prompt_submit(
+    rid,
+    sid: str,
+    session: dict,
+    text: Any,
+    *,
+    explicit_user_turn: bool,
+) -> None:
     with session["history_lock"]:
         # A queued post-compaction turn is now genuinely starting. Clear the
         # maintenance barrier only after taking ownership under the same lock,
@@ -9491,7 +9570,8 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                     run_kwargs["task_id"] = session["session_key"]
             except (TypeError, ValueError):
                 pass
-            agent._current_turn_is_explicit_user = True
+            _require_terminal_supervisor_ready(agent)
+            agent._current_turn_is_explicit_user = bool(explicit_user_turn)
             result = agent.run_conversation(run_message, **run_kwargs)
             if "moa_one_shot_restore" in session:
                 _restore = session.pop("moa_one_shot_restore", None)
@@ -9804,7 +9884,13 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
         # become false, so a later submit cannot overtake it.
         if queued_after_turn is not None:
             try:
-                _run_prompt_submit(rid, sid, session, queued_after_turn["text"])
+                _run_prompt_submit(
+                    rid,
+                    sid,
+                    session,
+                    queued_after_turn["text"],
+                    explicit_user_turn=True,
+                )
             except Exception as exc:
                 print(
                     f"[tui_gateway] queued prompt dispatch failed: "
@@ -9847,7 +9933,13 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                 session["running"] = True
             try:
                 _emit("message.start", sid)
-                _run_prompt_submit(rid, sid, session, prompt_payload["prompt"])
+                _run_prompt_submit(
+                    rid,
+                    sid,
+                    session,
+                    prompt_payload["prompt"],
+                    explicit_user_turn=False,
+                )
             except Exception as _cont_exc:
                 print(
                     f"[tui_gateway] goal continuation dispatch failed: "

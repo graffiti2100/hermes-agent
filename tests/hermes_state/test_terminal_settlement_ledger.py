@@ -70,7 +70,7 @@ def _admit(db: SessionDB, assistant_id: int, *, call_id: str = "call-7") -> dict
 
 def test_canonical_identity_has_cross_process_golden_vector(tmp_path: Path):
     fingerprint = "0123456789abcdef" * 4
-    expected = "dc7ac2f9cdf6cdb7f945194960170c51632a2c3d98d9ea927fbe7376288d7ae6"
+    expected = "75011b771ec7e400757b391acc1f191236edec07021348286e7d3b62cfcd2ffe"
     actual = canonical_execution_id(
         session_id="session-測試",
         assistant_message_id=42,
@@ -124,6 +124,31 @@ def test_admission_allows_reused_fallback_id_across_assistant_rows(tmp_path: Pat
     )
     second = _admit(db, _assistant(db, _call()))
     assert first["execution_id"] != second["execution_id"]
+
+
+def test_settled_root_does_not_block_later_background_fallback_id(tmp_path: Path):
+    db = _db(tmp_path)
+    first = _admit(db, _assistant(db, _call()))
+    settled = db.terminal_settle_execution(
+        execution_id=first["execution_id"],
+        attempt_id=first["attempt_id"],
+        generation=first["generation"],
+        owner_uuid="owner-a",
+        expected_state_revision=first["state_revision"],
+        content='{"status":"ok"}',
+        outcome="succeeded",
+        settled_by="executor",
+    )
+
+    _assistant(db, _call(background=True))
+    result_id = db.append_message(
+        "s1",
+        role="tool",
+        content='{"status":"background"}',
+        tool_name="terminal",
+        tool_call_id="call-7",
+    )
+    assert result_id > settled["result_message_id"]
 
 
 @pytest.mark.parametrize(
@@ -321,10 +346,11 @@ def test_unknown_settlement_barrier_blocks_until_exact_explicit_user_turn(tmp_pa
     with pytest.raises(TerminalExecutionBlocked):
         db.assert_no_open_terminal_execution("s1", "provider_send")
 
-    ack = db.acknowledge_manual_terminal_resume(
+    ack = db.acknowledge_manual_terminal_resume_and_append_user_turn(
         execution_id=admission["execution_id"],
         expected_barrier_revision=barrier["barrier_revision"],
         explicit_user_turn_id="explicit-turn-2",
+        content="inspect status only",
     )
     assert ack["explicit_user_turn_id"] == "explicit-turn-2"
     assert db.get_manual_terminal_resume_barrier("s1") is None
@@ -360,6 +386,99 @@ def test_manual_ack_reopen_and_exact_user_turn_are_one_transaction(tmp_path: Pat
     assert messages[-1]["id"] == receipt["user_message_id"]
     assert messages[-1]["role"] == "user"
     assert messages[-1]["content"] == "do not rerun; inspect status"
+
+
+def test_standalone_manual_ack_api_is_not_exposed(tmp_path: Path):
+    db = _db(tmp_path)
+    assert not hasattr(db, "acknowledge_manual_terminal_resume")
+
+
+def _completion_event(event_id: str = "event-1") -> dict:
+    return {
+        "completion_event_id": event_id,
+        "work_type": "delegate_task",
+        "work_id": "work-1",
+        "producer_kind": "async_delegation",
+        "work_class": "finite_job",
+        "owner_scope": "session",
+        "event_kind": "terminal",
+        "definition_id": "delegate_task",
+        "occurrence_id": f"{event_id}:terminal:1",
+        "delivery_mode": "session_inbox",
+        "delivery_targets_json": "[]",
+        "terminal_revision": 1,
+        "origin_session_id": "s1",
+        "origin_session_generation": "generation-1",
+        "spawn_turn_id": "turn-0",
+        "goal_id": None,
+        "epoch_id": None,
+        "terminal_state": "completed",
+        "outcome_reference_json": "{}",
+        "immutable_fingerprint": f"fingerprint-{event_id}",
+        "created_at": time.time(),
+    }
+
+
+def test_unknown_settlement_fences_pending_completion_events(tmp_path: Path):
+    db = _db(tmp_path)
+    assert db.enqueue_completion_event(_completion_event())
+    admission = _admit(db, _assistant(db, _call()))
+    db.terminal_settle_execution(
+        execution_id=admission["execution_id"],
+        attempt_id=admission["attempt_id"],
+        generation=admission["generation"],
+        owner_uuid="owner-a",
+        expected_state_revision=admission["state_revision"],
+        content='{"status":"outcome_unknown"}',
+        outcome="outcome_unknown",
+        settled_by="executor",
+    )
+    event = db.get_completion_event("event-1")
+    assert event["delivery_state"] == "disposed"
+    assert event["last_error_category"] == "terminal_outcome_unknown"
+
+
+def test_completion_enqueued_during_manual_barrier_is_fenced(tmp_path: Path):
+    db = _db(tmp_path)
+    admission = _admit(db, _assistant(db, _call()))
+    db.terminal_settle_execution(
+        execution_id=admission["execution_id"],
+        attempt_id=admission["attempt_id"],
+        generation=admission["generation"],
+        owner_uuid="owner-a",
+        expected_state_revision=admission["state_revision"],
+        content='{"status":"outcome_unknown"}',
+        outcome="outcome_unknown",
+        settled_by="executor",
+    )
+    assert db.enqueue_completion_event(_completion_event("event-late"))
+    event = db.get_completion_event("event-late")
+    assert event["delivery_state"] == "disposed"
+    assert event["last_error_category"] == "terminal_manual_barrier"
+
+
+def test_supervisor_delivers_settlement_outbox_once(tmp_path: Path):
+    db = _db(tmp_path)
+    admission = _admit(db, _assistant(db, _call()))
+    db.terminal_settle_execution(
+        execution_id=admission["execution_id"],
+        attempt_id=admission["attempt_id"],
+        generation=admission["generation"],
+        owner_uuid="owner-a",
+        expected_state_revision=admission["state_revision"],
+        content='{"status":"ok"}',
+        outcome="succeeded",
+        settled_by="executor",
+    )
+    delivered: list[dict] = []
+    supervisor = TerminalExecutionSupervisor(
+        db,
+        outbox_handler=lambda row: delivered.append(row) or True,
+    )
+    supervisor.reconcile_startup()
+    supervisor.reconcile_startup()
+    assert len(delivered) == 1
+    assert db.terminal_list_outbox()[0]["state"] == "delivered"
 
 
 def test_executor_and_two_supervisors_have_one_cas_winner(tmp_path: Path):

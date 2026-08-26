@@ -1,4 +1,5 @@
 import json
+import inspect
 import os
 import subprocess
 import sys
@@ -5011,7 +5012,13 @@ def test_run_prompt_submit_registers_turn_thread_for_interrupt(monkeypatch):
         monkeypatch.setattr(server.threading, "Thread", _FakeThread)
         monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
 
-        server._run_prompt_submit("1", "sid", session, "hello")
+        server._run_prompt_submit(
+            "1",
+            "sid",
+            session,
+            "hello",
+            explicit_user_turn=True,
+        )
 
         assert session.get("_run_thread") is not None
         resp = server.handle_request(
@@ -7643,7 +7650,15 @@ def test_notification_poller_emits_distinct_watch_matches_once(monkeypatch):
     turns = []
     emitted = []
 
-    def _fake_run_prompt_submit(rid, sid, session, text):
+    def _fake_run_prompt_submit(
+        rid,
+        sid,
+        session,
+        text,
+        *,
+        explicit_user_turn,
+    ):
+        assert explicit_user_turn is False
         turns.append(text)
         with session["history_lock"]:
             session["running"] = False
@@ -8822,3 +8837,21 @@ def test_get_usage_clamps_post_compression_sentinel():
     usage = server._get_usage(agent)
     assert "context_used" not in usage
     assert "context_percent" not in usage
+
+
+def test_prompt_submit_requires_explicit_turn_provenance_parameter():
+    parameter = inspect.signature(server._run_prompt_submit).parameters[
+        "explicit_user_turn"
+    ]
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is inspect.Parameter.empty
+
+
+def test_terminal_supervisor_readiness_rejects_agent_without_db():
+    with pytest.raises(RuntimeError, match="session database"):
+        server._require_terminal_supervisor_ready(
+            types.SimpleNamespace(
+                _session_db=None,
+                valid_tool_names={"terminal"},
+            )
+        )

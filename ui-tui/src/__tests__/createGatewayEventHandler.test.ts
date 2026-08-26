@@ -243,6 +243,18 @@ describe('createGatewayEventHandler', () => {
     } as any)
 
     expect(getTurnState().tools).toEqual([])
+    onEvent({
+      payload: {
+        context: 'duplicate fixture',
+        execution_id: 'exec-1',
+        name: 'terminal',
+        terminal_revision: 1,
+        tool_id: 'terminal-1'
+      },
+      type: 'tool.start'
+    } as any)
+
+    expect(getTurnState().tools).toEqual([])
   })
 
   it('persists completed tool rows when message.complete lands immediately after tool.complete', () => {

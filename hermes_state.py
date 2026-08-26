@@ -925,12 +925,22 @@ WHEN NEW.role = 'tool'
  AND NEW.tool_call_id IS NOT NULL
  AND EXISTS (
      SELECT 1 FROM terminal_executions e
-     WHERE e.session_id = NEW.session_id
+     WHERE e.assistant_message_id = (
+         SELECT m.id FROM messages m
+         WHERE m.session_id = NEW.session_id
+           AND m.role = 'assistant'
+           AND m.active = 1
+           AND EXISTS (
+               SELECT 1 FROM json_each(m.tool_calls) call
+               WHERE json_extract(call.value, '$.id') = NEW.tool_call_id
+           )
+         ORDER BY m.id DESC LIMIT 1
+     )
        AND e.tool_call_id = NEW.tool_call_id
  )
  AND NOT EXISTS (
      SELECT 1 FROM terminal_executions e
-     WHERE e.session_id = NEW.session_id
+     WHERE e.assistant_message_id = NEW.source_message_id
        AND e.tool_call_id = NEW.tool_call_id
        AND e.settlement_write_token IS NOT NULL
        AND NEW.message_kind = 'terminal_settlement:' || e.settlement_write_token
@@ -7302,6 +7312,21 @@ class SessionDB(TerminalSettlementMixin):
                         fingerprint, event["created_at"], now,
                     ),
                 )
+                barrier = conn.execute(
+                    "SELECT 1 FROM terminal_executions WHERE session_id=? "
+                    "AND resume_barrier_state IN ('manual_required','acknowledged') "
+                    "LIMIT 1",
+                    (event["origin_session_id"],),
+                ).fetchone()
+                if barrier is not None:
+                    conn.execute(
+                        """UPDATE completion_events SET
+                               delivery_state='disposed', disposed_at=?, updated_at=?,
+                               user_visible_disposition='suppressed',
+                               last_error_category='terminal_manual_barrier'
+                           WHERE completion_event_id=?""",
+                        (now, now, event_id),
+                    )
             except (KeyError, sqlite3.IntegrityError, TypeError, ValueError):
                 return False
             return True

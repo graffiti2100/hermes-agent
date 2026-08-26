@@ -1460,6 +1460,31 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     ),
                 )
 
+        if (
+            not _execution_blocked
+            and function_name == "terminal"
+            and len(assistant_message.tool_calls) == 1
+            and _terminal_admission is None
+            and bool(
+                getattr(agent, "_terminal_assistant_persistence_deferred", False)
+            )
+        ):
+            try:
+                _flush_session_db_after_tool_progress(
+                    agent,
+                    messages,
+                    stage="post-middleware non-P1 terminal assistant receipt",
+                    strict=True,
+                )
+            except ToolResultPersistenceError:
+                return ToolTurnHalt(
+                    reason="terminal_assistant_persistence_failed",
+                    message=(
+                        "Terminal execution was not started because its assistant "
+                        "receipt could not be committed."
+                    ),
+                )
+
         if _execution_blocked:
             # Tool blocked by plugin or guardrail policy — skip counters,
             # callbacks, checkpointing, activity mutation, and real execution.

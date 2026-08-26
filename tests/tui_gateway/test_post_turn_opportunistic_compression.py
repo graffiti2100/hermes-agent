@@ -494,7 +494,13 @@ def test_final_message_is_emitted_before_post_turn_compaction(monkeypatch):
     monkeypatch.setattr(server, "_voice_tts_enabled", lambda: False)
     monkeypatch.setattr(server, "_get_db", lambda: None)
 
-    server._run_prompt_submit("rid", "sid", session, "task")
+    server._run_prompt_submit(
+        "rid",
+        "sid",
+        session,
+        "task",
+        explicit_user_turn=True,
+    )
 
     assert order == ["message.complete", "compact"]
     assert session["running"] is False

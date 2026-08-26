@@ -19,6 +19,8 @@ from datetime import datetime, timedelta
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Any
 
+from agent.terminal_settlement import TerminalExecutionBlocked
+
 logger = logging.getLogger(__name__)
 
 
@@ -1188,6 +1190,8 @@ class SessionStore:
             return None
         try:
             self._db.reopen_session(str(recovered["id"]))
+        except TerminalExecutionBlocked:
+            raise
         except Exception as exc:
             logger.debug("Gateway session DB reopen failed for %s: %s", session_key, exc)
         return self._create_entry_from_recovered_row(
@@ -1944,6 +1948,8 @@ class SessionStore:
         if self._db:
             try:
                 self._db.reopen_session(target_session_id)
+            except TerminalExecutionBlocked:
+                raise
             except Exception as e:
                 logger.debug("Session DB reopen_session failed: %s", e)
             self._record_gateway_session_peer(
