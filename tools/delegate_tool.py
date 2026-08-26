@@ -1298,17 +1298,7 @@ def _build_child_agent(
         # openrouter/pareto-code), so we keep it inherited even when the
         # provider is overridden — it's a no-op on any other model.
 
-    child = create_managed_child_agent(
-        parent_agent=parent_agent,
-        owner_session_id=str(getattr(parent_agent, "session_id", "") or ""),
-        owner_session_generation=str(
-            getattr(parent_agent, "_core_owner_generation", None)
-            or getattr(parent_agent, "session_id", "")
-            or ""
-        ),
-        child_invocation_id=subagent_id,
-        ledger_db=None,
-        agent_factory=AIAgent,
+    child_agent_kwargs = dict(
         base_url=effective_base_url,
         api_key=effective_api_key,
         model=effective_model,
@@ -1340,6 +1330,40 @@ def _build_child_agent(
         tool_progress_callback=child_progress_cb,
         iteration_budget=None,  # fresh budget per subagent
     )
+    parent_core_execution_id = getattr(
+        parent_agent, "_core_execution_id", None
+    )
+    is_tui_foreground_parent = (
+        getattr(parent_agent, "platform", None) == "tui"
+        and parent_core_execution_id is None
+    )
+    is_tui_compat_descendant = (
+        getattr(parent_agent, "_tui_direct_child_compat", False) is True
+        and parent_core_execution_id is None
+    )
+    if is_tui_foreground_parent or is_tui_compat_descendant:
+        # Compatibility boundary for the existing TUI/Desktop foreground
+        # parent.  This route intentionally retains the pre-managed-child
+        # direct construction semantics without fabricating a Core identity.
+        # Unknown unmanaged parents still flow through the managed creator and
+        # fail closed under its durable-lineage policy.
+        child = AIAgent(**child_agent_kwargs)
+        child._tui_direct_child_compat = True
+        child.core_terminal_reference = None
+    else:
+        child = create_managed_child_agent(
+            parent_agent=parent_agent,
+            owner_session_id=str(getattr(parent_agent, "session_id", "") or ""),
+            owner_session_generation=str(
+                getattr(parent_agent, "_core_owner_generation", None)
+                or getattr(parent_agent, "session_id", "")
+                or ""
+            ),
+            child_invocation_id=subagent_id,
+            ledger_db=None,
+            agent_factory=AIAgent,
+            **child_agent_kwargs,
+        )
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # Now the child exists, its session id can ride on every relayed event
     # (including the spawn_requested below — first emit happens after this).

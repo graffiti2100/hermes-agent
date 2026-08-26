@@ -1747,6 +1747,16 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     execute=_execute,
                 )
                 _delegate_result = function_result
+            except Exception as tool_error:
+                function_result = (
+                    f"Error executing tool 'delegate_task': {tool_error}"
+                )
+                _delegate_result = function_result
+                logger.error(
+                    "delegate_task dispatch raised: %s",
+                    tool_error,
+                    exc_info=True,
+                )
             finally:
                 agent._delegate_spinner = None
                 tool_duration = time.time() - tool_start_time

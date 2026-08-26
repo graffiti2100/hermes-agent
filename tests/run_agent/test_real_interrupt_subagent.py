@@ -106,19 +106,32 @@ class TestRealSubagentInterrupt(unittest.TestCase):
                         with patch.object(AIAgent, 'run_conversation', patched_run):
                             # Build a real child agent (AIAgent is NOT patched here,
                             # only run_conversation and _build_system_prompt are)
-                            child = AIAgent(
-                                base_url="http://localhost:1",
-                                api_key="test-key",
-                                model="test/model",
-                                provider="test",
-                                api_mode="chat_completions",
-                                max_iterations=5,
-                                enabled_toolsets=["terminal"],
-                                quiet_mode=True,
-                                skip_context_files=True,
-                                skip_memory=True,
-                                platform="cli",
-                            )
+                            with (
+                                patch(
+                                    "run_agent.get_tool_definitions", return_value=[]
+                                ),
+                                patch(
+                                    "agent.context_compressor.get_model_context_length",
+                                    return_value=128_000,
+                                ),
+                                patch(
+                                    "agent.agent_init.query_ollama_num_ctx",
+                                    return_value=None,
+                                ),
+                            ):
+                                child = AIAgent(
+                                    base_url="http://localhost:1",
+                                    api_key="test-key",
+                                    model="test/model",
+                                    provider="test",
+                                    api_mode="chat_completions",
+                                    max_iterations=5,
+                                    enabled_toolsets=["terminal"],
+                                    quiet_mode=True,
+                                    skip_context_files=True,
+                                    skip_memory=True,
+                                    platform="cli",
+                                )
                             child._delegate_depth = 1
                             parent._active_children.append(child)
                             result = _run_single_child(

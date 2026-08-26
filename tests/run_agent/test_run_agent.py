@@ -2231,6 +2231,51 @@ class TestFormatToolsForSystemMessage:
 
 
 class TestExecuteToolCalls:
+    def test_delegate_dispatch_exception_settles_once_without_escaping(self, agent):
+        """An ordinary delegate dispatch failure follows normal tool settlement."""
+        tc = _mock_tool_call(
+            name="delegate_task",
+            arguments='{"goal":"trigger policy failure"}',
+            call_id="delegate-1",
+        )
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
+        messages = []
+        progress_events = []
+        complete_calls = []
+        agent.tool_progress_callback = lambda *args, **kwargs: progress_events.append(
+            (args, kwargs)
+        )
+        agent.tool_complete_callback = lambda *args, **kwargs: complete_calls.append(
+            (args, kwargs)
+        )
+        agent._dispatch_delegate_task = MagicMock(
+            side_effect=RuntimeError("managed child policy rejected parent")
+        )
+
+        agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
+
+        completed = [event for event in progress_events if event[0][0] == "tool.completed"]
+        assert len(messages) == 1
+        assert messages[0]["tool_call_id"] == "delegate-1"
+        assert "managed child policy rejected parent" in messages[0]["content"]
+        assert len(completed) == 1
+        assert completed[0][1]["is_error"] is True
+        assert len(complete_calls) == 1
+        assert agent._current_tool is None
+
+    def test_delegate_keyboard_interrupt_still_propagates(self, agent):
+        """The ordinary-exception guard must not absorb process control."""
+        tc = _mock_tool_call(
+            name="delegate_task",
+            arguments='{"goal":"interrupt me"}',
+            call_id="delegate-interrupt-1",
+        )
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
+        agent._dispatch_delegate_task = MagicMock(side_effect=KeyboardInterrupt)
+
+        with pytest.raises(KeyboardInterrupt):
+            agent._execute_tool_calls_sequential(mock_msg, [], "task-1")
+
     def test_single_tool_executed(self, agent):
         tc = _mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id="c1")
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])

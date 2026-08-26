@@ -44,7 +44,11 @@ def _make_mock_parent(depth=0):
     parent.provider = "openrouter"
     parent.api_mode = "chat_completions"
     parent.model = "anthropic/claude-sonnet-4"
-    parent.platform = "cli"
+    # This helper models the existing unmanaged TUI/Desktop foreground parent.
+    # Other platform-policy tests override it explicitly.
+    parent.platform = "tui"
+    parent._core_execution_id = None
+    parent._core_owner_generation = None
     parent.providers_allowed = None
     parent.providers_ignored = None
     parent.providers_order = None
@@ -200,6 +204,89 @@ class TestStripBlockedTools(unittest.TestCase):
 
 
 class TestDelegateTask(unittest.TestCase):
+    def test_tui_parent_without_core_execution_runs_direct_compat_child(self):
+        """The existing raw TUI/Desktop foreground parent can still delegate."""
+        parent = _make_mock_parent(depth=0)
+        parent.platform = "tui"
+        parent.session_id = "tui-parent-session"
+        parent._core_execution_id = None
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            child = MagicMock()
+            child.run_conversation.return_value = {
+                "final_response": "compat child completed",
+                "completed": True,
+                "api_calls": 1,
+                "messages": [],
+            }
+            child.core_terminal_reference = None
+            MockAgent.return_value = child
+
+            result = json.loads(
+                delegate_task(goal="compatibility regression", parent_agent=parent)
+            )
+
+        MockAgent.assert_called_once()
+        child.run_conversation.assert_called_once()
+        self.assertEqual(result["results"][0]["status"], "completed")
+        self.assertEqual(
+            result["results"][0]["summary"], "compat child completed"
+        )
+
+    def test_managed_parent_still_uses_managed_child_creator(self):
+        """A durable parent must retain the Core-managed child path."""
+        parent = _make_mock_parent(depth=0)
+        parent.session_id = "managed-parent-session"
+        parent._core_execution_id = "managed-parent-execution"
+        managed_child = MagicMock()
+
+        with patch(
+            "agent.core_runtime.delegation.create_managed_child_agent",
+            return_value=managed_child,
+        ) as create_managed:
+            child = _build_child_agent(
+                task_index=0,
+                goal="managed child",
+                context=None,
+                toolsets=None,
+                model=None,
+                max_iterations=5,
+                task_count=1,
+                parent_agent=parent,
+            )
+
+        self.assertIs(child, managed_child)
+        create_managed.assert_called_once()
+        self.assertIs(create_managed.call_args.kwargs["parent_agent"], parent)
+        self.assertEqual(
+            create_managed.call_args.kwargs["child_invocation_id"],
+            managed_child._subagent_id,
+        )
+
+    def test_unknown_unmanaged_parent_does_not_get_tui_compatibility(self):
+        """The direct-child exception must not become a generic fallback."""
+        from agent.core_runtime.delegation import ManagedChildPolicyError
+
+        parent = _make_mock_parent(depth=0)
+        parent.platform = "api-server"
+        parent.session_id = "unknown-parent-session"
+        parent._core_execution_id = None
+
+        with self.assertRaisesRegex(
+            ManagedChildPolicyError,
+            "durable parent execution identity",
+        ):
+            _build_child_agent(
+                task_index=0,
+                goal="must remain managed",
+                context=None,
+                toolsets=None,
+                model=None,
+                max_iterations=5,
+                task_count=1,
+                parent_agent=parent,
+            )
+
     def test_no_parent_agent(self):
         result = json.loads(delegate_task(goal="test"))
         self.assertIn("error", result)
@@ -2836,7 +2923,7 @@ class TestOrchestratorEndToEnd(unittest.TestCase):
                 m._active_children = []
                 m._active_children_lock = threading.Lock()
                 m._session_db = None
-                m.platform = "cli"
+                m.platform = "subagent"
                 m.enabled_toolsets = ["terminal", "file", "delegation"]
                 m.api_key = "***"
                 m.base_url = ""
