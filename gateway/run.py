@@ -6669,8 +6669,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception:
             pass
         try:
-            from gateway.status import write_runtime_status
-            write_runtime_status(gateway_state="starting", exit_reason=None)
+            from gateway.status import initialize_runtime_status
+            initialize_runtime_status()
         except Exception:
             pass
 

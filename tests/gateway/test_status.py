@@ -360,6 +360,35 @@ class TestGatewayRuntimeStatus:
         assert payload["pid"] == os.getpid()
         assert payload["start_time"] == 2000
 
+    def test_initialize_runtime_status_discards_platforms_from_previous_process(
+        self, tmp_path, monkeypatch
+    ):
+        """A new gateway process must not inherit stale platform connections."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        state_path = tmp_path / "gateway_state.json"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "pid": 99999,
+                    "start_time": 1000,
+                    "gateway_state": "running",
+                    "platforms": {
+                        "discord": {
+                            "state": "connected",
+                            "updated_at": "2025-01-01T00:00:00Z",
+                        }
+                    },
+                }
+            )
+        )
+
+        status.initialize_runtime_status()
+
+        payload = status.read_runtime_status()
+        assert payload["gateway_state"] == "starting"
+        assert payload["platforms"] == {}
+        assert payload["pid"] == os.getpid()
+
     def test_runtime_status_running_pid_rejects_stale_record_for_supervisor_pid(self, monkeypatch):
         """Regression: stale profile runtime state must not mark s6 supervisors live.
 

@@ -438,6 +438,16 @@ def _write_json_file(path: Path, payload: dict[str, Any]) -> None:
     atomic_json_write(path, payload, indent=None, separators=(",", ":"))
 
 
+def initialize_runtime_status() -> None:
+    """Start a fresh status snapshot for the current gateway process.
+
+    Platform connection records belong to one process lifetime.  Replacing the
+    snapshot here prevents a new gateway from inheriting stale ``connected``
+    entries for platforms that it did not start.
+    """
+    _write_json_file(_get_runtime_status_path(), _build_runtime_status_record())
+
+
 def _read_pid_record(pid_path: Optional[Path] = None) -> Optional[dict]:
     pid_path = pid_path or _get_pid_path()
     if not pid_path.exists():
