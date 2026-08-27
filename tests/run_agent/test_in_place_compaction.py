@@ -10,6 +10,7 @@ exactly as before.
 """
 
 import os
+import sqlite3
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -164,6 +165,49 @@ class TestInPlaceCompaction:
                 approx_tokens=100_000, system_message="sys",
             )
             assert calls["n"] == 0
+            db.close()
+
+    def test_in_place_persistence_failure_does_not_publish_candidate(self, monkeypatch):
+        """The live transcript changes only after the durable transaction commits."""
+        from agent.conversation_compression import (
+            CompressionPersistenceError,
+            compress_context,
+        )
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = SessionDB(db_path=Path(tmp) / "t.db")
+            sid = "persistence_failure"
+            _seed(db, sid, "durable")
+            agent = _make_agent(db, sid, in_place=True)
+            original_messages = [
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
+                for i in range(8)
+            ]
+            original_rows = db.get_messages(sid, include_inactive=True)
+            original_prompt = agent._cached_system_prompt
+            memory_calls = []
+            agent.commit_memory_session = lambda messages: memory_calls.append(messages)
+            monkeypatch.setattr(
+                db,
+                "archive_and_compact",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    sqlite3.IntegrityError("forced durable failure")
+                ),
+            )
+
+            with pytest.raises(CompressionPersistenceError, match="forced durable failure"):
+                compress_context(
+                    agent,
+                    original_messages,
+                    approx_tokens=100_000,
+                    system_message="sys",
+                )
+
+            assert db.get_messages(sid, include_inactive=True) == original_rows
+            assert agent._cached_system_prompt == original_prompt
+            assert agent._last_compaction_in_place is False
+            assert memory_calls == []
             db.close()
 
     def test_rotation_still_preflushes(self):
@@ -325,4 +369,3 @@ class TestCompactedTurnsStaySearchable:
             )
             assert len(recovered) == 1
             db.close()
-

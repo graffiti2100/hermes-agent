@@ -1022,6 +1022,88 @@ def test_terminal_receipt_rows_are_immutable_even_via_raw_sql(tmp_path: Path):
             db._execute_write(lambda conn, sql=statement, rid=row_id: conn.execute(sql, (rid,)))
 
 
+def test_settled_terminal_receipts_allow_metadata_only_compaction_archive(tmp_path: Path):
+    db = _db(tmp_path)
+    assistant_id = _assistant(db, _call())
+    admission = _admit(db, assistant_id)
+    receipt = db.terminal_settle_execution(
+        execution_id=admission["execution_id"],
+        attempt_id=admission["attempt_id"],
+        generation=admission["generation"],
+        owner_uuid="owner-a",
+        expected_state_revision=admission["state_revision"],
+        content='{"status":"ok"}',
+        outcome="succeeded",
+        settled_by="executor",
+    )
+    before = {
+        row["id"]: row
+        for row in db.get_messages("s1", include_inactive=True)
+        if row["id"] in {assistant_id, receipt["result_message_id"]}
+    }
+
+    db.archive_and_compact(
+        "s1",
+        [{"role": "assistant", "content": "summary", "_compressed_summary": True}],
+    )
+
+    after = {
+        row["id"]: row
+        for row in db.get_messages("s1", include_inactive=True)
+        if row["id"] in before
+    }
+    assert set(after) == set(before)
+    for message_id, old in before.items():
+        new = after[message_id]
+        assert new["active"] == 0
+        assert new["compacted"] == 1
+        for field in (
+            "session_id",
+            "role",
+            "content",
+            "tool_call_id",
+            "tool_calls",
+            "tool_name",
+            "timestamp",
+            "token_count",
+            "finish_reason",
+            "reasoning",
+            "reasoning_content",
+            "reasoning_details",
+            "codex_reasoning_items",
+            "codex_message_items",
+            "platform_message_id",
+            "observed",
+            "message_kind",
+            "source_message_id",
+        ):
+            assert new[field] == old[field]
+
+
+def test_settled_terminal_receipt_archive_cannot_change_payload(tmp_path: Path):
+    db = _db(tmp_path)
+    assistant_id = _assistant(db, _call())
+    admission = _admit(db, assistant_id)
+    db.terminal_settle_execution(
+        execution_id=admission["execution_id"],
+        attempt_id=admission["attempt_id"],
+        generation=admission["generation"],
+        owner_uuid="owner-a",
+        expected_state_revision=admission["state_revision"],
+        content='{"status":"ok"}',
+        outcome="succeeded",
+        settled_by="executor",
+    )
+
+    with pytest.raises(Exception, match="terminal assistant receipt is protected"):
+        db._execute_write(
+            lambda conn: conn.execute(
+                "UPDATE messages SET active=0, compacted=1, content='tampered' WHERE id=?",
+                (assistant_id,),
+            )
+        )
+
+
 @pytest.mark.parametrize(
     "operation",
     ["reopen", "archive", "replace", "compact", "rewind", "restore", "clear", "delete"],

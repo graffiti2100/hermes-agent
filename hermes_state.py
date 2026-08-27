@@ -955,6 +955,34 @@ WHEN EXISTS (
     SELECT 1 FROM terminal_executions e
     WHERE e.assistant_message_id = OLD.id
 )
+ AND NOT (
+     OLD.active = 1 AND NEW.active = 0
+     AND OLD.compacted = 0 AND NEW.compacted = 1
+     AND NEW.id IS OLD.id
+     AND NEW.session_id IS OLD.session_id
+     AND NEW.role IS OLD.role
+     AND NEW.content IS OLD.content
+     AND NEW.tool_call_id IS OLD.tool_call_id
+     AND NEW.tool_calls IS OLD.tool_calls
+     AND NEW.tool_name IS OLD.tool_name
+     AND NEW.timestamp IS OLD.timestamp
+     AND NEW.token_count IS OLD.token_count
+     AND NEW.finish_reason IS OLD.finish_reason
+     AND NEW.reasoning IS OLD.reasoning
+     AND NEW.reasoning_content IS OLD.reasoning_content
+     AND NEW.reasoning_details IS OLD.reasoning_details
+     AND NEW.codex_reasoning_items IS OLD.codex_reasoning_items
+     AND NEW.codex_message_items IS OLD.codex_message_items
+     AND NEW.platform_message_id IS OLD.platform_message_id
+     AND NEW.observed IS OLD.observed
+     AND NEW.message_kind IS OLD.message_kind
+     AND NEW.source_message_id IS OLD.source_message_id
+     AND NOT EXISTS (
+         SELECT 1 FROM terminal_executions e
+         WHERE e.assistant_message_id = OLD.id
+           AND e.state != 'settled'
+     )
+ )
 BEGIN
     SELECT RAISE(ABORT, 'terminal assistant receipt is protected');
 END;
@@ -975,6 +1003,34 @@ WHEN EXISTS (
     SELECT 1 FROM terminal_executions e
     WHERE e.result_message_id = OLD.id
 )
+ AND NOT (
+     OLD.active = 1 AND NEW.active = 0
+     AND OLD.compacted = 0 AND NEW.compacted = 1
+     AND NEW.id IS OLD.id
+     AND NEW.session_id IS OLD.session_id
+     AND NEW.role IS OLD.role
+     AND NEW.content IS OLD.content
+     AND NEW.tool_call_id IS OLD.tool_call_id
+     AND NEW.tool_calls IS OLD.tool_calls
+     AND NEW.tool_name IS OLD.tool_name
+     AND NEW.timestamp IS OLD.timestamp
+     AND NEW.token_count IS OLD.token_count
+     AND NEW.finish_reason IS OLD.finish_reason
+     AND NEW.reasoning IS OLD.reasoning
+     AND NEW.reasoning_content IS OLD.reasoning_content
+     AND NEW.reasoning_details IS OLD.reasoning_details
+     AND NEW.codex_reasoning_items IS OLD.codex_reasoning_items
+     AND NEW.codex_message_items IS OLD.codex_message_items
+     AND NEW.platform_message_id IS OLD.platform_message_id
+     AND NEW.observed IS OLD.observed
+     AND NEW.message_kind IS OLD.message_kind
+     AND NEW.source_message_id IS OLD.source_message_id
+     AND NOT EXISTS (
+         SELECT 1 FROM terminal_executions e
+         WHERE e.result_message_id = OLD.id
+           AND e.state != 'settled'
+     )
+ )
 BEGIN
     SELECT RAISE(ABORT, 'terminal result receipt is protected');
 END;
@@ -4458,7 +4514,11 @@ class SessionDB(TerminalSettlementMixin):
             return cursor.fetchone() is not None
 
     def archive_and_compact(
-        self, session_id: str, compacted_messages: List[Dict[str, Any]]
+        self,
+        session_id: str,
+        compacted_messages: List[Dict[str, Any]],
+        *,
+        system_prompt: Optional[str] = None,
     ) -> int:
         """Non-destructive in-place compaction for a single durable session id.
 
@@ -4505,8 +4565,9 @@ class SessionDB(TerminalSettlementMixin):
             # message_count / tool_call_count reflect the LIVE (active) set —
             # the archived rows are still on disk but not part of the live count.
             conn.execute(
-                "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
-                (inserted, tool_calls_total, session_id),
+                "UPDATE sessions SET message_count = ?, tool_call_count = ?, "
+                "system_prompt = COALESCE(?, system_prompt) WHERE id = ?",
+                (inserted, tool_calls_total, system_prompt, session_id),
             )
             return inserted
 

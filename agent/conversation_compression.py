@@ -53,6 +53,10 @@ COMPACTION_STATUS = (
 )
 
 
+class CompressionPersistenceError(RuntimeError):
+    """The compacted candidate could not cross its durable commit boundary."""
+
+
 def _lock_api_is_absent_on_session_db(lock_db: Any) -> bool:
     """Whether the live in-memory SessionDB class structurally predates locks.
 
@@ -776,18 +780,12 @@ def compress_context(
             compressed.append({"role": "user", "content": todo_snapshot})
         _ensure_compressed_has_user_turn(messages, compressed)
 
-        agent._invalidate_system_prompt()
+        # Build a candidate prompt without publishing it to the live agent. The
+        # cache changes only after the durable transcript transaction commits.
         new_system_prompt = agent._build_system_prompt(system_message)
-        agent._cached_system_prompt = new_system_prompt
 
         if agent._session_db:
             try:
-                # Trigger memory extraction on the current session before the
-                # transcript is rewritten (runs in BOTH modes — the logical
-                # conversation's pre-compaction turns are about to be summarized
-                # away regardless of whether the id rotates).
-                agent.commit_memory_session(messages)
-
                 if in_place:
                     # ── In-place compaction: keep the same session_id ──────────
                     # No end_session, no new row, no parent_session_id, no title
@@ -807,7 +805,11 @@ def compress_context(
                     # for search/recovery (Teknium review — keep one durable id
                     # WITHOUT destroying history, unlike a hard replace_messages).
                     # See #38763.
-                    agent._session_db.archive_and_compact(agent.session_id, compressed)
+                    agent._session_db.archive_and_compact(
+                        agent.session_id,
+                        compressed,
+                        system_prompt=new_system_prompt,
+                    )
                     # Reset the flush identity set so the next turn's appends are
                     # diffed against the COMPACTED transcript: the compacted dicts
                     # are passed as conversation_history next turn and skipped by
@@ -924,7 +926,8 @@ def compress_context(
                 # in-place keeps and rotation has already reassigned to the new id):
                 # refresh the stored system prompt and reset the flush cursor so the
                 # next turn re-bases its append diff.
-                agent._session_db.update_system_prompt(agent.session_id, new_system_prompt)
+                if not in_place:
+                    agent._session_db.update_system_prompt(agent.session_id, new_system_prompt)
                 agent._last_flushed_db_idx = 0
             except Exception as e:
                 # If the rotation rolled back to the parent (orphan-avoidance
@@ -938,7 +941,43 @@ def compress_context(
                         "parent session (%s): %s", agent.session_id or "?", e,
                     )
                 else:
-                    logger.warning("Session DB compression split failed — new session will NOT be indexed: %s", e)
+                    logger.warning(
+                        "Session DB compression persistence failed; keeping the "
+                        "original live transcript: %s",
+                        e,
+                    )
+                agent._last_compaction_in_place = False
+                raise CompressionPersistenceError(str(e)) from e
+
+        # The durable transcript is now committed (or no session DB is bound),
+        # so it is safe to publish dependent memory and prompt state. Preserve
+        # the pre-existing memory reload behavior, but move it after durability.
+        if agent._session_db:
+            try:
+                agent.commit_memory_session(messages)
+            except Exception as _memory_err:
+                logger.debug(
+                    "memory extraction after compression commit failed: %s",
+                    _memory_err,
+                )
+        agent._invalidate_system_prompt()
+        refreshed_system_prompt = agent._build_system_prompt(system_message)
+        agent._cached_system_prompt = refreshed_system_prompt
+        if refreshed_system_prompt != new_system_prompt and agent._session_db:
+            try:
+                agent._session_db.update_system_prompt(
+                    agent.session_id,
+                    refreshed_system_prompt,
+                )
+            except Exception as _prompt_err:
+                # The compacted transcript is already durable. A projection
+                # refresh failure must not misreport that committed boundary as
+                # failed or cause the caller to restore stale live history.
+                logger.debug(
+                    "post-commit system prompt refresh persistence failed: %s",
+                    _prompt_err,
+                )
+        new_system_prompt = refreshed_system_prompt
 
         # Compaction-boundary bookkeeping, computed once. `old_session_id` is only
         # bound in the rotation branch; in-place leaves it unset. `_boundary_parent`
