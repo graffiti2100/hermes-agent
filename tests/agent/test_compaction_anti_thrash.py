@@ -153,6 +153,21 @@ class TestFutilityGuard:
             f"compacted {fired}x"
         )
 
+    def test_defer_uses_the_callers_effective_pressure_threshold(self):
+        cc = _compressor(threshold_tokens=316_200)
+        cc.last_real_prompt_tokens = 123_000
+        cc.last_rough_tokens_when_real_prompt_fit = 288_089
+        cc.last_compression_rough_tokens = 288_089
+
+        assert cc.should_defer_preflight_to_real_usage(
+            279_717,
+            threshold_tokens=279_000,
+        )
+        assert not cc.should_defer_preflight_to_real_usage(
+            310_000,
+            threshold_tokens=279_000,
+        )
+
     def test_effective_compaction_still_resets_the_counter(self):
         """A compaction that gets the prompt under the threshold is not thrashing."""
         cc = _compressor(threshold_tokens=750_000)
@@ -273,6 +288,15 @@ class TestFutilityGuard:
 
         assert cc._fallback_compression_streak == 1
         assert db.get_compression_fallback_streak("s1") == 1
+
+    def test_same_runtime_context_recalibration_preserves_ineffective_strikes(self):
+        cc = _compressor(threshold_tokens=24_576)
+        cc._ineffective_compression_count = 2
+
+        cc.update_model(cc.model, 64_000, provider=cc.provider)
+
+        assert cc._ineffective_compression_count == 2
+        assert not cc.should_compress(cc.threshold_tokens)
 
     def test_a_failed_pass_records_exactly_one_strike(self):
         """A compaction that leaves the real prompt over the threshold: one strike.

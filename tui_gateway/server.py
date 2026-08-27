@@ -3209,6 +3209,25 @@ def _should_start_post_turn_compaction(
         if rough_tokens < post_turn_threshold_tokens:
             return False, "skip_below_threshold", rough_tokens
 
+        # The provider's latest real prompt usage is authoritative when the
+        # schema-heavy rough estimate has not materially grown since that
+        # proven-fit request. Missing or incompatible engines fall through to
+        # the conservative rough-pressure path.
+        defer_to_real = getattr(
+            compressor,
+            "should_defer_preflight_to_real_usage",
+            None,
+        )
+        if callable(defer_to_real):
+            try:
+                if defer_to_real(
+                    rough_tokens,
+                    threshold_tokens=post_turn_threshold_tokens,
+                ):
+                    return False, "skip_provider_real_fit", rough_tokens
+            except (TypeError, ValueError, OverflowError):
+                pass
+
         # ``should_compress`` also carries cooldown and anti-thrashing policy.
         # Probe at least the unchanged Pre-API threshold so a lower post-turn
         # threshold never bypasses those canonical automatic-compression blocks.
@@ -3251,17 +3270,24 @@ def _run_post_turn_opportunistic_compaction(
         active_todos = _active_todo_count(agent) if agent is not None else 0
     except Exception:
         active_todos = 0
+    try:
+        provider_real_prompt_tokens = int(
+            getattr(compressor, "last_real_prompt_tokens", 0) or 0
+        )
+    except (TypeError, ValueError, OverflowError):
+        provider_real_prompt_tokens = 0
     has_goal_followup = isinstance(goal_followup, str) and bool(goal_followup.strip())
 
     logger.info(
         "Post-turn compaction decision: sid=%s reason=%s rough_tokens=%s "
         "post_turn_threshold_tokens=%s pre_api_threshold_tokens=%s "
-        "active_todos=%s goal_followup=%s",
+        "provider_real_prompt_tokens=%s active_todos=%s goal_followup=%s",
         sid,
         reason,
         rough_tokens,
         post_turn_threshold_tokens,
         pre_api_threshold_tokens,
+        provider_real_prompt_tokens,
         active_todos,
         has_goal_followup,
     )

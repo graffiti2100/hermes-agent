@@ -226,6 +226,104 @@ def test_configured_post_turn_threshold_replays_observed_cases(
         assert session["agent"].context_compressor.calls == []
 
 
+def test_provider_real_fit_defers_schema_heavy_post_turn_recompression(monkeypatch):
+    """Replay: provider saw 123K while the rough estimator remained near 279K."""
+    session = _threshold_session(post_turn_threshold=0.75)
+    compressor = session["agent"].context_compressor
+    compressor.last_real_prompt_tokens = 123_000
+    compressor.last_rough_tokens_when_real_prompt_fit = 288_089
+    compressor.last_compression_rough_tokens = 288_089
+    compressor.should_defer_preflight_to_real_usage = (
+        lambda rough, *, threshold_tokens=None: (
+            rough >= int(threshold_tokens or compressor.threshold_tokens)
+            and compressor.last_real_prompt_tokens < int(
+                threshold_tokens or compressor.threshold_tokens
+            )
+            and rough - compressor.last_rough_tokens_when_real_prompt_fit
+            <= max(4096, int((threshold_tokens or compressor.threshold_tokens) * 0.05))
+        )
+    )
+    monkeypatch.setattr(
+        "agent.model_metadata.estimate_request_tokens_rough",
+        lambda *_args, **_kwargs: 279_717,
+    )
+
+    eligible, reason, rough = server._should_start_post_turn_compaction(
+        session,
+        result={"status": "complete", "final_response": "report"},
+        goal_followup=None,
+    )
+
+    assert (eligible, reason, rough) == (
+        False,
+        "skip_provider_real_fit",
+        279_717,
+    )
+    assert compressor.calls == []
+
+
+def test_provider_real_defer_yields_to_material_rough_growth(monkeypatch):
+    session = _threshold_session(post_turn_threshold=0.75)
+    compressor = session["agent"].context_compressor
+    compressor.last_real_prompt_tokens = 123_000
+    compressor.last_rough_tokens_when_real_prompt_fit = 280_000
+    compressor.last_compression_rough_tokens = 280_000
+    compressor.should_defer_preflight_to_real_usage = (
+        lambda rough, *, threshold_tokens=None: False
+    )
+    monkeypatch.setattr(
+        "agent.model_metadata.estimate_request_tokens_rough",
+        lambda *_args, **_kwargs: 310_000,
+    )
+
+    eligible, reason, rough = server._should_start_post_turn_compaction(
+        session,
+        result={"status": "complete", "final_response": "report"},
+        goal_followup=None,
+    )
+
+    assert (eligible, reason, rough) == (True, "eligible_active_todo", 310_000)
+
+
+@pytest.mark.parametrize("rough_tokens", [282_927, 278_442, 279_717, 275_012])
+def test_incident_replay_does_not_repeat_post_turn_compaction(
+    monkeypatch,
+    rough_tokens,
+):
+    session = _threshold_session(post_turn_threshold=0.75)
+    compressor = session["agent"].context_compressor
+    compressor.last_real_prompt_tokens = 123_000
+    compressor.last_rough_tokens_when_real_prompt_fit = 282_927
+    compressor.last_compression_rough_tokens = 282_927
+    compressor.should_defer_preflight_to_real_usage = (
+        lambda rough, *, threshold_tokens=None: (
+            rough >= int(threshold_tokens or compressor.threshold_tokens)
+            and compressor.last_real_prompt_tokens
+            < int(threshold_tokens or compressor.threshold_tokens)
+            and max(0, rough - compressor.last_rough_tokens_when_real_prompt_fit)
+            <= max(
+                4096,
+                int((threshold_tokens or compressor.threshold_tokens) * 0.05),
+            )
+        )
+    )
+    monkeypatch.setattr(
+        "agent.model_metadata.estimate_request_tokens_rough",
+        lambda *_args, **_kwargs: rough_tokens,
+    )
+
+    eligible, reason, rough = server._should_start_post_turn_compaction(
+        session,
+        result={"status": "complete", "final_response": "report"},
+        goal_followup=None,
+    )
+
+    assert eligible is False
+    assert rough == rough_tokens
+    assert reason in {"skip_provider_real_fit", "skip_below_threshold"}
+    assert compressor.calls == []
+
+
 def test_missing_post_turn_setting_falls_back_to_main_threshold(monkeypatch):
     session = _threshold_session(post_turn_threshold=None)
     monkeypatch.setattr(

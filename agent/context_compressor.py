@@ -985,24 +985,24 @@ class ContextCompressor(ContextEngine):
         # response should_compress path falls back to estimate_request_tokens_rough
         # rather than skipping compression. -1 is a different sentinel
         # (#36718, "compression just ran, await real usage") and must not be set here.
-        self.last_prompt_tokens = 0
-        self.last_completion_tokens = 0
-        self.last_total_tokens = 0
-        self.last_real_prompt_tokens = 0
-        self.last_rough_tokens_when_real_prompt_fit = 0
-        self.last_compression_rough_tokens = 0
-        self.awaiting_real_usage_after_compression = False
-        self._ineffective_compression_count = 0
         if runtime_changed:
+            self.last_prompt_tokens = 0
+            self.last_completion_tokens = 0
+            self.last_total_tokens = 0
+            self.last_real_prompt_tokens = 0
+            self.last_rough_tokens_when_real_prompt_fit = 0
+            self.last_compression_rough_tokens = 0
+            self.awaiting_real_usage_after_compression = False
+            self._ineffective_compression_count = 0
             # A failure cooldown belongs to the runtime that produced it.  A
             # newly selected model/provider must get one immediate summary
             # attempt instead of inheriting the previous route's backoff.
             self._clear_compression_failure_cooldown()
             self._fallback_compression_streak = 0
             self._persist_fallback_compression_streak()
-        self._verify_compaction_cleared_threshold = False
-        self._last_compression_made_progress = False
-        self.request_pressure_tracker.reset()
+            self._verify_compaction_cleared_threshold = False
+            self._last_compression_made_progress = False
+            self.request_pressure_tracker.reset()
 
     # When the MINIMUM_CONTEXT_LENGTH floor meets/exceeds a small context
     # window, compacting at the percentage (50% → 32K of a 64K window) wastes
@@ -1235,7 +1235,12 @@ class ContextCompressor(ContextEngine):
         self._verify_compaction_cleared_threshold = False
         self.awaiting_real_usage_after_compression = False
 
-    def should_defer_preflight_to_real_usage(self, rough_tokens: int) -> bool:
+    def should_defer_preflight_to_real_usage(
+        self,
+        rough_tokens: int,
+        *,
+        threshold_tokens: int | None = None,
+    ) -> bool:
         """Return True when a high rough preflight estimate is known-noisy.
 
         ``estimate_request_tokens_rough(..., tools=...)`` intentionally
@@ -1246,7 +1251,8 @@ class ContextCompressor(ContextEngine):
         rough estimate has grown modestly since a request the provider proved
         fit under the threshold.
         """
-        if rough_tokens < self.threshold_tokens:
+        effective_threshold = int(threshold_tokens or self.threshold_tokens)
+        if effective_threshold <= 0 or rough_tokens < effective_threshold:
             return False
         # Immediately after a compaction the post-compression path sets
         # ``awaiting_real_usage_after_compression`` and parks
@@ -1262,7 +1268,7 @@ class ContextCompressor(ContextEngine):
             return True
         if self.last_real_prompt_tokens <= 0:
             return False
-        if self.last_real_prompt_tokens >= self.threshold_tokens:
+        if self.last_real_prompt_tokens >= effective_threshold:
             return False
 
         baseline = self.last_rough_tokens_when_real_prompt_fit or self.last_compression_rough_tokens
@@ -1270,7 +1276,7 @@ class ContextCompressor(ContextEngine):
             return False
 
         growth = max(0, rough_tokens - baseline)
-        tolerated_growth = max(4096, int(self.threshold_tokens * 0.05))
+        tolerated_growth = max(4096, int(effective_threshold * 0.05))
         if growth > tolerated_growth:
             return False
 
