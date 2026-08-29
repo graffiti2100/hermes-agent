@@ -695,6 +695,7 @@ class SessionManager:
             client=create_local_core_http_client(),
             registered_executor_id="acp_managed_root",
             thread_key=session_id,
+            session_db=self._get_db(),
             **kwargs,
         )
         # Codex app-server sessions are spawned lazily on the first turn. Stamp

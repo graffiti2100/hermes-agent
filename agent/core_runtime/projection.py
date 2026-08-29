@@ -181,6 +181,11 @@ _PUBLIC_EVENT_KINDS = {
     "observation:failed": "failed",
     "observation:interrupted": "interrupted",
     "observation:rejected": "rejected",
+    "projection.text_delta": "projection.text_delta",
+    "projection.tool_started": "projection.tool_started",
+    "projection.tool_completed": "projection.tool_completed",
+    "projection.tool_failed": "projection.tool_failed",
+    "projection.truncated": "projection.truncated",
 }
 
 
@@ -337,6 +342,7 @@ class ProjectionEvent:
     execution_revision: int
     kind: str
     created_at: float
+    public_data: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if type(self.event_id) is not str or not self.event_id:
@@ -351,6 +357,9 @@ class ProjectionEvent:
             raise ValueError("kind must be non-empty")
         if type(self.created_at) not in {int, float}:
             raise TypeError("created_at must be numeric")
+        if not isinstance(self.public_data, Mapping):
+            raise TypeError("public_data must be a mapping")
+        object.__setattr__(self, "public_data", MappingProxyType(dict(self.public_data)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,10 +548,10 @@ class CoreProjectionReader:
                 event_id=str(row["event_id"]),
                 execution_id=ExecutionId(str(row["execution_id"])),
                 sequence=row["sequence"],
-                # Core v18 appends exactly one ordered event per state revision.
-                execution_revision=row["sequence"],
+                execution_revision=int(row["state_revision"]),
                 kind=_PUBLIC_EVENT_KINDS[row["event_kind"]],
                 created_at=float(row["created_at"]),
+                public_data=json.loads(str(row["payload_json"])),
             )
             for row in rows
         )

@@ -600,9 +600,26 @@ def _make_adapter(api_key: str = "", cors_origins=None) -> APIServerAdapter:
     return APIServerAdapter(config)
 
 
-def _create_app(adapter: APIServerAdapter) -> web.Application:
+def _create_app(
+    adapter: APIServerAdapter, *, default_idempotency: bool = True
+) -> web.Application:
     """Create the aiohttp app from the adapter (without starting the full server)."""
     mws = [mw for mw in (cors_middleware, security_headers_middleware) if mw is not None]
+    if default_idempotency:
+        @web.middleware
+        async def _test_idempotency(request, handler):
+            if (
+                request.method == "POST"
+                and request.path in {"/v1/chat/completions", "/v1/responses"}
+                and "Idempotency-Key" not in request.headers
+            ):
+                request = request.clone(headers={
+                    **request.headers,
+                    "Idempotency-Key": f"test-{uuid.uuid4().hex}",
+                })
+            return await handler(request)
+
+        mws.insert(0, _test_idempotency)
     app = web.Application(middlewares=mws)
     app["api_server_adapter"] = adapter
     app.router.add_get("/health", adapter._handle_health)
@@ -1043,6 +1060,38 @@ class TestToolsetsEndpoint:
 
 
 class TestChatCompletionsEndpoint:
+    @pytest.mark.asyncio
+    async def test_missing_idempotency_key_returns_428_without_execution(self, adapter):
+        app = _create_app(adapter, default_idempotency=False)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as run:
+                resp = await cli.post(
+                    "/v1/chat/completions",
+                    json={"model": "test", "messages": [{"role": "user", "content": "hi"}]},
+                )
+        assert resp.status == 428
+        run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "handler"),
+        [
+            ("/v1/responses", "_handle_responses"),
+            ("/api/sessions/session-1/chat", "_handle_session_chat"),
+            ("/api/sessions/session-1/chat/stream", "_handle_session_chat_stream"),
+        ],
+    )
+    async def test_other_managed_writes_require_idempotency_before_execution(
+        self, adapter, path, handler
+    ):
+        app = web.Application()
+        app.router.add_post(path, getattr(adapter, handler))
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as run:
+                resp = await cli.post(path, json={"input": "hi", "message": "hi"})
+        assert resp.status == 428
+        run.assert_not_awaited()
+
     @pytest.mark.asyncio
     async def test_invalid_json_returns_400(self, adapter):
         app = _create_app(adapter)

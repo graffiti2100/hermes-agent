@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
-import uuid
 
 from .encoding import canonical_sha256
 from .types import (
@@ -14,6 +14,8 @@ from .types import (
     CommandKeyV1,
     ControlHeaderV1,
     ExecutionClassV1,
+    ExecutionEventQueryV1,
+    PublicEventKindV1,
 )
 
 
@@ -29,6 +31,7 @@ class CoreManagedSurfaceAgent:
         self.platform = platform
         self._stream_delta_callback = stream_delta_callback
         self._instructions = ephemeral_system_prompt
+        self._operation_store = _ignored.get("session_db")
         self._core_execution_id: str | None = None
         self._execution_revision: int | None = None
         self.session_prompt_tokens = 0
@@ -46,6 +49,43 @@ class CoreManagedSurfaceAgent:
             command_key=key,
         )
 
+    @staticmethod
+    def _request_id(prefix: str, logical_operation_id: str) -> str:
+        digest = hashlib.sha256(logical_operation_id.encode("utf-8")).hexdigest()[:40]
+        return f"{prefix}-{digest}"
+
+    def _recover_receipt(self, command_key: CommandKeyV1, original: Exception):
+        if getattr(original, "code", None) is not None:
+            raise original
+        try:
+            return self._client.get_command_receipt(command_key)
+        except Exception:
+            raise original
+
+    def _emit_projection(self, event, callback) -> bool:
+        data = event.public_data
+        if event.kind is PublicEventKindV1.PROJECTION_TEXT_DELTA:
+            text = str(data.get("text") or "")
+            if text and callable(callback):
+                callback(text)
+            return bool(text)
+        callback_name = {
+            PublicEventKindV1.PROJECTION_TOOL_STARTED: "tool_start_callback",
+            PublicEventKindV1.PROJECTION_TOOL_COMPLETED: "tool_complete_callback",
+            PublicEventKindV1.PROJECTION_TOOL_FAILED: "tool_progress_callback",
+        }.get(event.kind)
+        tool_callback = getattr(self, callback_name, None) if callback_name else None
+        if callable(tool_callback):
+            name = str(data.get("tool_name") or "")
+            preview = str(data.get("preview") or "")
+            if callback_name == "tool_start_callback":
+                tool_callback(str(data.get("tool_call_id") or event.event_id), name, {})
+            elif callback_name == "tool_complete_callback":
+                tool_callback(str(data.get("tool_call_id") or event.event_id), name, {}, preview)
+            else:
+                tool_callback("tool.failed", name, preview, None)
+        return False
+
     def run_conversation(self, user_message: str, conversation_history=None, task_id: str | None = None, **_kwargs):
         capabilities = self._client.capabilities()
         payload = {
@@ -57,8 +97,32 @@ class CoreManagedSurfaceAgent:
             "metadata": {"source": self._executor_id},
         }
         payload = {key: value for key, value in payload.items() if value is not None}
-        request_id = f"surface-{self._executor_id}-{uuid.uuid4().hex}"
-        receipt = self._client.admit(AdmitRequestV1(
+        payload_fingerprint = canonical_sha256(payload)
+        logical_operation_id = _kwargs.get("logical_operation_id")
+        recovered_pending = False
+        if logical_operation_id is None and self._operation_store is not None:
+            ingress = self.platform or self._executor_id
+            operation_fingerprint = canonical_sha256({
+                "input": user_message,
+                "instructions": self._instructions,
+                "model": self.model or None,
+            })
+            pending = self._operation_store.get_pending_surface_operation(
+                ingress=ingress,
+                session_id=self.session_id,
+            )
+            recovered_pending = pending is not None
+            logical_operation_id = self._operation_store.reserve_surface_operation(
+                ingress=ingress,
+                session_id=self.session_id,
+                request_fingerprint=operation_fingerprint,
+            )
+        if not logical_operation_id:
+            raise RuntimeError("managed surface requires a durable logical operation identity")
+        logical_operation_id = str(logical_operation_id)
+        request_id = self._request_id(f"surface-{self._executor_id}", logical_operation_id)
+        command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
+        request = AdmitRequestV1(
             header=self._header(capabilities, request_id),
             execution_class=ExecutionClassV1.MANAGED_ROOT,
             thread_key=self._thread_key,
@@ -66,18 +130,50 @@ class CoreManagedSurfaceAgent:
             child_invocation_id=None,
             registered_executor_id=self._executor_id,
             input=payload,
-            payload_fingerprint=canonical_sha256(payload),
-        ))
+            payload_fingerprint=payload_fingerprint,
+        )
+        receipt = None
+        if recovered_pending:
+            try:
+                receipt = self._client.get_command_receipt(command_key)
+            except Exception as lookup_error:
+                code = getattr(getattr(lookup_error, "code", None), "value", "")
+                if code != "not_found":
+                    raise
+        if receipt is None:
+            try:
+                receipt = self._client.admit(request)
+            except Exception as exc:
+                receipt = self._recover_receipt(command_key, exc)
         self._core_execution_id = receipt.execution_id
         self._execution_revision = receipt.execution_revision
         deadline = time.monotonic() + 600.0
+        next_sequence = 0
+        emitted_text = False
+        callback = _kwargs.get("stream_callback") or self._stream_delta_callback or getattr(
+            self, "stream_delta_callback", None
+        )
         while time.monotonic() < deadline:
+            page = self._client.read_events(ExecutionEventQueryV1(
+                execution_id=receipt.execution_id,
+                cursor=None,
+                limit=100,
+                since_sequence=next_sequence,
+            ))
+            for event in page.events:
+                emitted_text = self._emit_projection(event, callback) or emitted_text
+            next_sequence = page.read_watermark
             snapshot = self._client.get_execution(receipt.execution_id)
             self._execution_revision = snapshot.execution_revision
             if snapshot.terminal_state is not None:
                 summary = snapshot.summary or snapshot.terminal_state.value
-                if callable(self._stream_delta_callback) and summary:
-                    self._stream_delta_callback(summary)
+                if callable(callback) and summary and not emitted_text:
+                    callback(summary)
+                if self._operation_store is not None:
+                    self._operation_store.complete_surface_operation(
+                        logical_operation_id,
+                        execution_id=receipt.execution_id,
+                    )
                 failed = snapshot.terminal_state.value != "COMPLETED"
                 return {
                     "final_response": summary,
@@ -95,15 +191,35 @@ class CoreManagedSurfaceAgent:
         if self._core_execution_id is None:
             return False
         capabilities = self._client.capabilities()
-        request_id = f"surface-cancel-{self._core_execution_id}-{uuid.uuid4().hex}"
-        self._client.cancel(CancelRequestV1(
-            header=self._header(capabilities, request_id),
-            execution_id=self._core_execution_id,
-            reason_code=CancelReasonCodeV1.USER_REQUESTED,
-            reason_detail=str(reason)[:512],
-            expected_execution_revision=self._execution_revision,
-        ))
-        return True
+        logical_id = f"cancel:{self._core_execution_id}:{hashlib.sha256(str(reason).encode('utf-8')).hexdigest()}"
+        for attempt in range(2):
+            snapshot = self._client.get_execution(self._core_execution_id)
+            request_id = self._request_id("surface-cancel", f"{logical_id}:attempt-{attempt}")
+            command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
+            request = CancelRequestV1(
+                header=self._header(capabilities, request_id),
+                execution_id=self._core_execution_id,
+                reason_code=CancelReasonCodeV1.USER_REQUESTED,
+                reason_detail=str(reason)[:512],
+                expected_execution_revision=snapshot.execution_revision,
+            )
+            try:
+                self._client.cancel(request)
+                return True
+            except Exception as exc:
+                try:
+                    self._recover_receipt(command_key, exc)
+                    return True
+                except Exception:
+                    code = getattr(getattr(exc, "code", None), "value", "")
+                    details = getattr(exc, "details", {})
+                    if not (
+                        attempt == 0
+                        and code == "conflict"
+                        and details.get("reason") == "execution_revision"
+                    ):
+                        raise
+        return False
 
     def close(self) -> None:
         return None

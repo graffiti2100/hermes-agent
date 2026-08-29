@@ -153,6 +153,8 @@ class CoreHTTPClientV1:
         args = {"limit": query.limit}
         if query.cursor is not None:
             args["cursor"] = query.cursor
+        if query.since_sequence is not None:
+            args["since_sequence"] = query.since_sequence
         return self._request("GET", f"/v1/core/executions/{quote(query.execution_id, safe='')}/events?{urlencode(args)}", ExecutionEventPageV1)
 
     def list_approvals(self, query: ApprovalQueryV1) -> ApprovalPageV1:

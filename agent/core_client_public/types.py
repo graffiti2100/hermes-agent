@@ -43,6 +43,7 @@ class FeatureV1(str, Enum):
     COMPRESSION = "compression_v1"
     CURSOR = "cursor_v1"
     LEGACY_DRAIN_PROJECTION = "legacy_drain_projection_v1"
+    PROJECTION_EVENTS = "projection_events_v1"
 
 
 class CancelReasonCodeV1(str, Enum):
@@ -159,6 +160,11 @@ class PublicEventKindV1(str, Enum):
     COMPRESSION_FAILED = "compression.failed"
     COMPRESSION_CANCELLED = "compression.cancelled"
     COMPRESSION_INTERRUPTED = "compression.interrupted"
+    PROJECTION_TEXT_DELTA = "projection.text_delta"
+    PROJECTION_TOOL_STARTED = "projection.tool_started"
+    PROJECTION_TOOL_COMPLETED = "projection.tool_completed"
+    PROJECTION_TOOL_FAILED = "projection.tool_failed"
+    PROJECTION_TRUNCATED = "projection.truncated"
 
 
 class CoreErrorCodeV1(str, Enum):
@@ -439,11 +445,16 @@ class ExecutionEventQueryV1:
     execution_id: str
     cursor: str | None
     limit: int
+    since_sequence: int | None = None
 
     def __post_init__(self) -> None:
         _opaque(self.execution_id, "execution_id")
         if self.cursor is not None:
             _cursor(self.cursor)
+        if self.since_sequence is not None:
+            _uint(self.since_sequence, "since_sequence")
+        if self.cursor is not None and self.since_sequence is not None:
+            raise ValueError("cursor and since_sequence are mutually exclusive")
         _page_limit(self.limit)
 
 

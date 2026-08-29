@@ -408,6 +408,61 @@ def test_exact_cancel_replay_validates_current_authority(client_stack):
     assert stale.value.current_adoption_generation == 5
 
 
+def test_same_cancel_key_cannot_change_expected_revision(client_stack):
+    _db, repository, _service, registry, control, _captured, adapters, _authority = client_stack
+    admitted = control.admit(_admit(registry.digest))
+    assert adapters[0].started.wait(1)
+    current = repository.query(ExecutionId(admitted.execution_id))
+    assert current is not None
+    first = CancelRequestV1(
+        _header(registry.digest, "cancel-one-logical-attempt"),
+        admitted.execution_id,
+        CancelReasonCodeV1.USER_REQUESTED,
+        "bounded",
+        current.latest_event_sequence,
+    )
+    control.cancel(first)
+
+    changed_revision = replace(first, expected_execution_revision=None)
+    with pytest.raises(CoreClientErrorV1) as conflict:
+        control.cancel(changed_revision)
+
+    assert conflict.value.code is CoreErrorCodeV1.CONFLICT
+    assert conflict.value.details["reason"] == "command_fingerprint"
+
+
+def test_revisionless_disconnect_cancel_survives_execution_revision_advance(client_stack):
+    _db, repository, _service, registry, control, _captured, adapters, _authority = client_stack
+    admitted = control.admit(_admit(registry.digest))
+    assert adapters[0].started.wait(1)
+    advanced = repository.query(ExecutionId(admitted.execution_id))
+    assert advanced is not None
+    assert advanced.latest_event_sequence > admitted.execution_revision
+
+    with pytest.raises(CoreClientErrorV1) as stale:
+        control.cancel(
+            CancelRequestV1(
+                _header(registry.digest, "disconnect-stale-revision"),
+                admitted.execution_id,
+                CancelReasonCodeV1.USER_REQUESTED,
+                "client disconnected",
+                admitted.execution_revision,
+            )
+        )
+    assert stale.value.code is CoreErrorCodeV1.CONFLICT
+
+    receipt = control.cancel(
+        CancelRequestV1(
+            _header(registry.digest, "disconnect-revisionless"),
+            admitted.execution_id,
+            CancelReasonCodeV1.USER_REQUESTED,
+            "client disconnected",
+            None,
+        )
+    )
+    assert receipt.execution_id == admitted.execution_id
+
+
 def test_query_binding_is_read_only_credential_free_and_returns_bounded_task2_dtos(
     client_stack,
 ):
@@ -510,8 +565,13 @@ def test_thread_cursor_catches_up_without_duplicates_and_tamper_fails_closed(cli
         first_receipt.execution_id,
         second_receipt.execution_id,
     }
+    replacement = "B" if first.next_cursor.endswith("A") else "A"
     with pytest.raises(CoreClientErrorV1) as invalid:
-        query.list_thread(ThreadExecutionQueryV1("thread-1", first.next_cursor[:-1] + "A", 1))
+        query.list_thread(
+            ThreadExecutionQueryV1(
+                "thread-1", first.next_cursor[:-1] + replacement, 1
+            )
+        )
     assert invalid.value.code is CoreErrorCodeV1.CURSOR_INVALID
     assert db._conn.total_changes == changes_before
 

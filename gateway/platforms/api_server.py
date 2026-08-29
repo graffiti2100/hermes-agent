@@ -14,11 +14,8 @@ Exposes an HTTP server with endpoints:
 - GET  /api/sessions/{session_id}/messages — read session message history
 - POST /api/sessions/{session_id}/fork — branch a session using SessionDB lineage
 - POST /api/sessions/{session_id}/chat[/stream] — chat with a persisted session
-- POST /v1/runs                    — start a run, returns run_id immediately (202)
-- GET  /v1/runs/{run_id}           — retrieve current run status
-- GET  /v1/runs/{run_id}/events    — SSE stream of structured lifecycle events
-- POST /v1/runs/{run_id}/approval — resolve a pending run approval
-- POST /v1/runs/{run_id}/stop       — interrupt a running agent
+- GET  /v1/runs/{run_id}           — retired-run projection only
+- GET  /v1/runs/{run_id}/events    — retired-run projection SSE only
 - GET  /health                     — health check
 - GET  /health/detailed            — rich status for cross-container dashboard probing
 
@@ -78,6 +75,7 @@ from agent.core_client_public import (
     CoreQueryClientV1,
     ExecutionEventQueryV1,
     ExecutionClassV1,
+    PublicEventKindV1,
     RespondApprovalRequestV1,
     ThreadExecutionQueryV1,
     canonical_json_bytes,
@@ -855,24 +853,161 @@ class _CoreExecutionHandle:
         self._client = client
         self._capabilities = capabilities
         self._receipt = receipt
+        self._logical_cancel_id = f"disconnect:{receipt.execution_id}"
 
     def interrupt(self, reason: str = "client disconnected") -> bool:
-        request_id = f"api-cancel-{self._receipt.execution_id}-{uuid.uuid4().hex}"
-        self._client.cancel(CancelRequestV1(
+        digest = hashlib.sha256(self._logical_cancel_id.encode("utf-8")).hexdigest()[:40]
+        request_id = f"api-cancel-{digest}"
+        command_key = CommandKeyV1(self._capabilities.runtime_domain_id, request_id)
+        request = CancelRequestV1(
             header=ControlHeaderV1(
                 contract_version=CONTRACT_VERSION,
                 contract_digest=self._capabilities.contract_digest,
                 runtime_domain_id=self._capabilities.runtime_domain_id,
                 expected_adoption_generation=self._capabilities.adoption_generation,
                 expected_registry_digest=self._capabilities.registry_digest,
-                command_key=CommandKeyV1(self._capabilities.runtime_domain_id, request_id),
+                command_key=command_key,
             ),
             execution_id=self._receipt.execution_id,
             reason_code=CancelReasonCodeV1.USER_REQUESTED,
             reason_detail=str(reason)[:512],
-            expected_execution_revision=self._receipt.execution_revision,
-        ))
-        return True
+            expected_execution_revision=None,
+        )
+        try:
+            self._client.cancel(request)
+            return True
+        except Exception as exc:
+            try:
+                self._client.get_command_receipt(command_key)
+                return True
+            except Exception:
+                logger.error(
+                    "event=core_disconnect_cancel_failed execution_id=%s "
+                    "logical_cancel_id=%s attempt=0 error_class=%s receipt_state=unknown",
+                    self._receipt.execution_id,
+                    self._logical_cancel_id,
+                    type(exc).__name__[:64],
+                )
+                return False
+
+
+class _CoreProjectionSink:
+    """Coalesce and bound worker callbacks before durable projection append."""
+
+    _MAX_TEXT_BYTES = 4096
+    _FLUSH_SECONDS = 0.05
+    _MAX_TOOL_NAME_BYTES = 128
+    _MAX_PREVIEW_BYTES = 1024
+
+    def __init__(self, service: object, context: object) -> None:
+        self._service = service
+        self._context = context
+        self._text = ""
+        self._last_flush = time.monotonic()
+        self._serial = 0
+        self._failed: Exception | None = None
+        self._exhausted = False
+
+    @staticmethod
+    def _utf8_prefix(value: object, limit: int) -> str:
+        raw = str(value or "").encode("utf-8")[:limit]
+        return raw.decode("utf-8", errors="ignore")
+
+    @classmethod
+    def _preview(cls, value: object) -> str:
+        text = cls._utf8_prefix(value, cls._MAX_PREVIEW_BYTES)
+        text = re.sub(
+            r"(?i)(api[_-]?key|authorization|token|password)\s*[:=]\s*\S+",
+            r"\1=[REDACTED]",
+            text,
+        )
+        return text
+
+    def _append(self, kind: str, data: Dict[str, Any]) -> None:
+        if self._failed is not None or self._exhausted:
+            return
+        self._serial += 1
+        event_id = (
+            f"projection:{self._context.execution_id}:"
+            f"{self._context.fence.execution_attempt_id}:{self._serial}"
+        )
+        try:
+            status = self._service.append_projection_event(
+                self._context.execution_id,
+                self._context.fence,
+                event_id=event_id,
+                event_kind=kind,
+                public_data=data,
+            )
+            if status in {"truncated", "exhausted"}:
+                self._exhausted = True
+        except Exception as exc:
+            self._failed = exc
+
+    def flush(self) -> None:
+        if not self._text:
+            return
+        text = self._text
+        self._text = ""
+        self._last_flush = time.monotonic()
+        while text:
+            chunk = self._utf8_prefix(text, self._MAX_TEXT_BYTES)
+            if not chunk:
+                break
+            self._append("projection.text_delta", {"text": chunk})
+            text = text[len(chunk):]
+
+    def text_delta(self, value: object) -> None:
+        if value is None:
+            self.flush()
+            return
+        self._text += str(value)
+        if (
+            len(self._text.encode("utf-8")) >= self._MAX_TEXT_BYTES
+            or time.monotonic() - self._last_flush >= self._FLUSH_SECONDS
+        ):
+            self.flush()
+
+    def tool_started(self, tool_call_id: object, name: object, _args: object) -> None:
+        self.flush()
+        self._append("projection.tool_started", {
+            "tool_call_id": self._utf8_prefix(tool_call_id, 128),
+            "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
+            "preview": "",
+        })
+
+    def tool_completed(self, tool_call_id: object, name: object, _args: object, result: object) -> None:
+        self.flush()
+        failed = isinstance(result, Mapping) and bool(result.get("error"))
+        self._append(
+            "projection.tool_failed" if failed else "projection.tool_completed",
+            {
+                "tool_call_id": self._utf8_prefix(tool_call_id, 128),
+                "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
+                "preview": "failed" if failed else "completed",
+            },
+        )
+
+    def tool_progress(
+        self,
+        event_type: object,
+        name: object = "",
+        preview: object = "",
+        _args: object = None,
+        **_kwargs: object,
+    ) -> None:
+        if str(event_type) != "tool.failed":
+            return
+        self.flush()
+        self._append("projection.tool_failed", {
+            "tool_call_id": "",
+            "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
+            "preview": self._preview(preview),
+        })
+
+    def raise_if_failed(self) -> None:
+        if self._failed is not None:
+            raise self._failed
 
 
 class _CoreManagedRootWorker:
@@ -925,11 +1060,16 @@ class _CoreManagedRootWorker:
         conversation_history = [dict(item) for item in history_value if isinstance(item, Mapping)]
         route = self._adapter._resolve_route(payload.get("model"))
         self._approval_session_key = str(context.execution_id)
+        projection_sink = _CoreProjectionSink(self._service, context)
         self._agent = self._adapter._create_agent(
             ephemeral_system_prompt=(None if instructions is None else str(instructions)),
             session_id=session_id,
             gateway_session_key=str(self._bound.thread_key),
             route=route,
+            stream_delta_callback=projection_sink.text_delta,
+            tool_progress_callback=projection_sink.tool_progress,
+            tool_start_callback=projection_sink.tool_started,
+            tool_complete_callback=projection_sink.tool_completed,
         )
         self._agent._core_execution_id = str(context.execution_id)
         self._agent._core_owner_generation = str(context.fence)
@@ -970,6 +1110,8 @@ class _CoreManagedRootWorker:
                 conversation_history=conversation_history,
                 task_id=session_id,
             )
+            projection_sink.flush()
+            projection_sink.raise_if_failed()
             if self._cancelled.is_set():
                 return
             failed = isinstance(result, Mapping) and bool(result.get("failed"))
@@ -1299,6 +1441,24 @@ class APIServerAdapter(BasePlatformAdapter):
             {"error": {"message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key"}},
             status=401,
         )
+
+    @staticmethod
+    def _idempotency_key(request: "web.Request") -> tuple[Optional[str], Optional["web.Response"]]:
+        value = request.headers.get("Idempotency-Key", "").strip()
+        if not value:
+            return None, web.json_response(
+                _openai_error(
+                    "Idempotency-Key is required for managed execution writes",
+                    code="idempotency_key_required",
+                ),
+                status=428,
+            )
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value) is None:
+            return None, web.json_response(
+                _openai_error("Invalid Idempotency-Key", code="invalid_idempotency_key"),
+                status=400,
+            )
+        return value, None
 
     # ------------------------------------------------------------------
     # Session header helpers
@@ -1716,16 +1876,19 @@ class APIServerAdapter(BasePlatformAdapter):
                 "chat_completions_streaming": True,
                 "responses_api": True,
                 "responses_streaming": True,
-                "run_submission": True,
+                "run_submission": False,
                 "run_status": True,
                 "run_events_sse": True,
-                "run_stop": True,
-                "run_approval_response": True,
+                "run_stop": False,
+                "run_approval_response": False,
                 "tool_progress_events": True,
                 "approval_events": True,
                 "session_resources": True,
                 "session_chat": True,
                 "session_chat_streaming": True,
+                "projection_events": True,
+                "managed_write_idempotency_header": "Idempotency-Key",
+                "managed_write_idempotency_required": True,
                 "session_fork": True,
                 "admin_config_rw": False,
                 "jobs_admin": False,
@@ -1743,11 +1906,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 "models": {"method": "GET", "path": "/v1/models"},
                 "chat_completions": {"method": "POST", "path": "/v1/chat/completions"},
                 "responses": {"method": "POST", "path": "/v1/responses"},
-                "runs": {"method": "POST", "path": "/v1/runs"},
-                "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
-                "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events"},
-                "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
-                "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
+                "run_status": {"method": "GET", "path": "/v1/runs/{run_id}", "projection_only": True},
+                "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events", "projection_only": True},
                 "skills": {"method": "GET", "path": "/v1/skills"},
                 "toolsets": {"method": "GET", "path": "/v1/toolsets"},
                 "sessions": {"method": "GET", "path": "/api/sessions"},
@@ -2135,6 +2295,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        idempotency_key, idem_err = self._idempotency_key(request)
+        if idem_err is not None:
+            return idem_err
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
@@ -2159,6 +2322,7 @@ class APIServerAdapter(BasePlatformAdapter):
             session_id=session_id,
             gateway_session_key=gateway_session_key,
             registered_executor_id="api_session_managed_root",
+            logical_operation_id=idempotency_key,
         )
         effective_session_id = result.get("session_id") if isinstance(result, dict) else session_id
         final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
@@ -2180,6 +2344,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        idempotency_key, idem_err = self._idempotency_key(request)
+        if idem_err is not None:
+            return idem_err
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
@@ -2251,6 +2418,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     tool_progress_callback=_tool_progress,
                     gateway_session_key=gateway_session_key,
                     registered_executor_id="api_session_managed_root",
+                    logical_operation_id=idempotency_key,
                 )
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
                 effective_session_id = result.get("session_id", session_id) if isinstance(result, dict) else session_id
@@ -2322,6 +2490,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        idempotency_key, idem_err = self._idempotency_key(request)
+        if idem_err is not None:
+            return idem_err
 
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
@@ -2539,6 +2710,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 gateway_session_key=gateway_session_key,
                 route=route,
                 registered_executor_id="api_chat_completions_managed_root",
+                logical_operation_id=idempotency_key,
             ))
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
@@ -2560,6 +2732,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 gateway_session_key=gateway_session_key,
                 route=route,
                 registered_executor_id="api_chat_completions_managed_root",
+                logical_operation_id=idempotency_key,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -3460,6 +3633,9 @@ class APIServerAdapter(BasePlatformAdapter):
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+        idempotency_key, idem_err = self._idempotency_key(request)
+        if idem_err is not None:
+            return idem_err
 
         # Bound total in-flight agent runs (configurable; #7483).
         limited = self._concurrency_limited_response()
@@ -3628,6 +3804,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 gateway_session_key=gateway_session_key,
                 route=route,
                 registered_executor_id="api_responses_managed_root",
+                logical_operation_id=idempotency_key,
             ))
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
@@ -3663,6 +3840,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 gateway_session_key=gateway_session_key,
                 route=route,
                 registered_executor_id="api_responses_managed_root",
+                logical_operation_id=idempotency_key,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -4295,6 +4473,7 @@ class APIServerAdapter(BasePlatformAdapter):
         gateway_session_key: Optional[str] = None,
         route: Optional[Dict[str, Any]] = None,
         registered_executor_id: str = "api_session_managed_root",
+        logical_operation_id: str | None = None,
     ) -> tuple:
         """
         Create an agent and run a conversation in a thread executor.
@@ -4316,8 +4495,13 @@ class APIServerAdapter(BasePlatformAdapter):
         capabilities = await asyncio.to_thread(self._core_query_client.capabilities)
         if capabilities.adoption_mode is not AdoptionModeV1.CORE_AUTHORITY:
             raise RuntimeError("Core is not the active API execution authority")
+        if not logical_operation_id:
+            raise RuntimeError("managed API execution requires Idempotency-Key")
         thread_key = gateway_session_key or session_id or str(uuid.uuid4())
-        request_id = f"api-{registered_executor_id}-{uuid.uuid4().hex}"
+        operation_digest = hashlib.sha256(
+            f"{registered_executor_id}:{logical_operation_id}".encode("utf-8")
+        ).hexdigest()[:40]
+        request_id = f"api-{registered_executor_id}-{operation_digest}"
         command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
         payload = {
             "input": user_message,
@@ -4347,7 +4531,18 @@ class APIServerAdapter(BasePlatformAdapter):
         )
         self._inflight_agent_runs += 1
         try:
-            receipt = await asyncio.to_thread(self._core_control_client.admit, request)
+            try:
+                receipt = await asyncio.to_thread(self._core_control_client.admit, request)
+            except Exception as original:
+                if getattr(original, "code", None) is not None:
+                    raise
+                try:
+                    receipt = await asyncio.to_thread(
+                        self._core_control_client.get_command_receipt,
+                        command_key,
+                    )
+                except Exception:
+                    raise original
             if agent_ref is not None:
                 agent_ref[0] = _CoreExecutionHandle(
                     self._core_control_client,
@@ -4355,14 +4550,50 @@ class APIServerAdapter(BasePlatformAdapter):
                     receipt,
                 )
             deadline = asyncio.get_running_loop().time() + 600.0
+            next_sequence = 0
+            emitted_text = False
             while True:
+                page = await asyncio.to_thread(
+                    self._core_query_client.read_events,
+                    ExecutionEventQueryV1(
+                        execution_id=receipt.execution_id,
+                        cursor=None,
+                        limit=100,
+                        since_sequence=next_sequence,
+                    ),
+                )
+                for event in page.events:
+                    data = event.public_data
+                    if event.kind is PublicEventKindV1.PROJECTION_TEXT_DELTA:
+                        delta = str(data.get("text") or "")
+                        if stream_delta_callback is not None and delta:
+                            stream_delta_callback(delta)
+                            emitted_text = True
+                    elif event.kind is PublicEventKindV1.PROJECTION_TOOL_STARTED:
+                        if tool_start_callback is not None:
+                            tool_start_callback(
+                                str(data.get("tool_call_id") or event.event_id),
+                                str(data.get("tool_name") or ""),
+                                {},
+                            )
+                    elif event.kind in {
+                        PublicEventKindV1.PROJECTION_TOOL_COMPLETED,
+                        PublicEventKindV1.PROJECTION_TOOL_FAILED,
+                    } and tool_complete_callback is not None:
+                        tool_complete_callback(
+                            str(data.get("tool_call_id") or event.event_id),
+                            str(data.get("tool_name") or ""),
+                            {},
+                            str(data.get("preview") or ""),
+                        )
+                next_sequence = page.read_watermark
                 snapshot = await asyncio.to_thread(
                     self._core_query_client.get_execution,
                     receipt.execution_id,
                 )
                 if snapshot.terminal_state is not None:
                     summary = snapshot.summary or snapshot.terminal_state.value
-                    if stream_delta_callback is not None and summary:
+                    if stream_delta_callback is not None and summary and not emitted_text:
                         stream_delta_callback(summary)
                     failed = snapshot.terminal_state.value != "COMPLETED"
                     return {
@@ -4542,11 +4773,15 @@ class APIServerAdapter(BasePlatformAdapter):
         if self._core_query_client is None:
             return self._core_unavailable_response()
         try:
-            query = self._exact_query(request, frozenset(("cursor", "limit")))
+            query = self._exact_query(request, frozenset(("cursor", "since_sequence", "limit")))
             dto = ExecutionEventQueryV1(
                 execution_id=request.match_info["execution_id"],
                 cursor=query.get("cursor"),
                 limit=int(query.get("limit", "50")),
+                since_sequence=(
+                    None if query.get("since_sequence") is None
+                    else int(query["since_sequence"])
+                ),
             )
             return self._core_json_response(await asyncio.to_thread(self._core_query_client.read_events, dto))
         except Exception as exc:

@@ -645,6 +645,63 @@ class CoreExecutionRepository:
             return None
         return max(0, int(row["next_event_sequence"]) - 1)
 
+    def execution_state_revision(self, execution_id: ExecutionId) -> int | None:
+        """Return lifecycle CAS revision, excluding non-important projection events."""
+
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        row = self._db.core_get_execution(str(execution_id))
+        return None if row is None else int(row["state_revision"])
+
+    def append_projection_event(
+        self,
+        execution_id: ExecutionId,
+        fence: ExecutionFence,
+        *,
+        event_id: str,
+        event_kind: str,
+        public_data: dict[str, Any],
+        max_events: int = 2048,
+        max_bytes: int = 1_048_576,
+    ) -> str:
+        """Append a bounded, attempt-fenced UI event without changing lifecycle state."""
+
+        allowed = {
+            "projection.text_delta",
+            "projection.tool_started",
+            "projection.tool_completed",
+            "projection.tool_failed",
+        }
+        if type(execution_id) is not ExecutionId or type(fence) is not ExecutionFence:
+            raise TypeError("execution_id and fence must be exact Core identities")
+        if event_kind not in allowed:
+            raise ValueError("unsupported projection event kind")
+        payload_json = _json_text(public_data)
+        if len(payload_json.encode("utf-8")) > 8192:
+            raise ValueError("projection payload exceeds per-event bound")
+        now = time.time()
+        result = self._db.core_append_projection_event(
+            str(execution_id),
+            execution_attempt_id=str(fence.execution_attempt_id),
+            event={
+                "event_id": event_id,
+                "event_kind": event_kind,
+                "payload_json": payload_json,
+                "payload_fingerprint": sha256_bytes(payload_json.encode("utf-8")),
+                "created_at": now,
+            },
+            max_events=max_events,
+            max_bytes=max_bytes,
+        )
+        status = str(result["status"])
+        if status == "not_found":
+            raise RepositoryNotFound(str(execution_id))
+        if status == "stale_attempt":
+            raise StaleAttemptFence("projection event attempt is stale")
+        if status == "conflict":
+            raise RepositoryConflict("projection event identity conflicts with durable truth")
+        return status
+
     def read_projection_page(
         self,
         execution_id: ExecutionId,

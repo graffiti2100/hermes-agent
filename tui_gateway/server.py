@@ -4828,6 +4828,8 @@ def _init_session(
             "transport": current_transport() or _stdio_transport,
         }
     db = session_db if session_db is not None else _get_db()
+    if db is not None and agent.__class__.__name__ == "CoreManagedSurfaceAgent":
+        agent._operation_store = db
     if db is not None:
         row = db.get_session(key)
         if row and row.get("cwd"):

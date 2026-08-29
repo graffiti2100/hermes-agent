@@ -133,6 +133,7 @@ class CoreAuthorityState:
                 FeatureV1.COMPRESSION,
                 FeatureV1.CURSOR,
                 FeatureV1.LEGACY_DRAIN_PROJECTION,
+                FeatureV1.PROJECTION_EVENTS,
             ),
         )
 
@@ -784,6 +785,7 @@ class CoreQueryBindingV1:
         try:
             page = self.__reader.query_since(
                 ExecutionId(query.execution_id),
+                since_sequence=query.since_sequence,
                 cursor=query.cursor,
                 limit=query.limit,
             )
@@ -814,12 +816,18 @@ class CoreQueryBindingV1:
             "queued": (PublicEventKindV1.EXECUTION_QUEUED, {}),
             "starting": (PublicEventKindV1.EXECUTION_RUNNING, {}),
             "running": (PublicEventKindV1.EXECUTION_RUNNING, {}),
+            "projection.text_delta": (PublicEventKindV1.PROJECTION_TEXT_DELTA, None),
+            "projection.tool_started": (PublicEventKindV1.PROJECTION_TOOL_STARTED, None),
+            "projection.tool_completed": (PublicEventKindV1.PROJECTION_TOOL_COMPLETED, None),
+            "projection.tool_failed": (PublicEventKindV1.PROJECTION_TOOL_FAILED, None),
+            "projection.truncated": (PublicEventKindV1.PROJECTION_TRUNCATED, None),
         }
         for event in page.events:
             mapped = simple_kinds.get(event.kind)
             if mapped is None:
                 continue
-            kind, data = mapped
+            kind, default_data = mapped
+            data = event.public_data if default_data is None else default_data
             public_events.append(
                 PublicExecutionEventV1(
                     event_id=event.event_id,

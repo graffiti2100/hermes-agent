@@ -385,6 +385,7 @@ class CLIAgentSetupMixin:
                 session_id=self.session_id,
                 platform="cli",
                 stream_delta_callback=self._stream_delta if self.streaming_enabled else None,
+                session_db=self._session_db,
             )
             # Store reference for atexit memory provider shutdown.
             # NOTE: this MUST write to the ``cli`` module's global, not a

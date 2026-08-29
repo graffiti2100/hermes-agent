@@ -721,13 +721,18 @@ class CoreExecutionService:
             row = self._command_row_on_control(command_key)
             if row is None:
                 raise ServiceControlFailed("admission command receipt was not persisted")
+            state_revision = self._repository.execution_state_revision(
+                envelope.execution_id
+            )
+            if state_revision is None:
+                raise ServiceControlFailed("admitted execution state revision is unavailable")
             return self._persist_public_result_on_control(
                 DurableControlResult(
                     command_key=command_key,
                     request_fingerprint=request_fingerprint,
                     command_kind=CommandKind.ADMIT,
                     execution_id=envelope.execution_id,
-                    execution_revision=projection.latest_event_sequence,
+                    execution_revision=state_revision,
                     adoption_generation=adoption_generation,
                     accepted_at=float(row["created_at"]),
                     terminal_state=projection.terminal_state,
@@ -958,6 +963,28 @@ class CoreExecutionService:
             lambda: self._repository.apply_observation(observation), internal=True
         )
 
+    def append_projection_event(
+        self,
+        execution_id: ExecutionId,
+        fence: ExecutionFence,
+        *,
+        event_id: str,
+        event_kind: str,
+        public_data: dict[str, object],
+    ) -> str:
+        """Persist a bounded worker projection on the serialized control owner."""
+
+        return self._call(
+            lambda: self._repository.append_projection_event(
+                execution_id,
+                fence,
+                event_id=event_id,
+                event_kind=event_kind,
+                public_data=public_data,
+            ),
+            internal=True,
+        )
+
     def request_cancel(
         self,
         execution_id: ExecutionId,
@@ -1015,12 +1042,12 @@ class CoreExecutionService:
             )
             if existing is not None:
                 return existing
-            before = self._repository.query(execution_id)
-            if before is None:
+            before_revision = self._repository.execution_state_revision(execution_id)
+            if before_revision is None:
                 raise RepositoryConflict(f"execution not found: {execution_id}")
             if (
                 expected_execution_revision is not None
-                and before.latest_event_sequence != expected_execution_revision
+                and before_revision != expected_execution_revision
             ):
                 raise RepositoryConflict("execution revision conflicts with durable truth")
             projection = self._cancel_on_control(
@@ -1032,13 +1059,16 @@ class CoreExecutionService:
             row = self._command_row_on_control(command_key)
             if row is None:
                 raise ServiceControlFailed("cancel command receipt was not persisted")
+            state_revision = self._repository.execution_state_revision(execution_id)
+            if state_revision is None:
+                raise ServiceControlFailed("cancelled execution state revision is unavailable")
             return self._persist_public_result_on_control(
                 DurableControlResult(
                     command_key=command_key,
                     request_fingerprint=request_fingerprint,
                     command_kind=CommandKind.REQUEST_CANCEL,
                     execution_id=execution_id,
-                    execution_revision=projection.latest_event_sequence,
+                    execution_revision=state_revision,
                     adoption_generation=adoption_generation,
                     accepted_at=float(row["created_at"]),
                     terminal_state=projection.terminal_state,

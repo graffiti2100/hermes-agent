@@ -15,6 +15,7 @@ Key design decisions:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import random
@@ -23,6 +24,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from agent.memory_manager import sanitize_context
@@ -772,6 +774,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     archived INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id)
 );
+
+CREATE TABLE IF NOT EXISTS surface_pending_operations (
+    logical_operation_id TEXT PRIMARY KEY,
+    ingress TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','completed')),
+    execution_id TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_surface_pending_operation
+ON surface_pending_operations(ingress, session_id) WHERE state='pending';
 
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2642,6 +2657,65 @@ class SessionDB(TerminalSettlementMixin):
                     time.time(),
                 ),
             )
+        self._execute_write(_do)
+
+    def reserve_surface_operation(
+        self, *, ingress: str, session_id: str, request_fingerprint: str
+    ) -> str:
+        """Persist a retryable logical turn identity before Core admission."""
+
+        if not ingress or not session_id or not re.fullmatch(r"[0-9a-f]{64}", request_fingerprint):
+            raise ValueError("invalid surface operation identity")
+        now = time.time()
+
+        def _do(conn):
+            existing = conn.execute(
+                "SELECT * FROM surface_pending_operations "
+                "WHERE ingress=? AND session_id=? AND state='pending'",
+                (ingress, session_id),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_fingerprint"] != request_fingerprint:
+                    raise RuntimeError(
+                        "a different surface operation is still pending receipt recovery"
+                    )
+                return str(existing["logical_operation_id"])
+            operation_id = f"op-{uuid.uuid4().hex}"
+            conn.execute(
+                "INSERT INTO surface_pending_operations "
+                "(logical_operation_id,ingress,session_id,request_fingerprint,state,"
+                "execution_id,created_at,updated_at) VALUES (?,?,?,?,'pending',NULL,?,?)",
+                (operation_id, ingress, session_id, request_fingerprint, now, now),
+            )
+            return operation_id
+
+        return str(self._execute_write(_do))
+
+    def get_pending_surface_operation(
+        self, *, ingress: str, session_id: str
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM surface_pending_operations "
+                "WHERE ingress=? AND session_id=? AND state='pending'",
+                (ingress, session_id),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def complete_surface_operation(
+        self, logical_operation_id: str, *, execution_id: str
+    ) -> None:
+        if not logical_operation_id or not execution_id:
+            raise ValueError("operation and execution identities are required")
+        now = time.time()
+
+        def _do(conn):
+            conn.execute(
+                "UPDATE surface_pending_operations SET state='completed',execution_id=?,"
+                "updated_at=? WHERE logical_operation_id=? AND state='pending'",
+                (execution_id, now, logical_operation_id),
+            )
+
         self._execute_write(_do)
 
     def create_session(self, session_id: str, source: str, **kwargs) -> str:
@@ -6720,11 +6794,12 @@ class SessionDB(TerminalSettlementMixin):
                     (execution_id, read_watermark),
                 ).fetchone()
                 events = self._conn.execute(
-                    "SELECT * FROM core_execution_events "
+                    "SELECT event.*, ? AS state_revision FROM core_execution_events AS event "
                     "WHERE execution_id=? AND sequence>? AND sequence<=? "
-                    f"AND important=1 AND event_kind IN ({placeholders}) "
+                    f"AND event_kind IN ({placeholders}) "
                     "ORDER BY sequence LIMIT ?",
                     (
+                        int(execution["state_revision"]),
                         execution_id,
                         after_sequence,
                         read_watermark,
@@ -6869,6 +6944,106 @@ class SessionDB(TerminalSettlementMixin):
                 (execution["execution_id"],),
             ).fetchone()
             return {"status": "inserted", "row": dict(row)}
+
+        return self._execute_write(_do)
+
+    def core_append_projection_event(
+        self,
+        execution_id: str,
+        *,
+        execution_attempt_id: str,
+        event: Dict[str, Any],
+        max_events: int,
+        max_bytes: int,
+    ) -> Dict[str, Any]:
+        """Append bounded non-authoritative UI projection without revising state."""
+
+        def _do(conn):
+            persisted_event = event
+            existing = conn.execute(
+                "SELECT payload_fingerprint FROM core_execution_events WHERE event_id=?",
+                (persisted_event["event_id"],),
+            ).fetchone()
+            if existing is not None:
+                exact = existing["payload_fingerprint"] == persisted_event["payload_fingerprint"]
+                return {"status": "duplicate" if exact else "conflict"}
+            current = conn.execute(
+                "SELECT next_event_sequence,current_attempt_id,terminal_state "
+                "FROM core_executions WHERE execution_id=?",
+                (execution_id,),
+            ).fetchone()
+            if current is None:
+                return {"status": "not_found"}
+            attempt = conn.execute(
+                "SELECT active FROM core_execution_attempts "
+                "WHERE execution_id=? AND execution_attempt_id=?",
+                (execution_id, execution_attempt_id),
+            ).fetchone()
+            if (
+                current["terminal_state"] is not None
+                or current["current_attempt_id"] != execution_attempt_id
+                or attempt is None
+                or int(attempt["active"]) != 1
+            ):
+                return {"status": "stale_attempt"}
+            usage = conn.execute(
+                "SELECT COUNT(*) AS event_count, "
+                "COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))),0) AS byte_count "
+                "FROM core_execution_events WHERE execution_id=? "
+                "AND event_kind LIKE 'projection.%'",
+                (execution_id,),
+            ).fetchone()
+            payload_bytes = len(persisted_event["payload_json"].encode("utf-8"))
+            exhausted = (
+                int(usage["event_count"]) >= max_events
+                or int(usage["byte_count"]) + payload_bytes > max_bytes
+            )
+            if exhausted:
+                truncated_id = f"projection:{execution_id}:truncated"
+                if conn.execute(
+                    "SELECT 1 FROM core_execution_events WHERE event_id=?",
+                    (truncated_id,),
+                ).fetchone() is not None:
+                    return {"status": "exhausted"}
+                persisted_event = {
+                    **persisted_event,
+                    "event_id": truncated_id,
+                    "event_kind": "projection.truncated",
+                    "payload_json": '{"reason":"execution_projection_limit"}',
+                    "payload_fingerprint": hashlib.sha256(
+                        b'{"reason":"execution_projection_limit"}'
+                    ).hexdigest(),
+                }
+            sequence = int(current["next_event_sequence"])
+            changed = conn.execute(
+                "UPDATE core_executions SET next_event_sequence=? "
+                "WHERE execution_id=? AND next_event_sequence=? "
+                "AND current_attempt_id=? AND terminal_state IS NULL",
+                (sequence + 1, execution_id, sequence, execution_attempt_id),
+            ).rowcount
+            if changed != 1:
+                return {"status": "stale_attempt"}
+            conn.execute(
+                "INSERT INTO core_execution_events "
+                "(execution_id,sequence,event_id,event_kind,execution_attempt_id,"
+                "payload_json,payload_fingerprint,important,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    execution_id,
+                    sequence,
+                    persisted_event["event_id"],
+                    persisted_event["event_kind"],
+                    execution_attempt_id,
+                    persisted_event["payload_json"],
+                    persisted_event["payload_fingerprint"],
+                    0,
+                    persisted_event["created_at"],
+                ),
+            )
+            return {
+                "status": "truncated" if exhausted else "applied",
+                "sequence": sequence,
+            }
 
         return self._execute_write(_do)
 

@@ -240,6 +240,117 @@ def test_admission_is_idempotent_and_conflicting_payload_fails_closed(repository
         )
 
 
+def test_nonimportant_projection_event_is_visible_without_state_revision_change(repository):
+    envelope = _envelope()
+    repository.admit(envelope, _command(CommandKind.ADMIT))
+    before_row = repository._db.core_get_execution(str(envelope.execution_id))
+    assert before_row is not None
+    sequence = int(before_row["next_event_sequence"])
+
+    with repository._db._lock:
+        repository._db._conn.execute(
+            "INSERT INTO core_execution_events "
+            "(execution_id,sequence,event_id,event_kind,execution_attempt_id,"
+            "payload_json,payload_fingerprint,important,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                str(envelope.execution_id),
+                sequence,
+                "projection:characterization:1",
+                "projection.text_delta",
+                str(envelope.execution_fence.execution_attempt_id),
+                '{"text":"delta"}',
+                "e" * 64,
+                0,
+                1.0,
+            ),
+        )
+        repository._db._conn.execute(
+            "UPDATE core_executions SET next_event_sequence=? WHERE execution_id=?",
+            (sequence + 1, str(envelope.execution_id)),
+        )
+        repository._db._conn.commit()
+
+    after_row = repository._db.core_get_execution(str(envelope.execution_id))
+    projection = repository.query(envelope.execution_id)
+    page = repository.read_projection_page(
+        envelope.execution_id,
+        after_sequence=0,
+        event_kinds=("projection.text_delta",),
+        limit=10,
+    )
+
+    assert after_row is not None
+    assert projection is not None
+    assert page is not None
+    assert after_row["state_revision"] == before_row["state_revision"]
+    assert projection.latest_event_sequence == sequence
+    assert page.read_watermark == sequence
+    assert len(page.events) == 1
+    assert page.events[0]["event_kind"] == "projection.text_delta"
+    assert page.events[0]["state_revision"] == before_row["state_revision"]
+
+
+def test_projection_append_is_attempt_fenced_bounded_and_truncates_once(repository):
+    envelope = _envelope()
+    repository.admit(envelope, _command(CommandKind.ADMIT))
+    repository.allocate_attempt(
+        envelope.execution_id,
+        envelope.execution_fence,
+        lane="agent_io",
+        worker_id="worker-1",
+    )
+    before = repository._db.core_get_execution(str(envelope.execution_id))
+    assert before is not None
+
+    assert repository.append_projection_event(
+        envelope.execution_id,
+        envelope.execution_fence,
+        event_id="projection:test:1",
+        event_kind="projection.text_delta",
+        public_data={"text": "first"},
+        max_events=1,
+        max_bytes=1024,
+    ) == "applied"
+    assert repository.append_projection_event(
+        envelope.execution_id,
+        envelope.execution_fence,
+        event_id="projection:test:2",
+        event_kind="projection.text_delta",
+        public_data={"text": "second"},
+        max_events=1,
+        max_bytes=1024,
+    ) == "truncated"
+    assert repository.append_projection_event(
+        envelope.execution_id,
+        envelope.execution_fence,
+        event_id="projection:test:3",
+        event_kind="projection.text_delta",
+        public_data={"text": "third"},
+        max_events=1,
+        max_bytes=1024,
+    ) == "exhausted"
+
+    after = repository._db.core_get_execution(str(envelope.execution_id))
+    assert after is not None
+    assert after["state_revision"] == before["state_revision"]
+    events = repository.events(envelope.execution_id)
+    projection_events = [row for row in events if row["event_kind"].startswith("projection.")]
+    assert [row["event_kind"] for row in projection_events] == [
+        "projection.text_delta",
+        "projection.truncated",
+    ]
+
+    with pytest.raises(StaleAttemptFence):
+        repository.append_projection_event(
+            envelope.execution_id,
+            _fence("stale-attempt"),
+            event_id="projection:test:stale",
+            event_kind="projection.text_delta",
+            public_data={"text": "stale"},
+        )
+
+
 def test_concurrent_duplicate_admission_creates_one_execution_and_event(repository):
     envelope = _envelope()
     command = _command(CommandKind.ADMIT)
