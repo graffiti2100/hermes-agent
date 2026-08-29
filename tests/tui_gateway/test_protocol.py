@@ -1183,7 +1183,8 @@ def test_make_agent_accepts_list_system_prompt(server, monkeypatch):
             captured.update(kwargs)
             self.model = kwargs.get("model", "")
 
-    monkeypatch.setitem(sys.modules, "run_agent", types.SimpleNamespace(AIAgent=_Agent))
+    monkeypatch.setattr("agent.core_client_public.CoreManagedSurfaceAgent", _Agent)
+    monkeypatch.setenv("API_SERVER_KEY", "test-core-key")
     monkeypatch.setitem(
         sys.modules,
         "hermes_cli.runtime_provider",

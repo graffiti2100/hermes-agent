@@ -64,16 +64,20 @@ from gateway.platforms.base import (
 )
 from agent.redact import redact_sensitive_text
 from agent.core_client_public import (
+    CONTRACT_VERSION,
     AdmitRequestV1,
     AdoptionModeV1,
     ApprovalQueryV1,
+    CancelReasonCodeV1,
     CancelRequestV1,
     CommandKeyV1,
+    ControlHeaderV1,
     CompressionQueryV1,
     CoreClientErrorV1,
     CoreControlClientV1,
     CoreQueryClientV1,
     ExecutionEventQueryV1,
+    ExecutionClassV1,
     RespondApprovalRequestV1,
     ThreadExecutionQueryV1,
     canonical_json_bytes,
@@ -844,6 +848,33 @@ except Exception:  # pragma: no cover - scanner is optional hardening
     _scan_cron_prompt = None
 
 
+class _CoreExecutionHandle:
+    """Agent-shaped cancellation seam backed only by a typed Core command."""
+
+    def __init__(self, client: CoreControlClientV1, capabilities: object, receipt: object) -> None:
+        self._client = client
+        self._capabilities = capabilities
+        self._receipt = receipt
+
+    def interrupt(self, reason: str = "client disconnected") -> bool:
+        request_id = f"api-cancel-{self._receipt.execution_id}-{uuid.uuid4().hex}"
+        self._client.cancel(CancelRequestV1(
+            header=ControlHeaderV1(
+                contract_version=CONTRACT_VERSION,
+                contract_digest=self._capabilities.contract_digest,
+                runtime_domain_id=self._capabilities.runtime_domain_id,
+                expected_adoption_generation=self._capabilities.adoption_generation,
+                expected_registry_digest=self._capabilities.registry_digest,
+                command_key=CommandKeyV1(self._capabilities.runtime_domain_id, request_id),
+            ),
+            execution_id=self._receipt.execution_id,
+            reason_code=CancelReasonCodeV1.USER_REQUESTED,
+            reason_detail=str(reason)[:512],
+            expected_execution_revision=self._receipt.execution_revision,
+        ))
+        return True
+
+
 class _CoreManagedRootWorker:
     """Run one API-managed root under Core's bounded worker lane."""
 
@@ -882,12 +913,12 @@ class _CoreManagedRootWorker:
             unregister_gateway_notify,
         )
 
-        payload = self._bound.input
-        if not isinstance(payload, Mapping):
-            raise ValueError("api_server_managed_root input must be an object")
+        from agent.core_surface_runtime import validate_surface_input
+
+        payload = validate_surface_input(self._bound.registered_executor_id, self._bound.input)
         user_message = self._user_message(payload.get("input"))
         if not user_message:
-            raise ValueError("api_server_managed_root input has no user message")
+            raise ValueError("managed surface input has no user message")
         session_id = str(payload.get("session_id") or context.execution_id)
         instructions = payload.get("instructions")
         history_value = payload.get("conversation_history") or ()
@@ -900,6 +931,8 @@ class _CoreManagedRootWorker:
             gateway_session_key=str(self._bound.thread_key),
             route=route,
         )
+        self._agent._core_execution_id = str(context.execution_id)
+        self._agent._core_owner_generation = str(context.fence)
 
         def approval_notify(approval_data: Dict[str, Any]) -> None:
             from gateway.run import _redact_approval_command
@@ -2125,6 +2158,7 @@ class APIServerAdapter(BasePlatformAdapter):
             ephemeral_system_prompt=system_prompt,
             session_id=session_id,
             gateway_session_key=gateway_session_key,
+            registered_executor_id="api_session_managed_root",
         )
         effective_session_id = result.get("session_id") if isinstance(result, dict) else session_id
         final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
@@ -2216,6 +2250,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress,
                     gateway_session_key=gateway_session_key,
+                    registered_executor_id="api_session_managed_root",
                 )
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
                 effective_session_id = result.get("session_id", session_id) if isinstance(result, dict) else session_id
@@ -2503,6 +2538,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent_ref=agent_ref,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                registered_executor_id="api_chat_completions_managed_root",
             ))
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
@@ -2523,6 +2559,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                registered_executor_id="api_chat_completions_managed_root",
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -3590,6 +3627,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent_ref=agent_ref,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                registered_executor_id="api_responses_managed_root",
             ))
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
@@ -3624,6 +3662,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                registered_executor_id="api_responses_managed_root",
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -4255,6 +4294,7 @@ class APIServerAdapter(BasePlatformAdapter):
         agent_ref: Optional[list] = None,
         gateway_session_key: Optional[str] = None,
         route: Optional[Dict[str, Any]] = None,
+        registered_executor_id: str = "api_session_managed_root",
     ) -> tuple:
         """
         Create an agent and run a conversation in a thread executor.
@@ -4271,53 +4311,71 @@ class APIServerAdapter(BasePlatformAdapter):
         callers (e.g. the SSE writer) to call ``agent.interrupt()`` from
         another thread to stop in-progress LLM calls.
         """
-        loop = asyncio.get_running_loop()
-
-        def _run():
-            from gateway.session_context import clear_session_vars
-
-            tokens = self._bind_api_server_session(
-                chat_id=session_id or "",
-                session_key=gateway_session_key or session_id or "",
-                session_id=session_id or "",
-            )
-            try:
-                agent = self._create_agent(
-                    ephemeral_system_prompt=ephemeral_system_prompt,
-                    session_id=session_id,
-                    stream_delta_callback=stream_delta_callback,
-                    tool_progress_callback=tool_progress_callback,
-                    tool_start_callback=tool_start_callback,
-                    tool_complete_callback=tool_complete_callback,
-                    gateway_session_key=gateway_session_key,
-                    route=route,
-                )
-                if agent_ref is not None:
-                    agent_ref[0] = agent
-                effective_task_id = session_id or str(uuid.uuid4())
-                result = agent.run_conversation(
-                    user_message=user_message,
-                    conversation_history=conversation_history,
-                    task_id=effective_task_id,
-                )
-                usage = {
-                    "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
-                    "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
-                    "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
-                }
-                # Include the effective session ID in the result so callers
-                # (e.g. X-Hermes-Session-Id header) can track compression-
-                # triggered session rotations. (#16938)
-                _eff_sid = getattr(agent, "session_id", session_id)
-                if isinstance(_eff_sid, str) and _eff_sid:
-                    result["session_id"] = _eff_sid
-                return result, usage
-            finally:
-                clear_session_vars(tokens)
-
+        if self._core_query_client is None or self._core_control_client is None:
+            raise RuntimeError("Core managed API transport is unavailable")
+        capabilities = await asyncio.to_thread(self._core_query_client.capabilities)
+        if capabilities.adoption_mode is not AdoptionModeV1.CORE_AUTHORITY:
+            raise RuntimeError("Core is not the active API execution authority")
+        thread_key = gateway_session_key or session_id or str(uuid.uuid4())
+        request_id = f"api-{registered_executor_id}-{uuid.uuid4().hex}"
+        command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
+        payload = {
+            "input": user_message,
+            "conversation_history": conversation_history,
+            "instructions": ephemeral_system_prompt,
+            "session_id": session_id or thread_key,
+            "model": None if route is None else route.get("model"),
+            "metadata": {"source": registered_executor_id},
+        }
+        payload = {key: value for key, value in payload.items() if value is not None}
+        request = AdmitRequestV1(
+            header=ControlHeaderV1(
+                contract_version=CONTRACT_VERSION,
+                contract_digest=capabilities.contract_digest,
+                runtime_domain_id=capabilities.runtime_domain_id,
+                expected_adoption_generation=capabilities.adoption_generation,
+                expected_registry_digest=capabilities.registry_digest,
+                command_key=command_key,
+            ),
+            execution_class=ExecutionClassV1.MANAGED_ROOT,
+            thread_key=thread_key,
+            parent_execution_id=None,
+            child_invocation_id=None,
+            registered_executor_id=registered_executor_id,
+            input=payload,
+            payload_fingerprint=canonical_sha256(payload),
+        )
         self._inflight_agent_runs += 1
         try:
-            return await loop.run_in_executor(None, _run)
+            receipt = await asyncio.to_thread(self._core_control_client.admit, request)
+            if agent_ref is not None:
+                agent_ref[0] = _CoreExecutionHandle(
+                    self._core_control_client,
+                    capabilities,
+                    receipt,
+                )
+            deadline = asyncio.get_running_loop().time() + 600.0
+            while True:
+                snapshot = await asyncio.to_thread(
+                    self._core_query_client.get_execution,
+                    receipt.execution_id,
+                )
+                if snapshot.terminal_state is not None:
+                    summary = snapshot.summary or snapshot.terminal_state.value
+                    if stream_delta_callback is not None and summary:
+                        stream_delta_callback(summary)
+                    failed = snapshot.terminal_state.value != "COMPLETED"
+                    return {
+                        "final_response": summary,
+                        "completed": not failed,
+                        "failed": failed,
+                        "error": summary if failed else None,
+                        "session_id": session_id or thread_key,
+                        "core_execution_id": receipt.execution_id,
+                    }, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError("Core managed API execution did not terminalize in time")
+                await asyncio.sleep(0.05)
         finally:
             self._inflight_agent_runs -= 1
 
@@ -4643,11 +4701,17 @@ class APIServerAdapter(BasePlatformAdapter):
     def _core_authority_legacy_control_response(self) -> "web.Response":
         return web.json_response(
             _openai_error(
-                "Core authority requires the stable /v1/core command receipt API",
-                code="core_authority_requires_v1_command",
+                "Legacy /v1/runs mutation is permanently disabled; use /v1/core commands",
+                code="legacy_run_control_disabled",
             ),
-            status=409,
+            status=410,
         )
+
+    async def _handle_disabled_legacy_run_control(self, request: "web.Request") -> "web.Response":
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+        return self._core_authority_legacy_control_response()
 
     def _set_run_status(self, run_id: str, status: str, **fields: Any) -> Dict[str, Any]:
         """Update pollable run status without exposing private agent objects."""
@@ -5448,12 +5512,12 @@ class APIServerAdapter(BasePlatformAdapter):
             if _CRON_AVAILABLE:
                 self._app.router.add_post("/api/cron/fire", self._handle_cron_fire)
             # Structured event streaming
-            self._app.router.add_post("/v1/runs", self._handle_runs)
+            self._app.router.add_post("/v1/runs", self._handle_disabled_legacy_run_control)
             self._app.router.add_get("/v1/runs", self._handle_list_runs)
             self._app.router.add_get("/v1/runs/{run_id}", self._handle_get_run)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
-            self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
-            self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
+            self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_disabled_legacy_run_control)
+            self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_disabled_legacy_run_control)
             self._register_core_routes(self._app)
             # Store the adapter after native routes are registered. Local Hermes-Relay
             # bootstrap shims use this key as a feature-detection hook; registering

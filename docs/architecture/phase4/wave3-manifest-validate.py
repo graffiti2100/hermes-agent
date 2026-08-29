@@ -158,15 +158,6 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
     if digest != manifest.get("registry_digest") or digest != EXPECTED_DIGEST:
         errors.append(f"registry digest mismatch: {digest}")
 
-    expected_calls = {
-        str(row["source_ref"]).split("`", 1)[0]
-        for row in direct_rows
-        if row["creator_id"] not in M1_FACTORY_ROWS
-        and row["creator_id"] not in M2_FACTORY_ROWS
-        and row["creator_id"] not in M3_FACTORY_ROWS
-        and row["creator_id"] not in M7_FACTORY_ROWS
-        and row["creator_id"] not in M8_FACTORY_ROWS
-    }
     (
         actual_calls,
         actual_factory_calls,
@@ -187,10 +178,22 @@ def validate(root: Path, manifest_path: Path) -> list[str]:
             "registered factories must own exactly three direct AIAgent constructions"
         )
     actual_calls -= factory_implementation_calls
-    if actual_calls != expected_calls:
-        missing = sorted(expected_calls - actual_calls)
-        unknown = sorted(actual_calls - expected_calls)
-        errors.append(f"constructor registry mismatch; missing={missing}; unknown={unknown}")
+    centralized_sources = {call.split(":", 1)[0] for call in actual_calls}
+    if centralized_sources != {"gateway/platforms/api_server.py"} or len(actual_calls) != 1:
+        errors.append(
+            "production route closure must leave one centralized managed-root "
+            f"constructor; actual={sorted(actual_calls)}"
+        )
+
+    reviewed_surface_clients = {
+        "CR-01": ("acp_adapter/session.py", "acp_managed_root"),
+        "CR-10": ("hermes_cli/cli_agent_setup_mixin.py", "cli_managed_root"),
+        "CR-18": ("tui_gateway/server.py", "tui_foreground_managed_root"),
+    }
+    for creator_id, (relative, executor_id) in reviewed_surface_clients.items():
+        source = (root / relative).read_text(encoding="utf-8")
+        if "CoreManagedSurfaceAgent(" not in source or executor_id not in source:
+            errors.append(f"{creator_id}: reviewed Core surface client is missing")
 
     expected_factory_calls = sorted([*M1_FACTORY_ROWS.values(), SEAM_FACTORY])
     if sorted(actual_factory_calls) != expected_factory_calls:

@@ -16,6 +16,43 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _managed_child_test_boundary(monkeypatch):
+    """Keep unit children lightweight while preserving the durable-ID gate."""
+    from agent.core_runtime.delegation import ManagedChildPolicyError
+
+    def create_test_child(
+        *,
+        parent_agent,
+        agent_factory,
+        owner_session_id,
+        owner_session_generation,
+        child_invocation_id,
+        ledger_db,
+        parent_execution_id=None,
+        **kwargs,
+    ):
+        parent_execution_id = getattr(parent_agent, "_core_execution_id", None)
+        if parent_execution_id is None:
+            raise ManagedChildPolicyError(
+                "managed child requires a durable parent execution identity"
+            )
+        child = agent_factory(**kwargs)
+        child._core_execution_id = f"child-of-{parent_execution_id}"
+        child._core_owner_generation = getattr(
+            parent_agent, "_core_owner_generation", "test-child-generation"
+        )
+        child.core_terminal_reference = None
+        return child
+
+    monkeypatch.setattr(
+        "agent.core_runtime.delegation.create_managed_child_agent",
+        create_test_child,
+    )
+
 from tools.delegate_tool import (
     DELEGATE_BLOCKED_TOOLS,
     DELEGATE_TASK_SCHEMA,
@@ -44,11 +81,12 @@ def _make_mock_parent(depth=0):
     parent.provider = "openrouter"
     parent.api_mode = "chat_completions"
     parent.model = "anthropic/claude-sonnet-4"
-    # This helper models the existing unmanaged TUI/Desktop foreground parent.
-    # Other platform-policy tests override it explicitly.
+    # Production parents carry a durable Core identity before delegation.
+    # Policy tests that exercise fail-closed behavior clear it explicitly.
     parent.platform = "tui"
-    parent._core_execution_id = None
-    parent._core_owner_generation = None
+    parent.session_id = "test-parent-session"
+    parent._core_execution_id = "test-parent-execution"
+    parent._core_owner_generation = "test-parent-generation"
     parent.providers_allowed = None
     parent.providers_ignored = None
     parent.providers_order = None
@@ -204,34 +242,29 @@ class TestStripBlockedTools(unittest.TestCase):
 
 
 class TestDelegateTask(unittest.TestCase):
-    def test_tui_parent_without_core_execution_runs_direct_compat_child(self):
-        """The existing raw TUI/Desktop foreground parent can still delegate."""
+    def test_tui_parent_without_core_execution_fails_closed(self):
+        """Desktop/TUI cannot bypass managed-child durable lineage."""
+        from agent.core_runtime.delegation import ManagedChildPolicyError
+
         parent = _make_mock_parent(depth=0)
         parent.platform = "tui"
         parent.session_id = "tui-parent-session"
         parent._core_execution_id = None
 
-        with patch("run_agent.AIAgent") as MockAgent:
-            child = MagicMock()
-            child.run_conversation.return_value = {
-                "final_response": "compat child completed",
-                "completed": True,
-                "api_calls": 1,
-                "messages": [],
-            }
-            child.core_terminal_reference = None
-            MockAgent.return_value = child
-
-            result = json.loads(
-                delegate_task(goal="compatibility regression", parent_agent=parent)
+        with self.assertRaisesRegex(
+            ManagedChildPolicyError,
+            "durable parent execution identity",
+        ):
+            _build_child_agent(
+                task_index=0,
+                goal="compatibility regression",
+                context=None,
+                toolsets=None,
+                model=None,
+                max_iterations=5,
+                task_count=1,
+                parent_agent=parent,
             )
-
-        MockAgent.assert_called_once()
-        child.run_conversation.assert_called_once()
-        self.assertEqual(result["results"][0]["status"], "completed")
-        self.assertEqual(
-            result["results"][0]["summary"], "compat child completed"
-        )
 
     def test_managed_parent_still_uses_managed_child_creator(self):
         """A durable parent must retain the Core-managed child path."""

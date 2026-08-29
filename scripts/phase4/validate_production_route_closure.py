@@ -24,9 +24,18 @@ FORBIDDEN_CORE = {
     "hermes_cli/cli_agent_setup_mixin.py": (r"\bAIAgent\(",),
     "tui_gateway/server.py": (r"\bAIAgent\(", r"background_review_callback"),
     "tools/delegate_tool.py": (r"_tui_direct_child_compat",),
-    "gateway/platforms/api_server.py": (r"def _handle_runs\(",),
-    "agent/background_review.py": (r"spawn_background_review_thread",),
-    "plugins/platforms/feishu/feishu_comment.py": (r"handle_drive_comment_event",),
+    "gateway/platforms/api_server.py": (
+        r"add_post\(\s*[\"']/v1/runs[\"']\s*,\s*self\._handle_runs",
+        r"add_post\([^\n]+self\._handle_run_approval",
+        r"add_post\([^\n]+self\._handle_stop_run",
+    ),
+    "run_agent.py": (r"def _spawn_background_review\(",),
+    "agent/turn_finalizer.py": (r"_spawn_background_review\(",),
+    "agent/codex_runtime.py": (r"_spawn_background_review\(",),
+    "plugins/platforms/feishu/adapter.py": (
+        r"drive\.notice\.comment_add_v1",
+        r"_on_drive_comment_event",
+    ),
 }
 
 
@@ -48,7 +57,7 @@ def validate() -> list[str]:
     if set(data.get("reviewed_executors", ())) != EXPECTED_EXECUTORS:
         errors.append("reviewed executor set mismatch")
 
-    runtime = _text("agent/core_runtime/managed_root.py") + _text("gateway/core_surface_runtime.py")
+    runtime = _text("agent/core_runtime/managed_root.py") + _text("agent/core_surface_runtime.py")
     missing = sorted(item for item in EXPECTED_EXECUTORS if item not in runtime)
     if missing:
         errors.append(f"reviewed executors missing from runtime: {missing}")
@@ -58,6 +67,15 @@ def validate() -> list[str]:
         for pattern in patterns:
             if re.search(pattern, source):
                 errors.append(f"forbidden production path remains: {relative}:{pattern}")
+
+    api_source = _text("gateway/platforms/api_server.py")
+    disabled_routes = (
+        'add_post("/v1/runs", self._handle_disabled_legacy_run_control)',
+        'add_post("/v1/runs/{run_id}/approval", self._handle_disabled_legacy_run_control)',
+        'add_post("/v1/runs/{run_id}/stop", self._handle_disabled_legacy_run_control)',
+    )
+    if any(route not in api_source for route in disabled_routes):
+        errors.append("legacy /v1/runs mutations are not all bound to the 410 handler")
 
     return errors
 

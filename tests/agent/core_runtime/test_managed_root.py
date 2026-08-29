@@ -241,7 +241,7 @@ def test_api_bindings_compose_authoritative_control_service_and_executor(stack):
         thread_key="thread-api",
         parent_execution_id=None,
         child_invocation_id=None,
-        registered_executor_id="api_server_managed_root",
+        registered_executor_id="api_session_managed_root",
         input=value,
         payload_fingerprint=canonical_sha256(value),
     )

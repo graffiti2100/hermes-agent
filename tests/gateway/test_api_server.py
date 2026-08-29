@@ -636,32 +636,15 @@ def auth_adapter():
 
 class TestAgentExecution:
     @pytest.mark.asyncio
-    async def test_run_agent_uses_session_id_as_task_id(self, adapter):
-        mock_agent = MagicMock()
-        mock_agent.run_conversation.return_value = {"final_response": "ok"}
-        mock_agent.session_prompt_tokens = 1
-        mock_agent.session_completion_tokens = 2
-        mock_agent.session_total_tokens = 3
-
-        with patch.object(adapter, "_create_agent", return_value=mock_agent):
-            result, usage = await adapter._run_agent(
-                user_message="hello",
-                conversation_history=[],
-                session_id="session-123",
-            )
-
-        # _run_agent annotates result with the effective agent.session_id
-        # when it's a real string, so the response-header writer can track
-        # compression-triggered session rotations (#16938). The mock agent
-        # here doesn't set an explicit session_id string so the guard skips
-        # the annotation — header will fall back to the provided session_id.
-        assert result["final_response"] == "ok"
-        assert usage == {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}
-        mock_agent.run_conversation.assert_called_once_with(
-            user_message="hello",
-            conversation_history=[],
-            task_id="session-123",
-        )
+    async def test_run_agent_rejects_missing_core_without_local_construction(self, adapter):
+        with patch.object(adapter, "_create_agent") as local_constructor:
+            with pytest.raises(RuntimeError, match="Core managed API transport is unavailable"):
+                await adapter._run_agent(
+                    user_message="hello",
+                    conversation_history=[],
+                    session_id="session-123",
+                )
+        local_constructor.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -3740,22 +3723,10 @@ class TestSessionKeyHeader:
             assert resp.status == 400
 
     @pytest.mark.asyncio
-    async def test_session_key_threads_into_create_agent(self, auth_adapter):
-        """End-to-end: verify AIAgent(gateway_session_key=...) receives the key via _create_agent."""
-        captured_kwargs = {}
-
-        def _fake_create_agent(**kwargs):
-            captured_kwargs.update(kwargs)
-            mock_agent = MagicMock()
-            mock_agent.run_conversation.return_value = {"final_response": "ok", "messages": []}
-            mock_agent.session_prompt_tokens = 0
-            mock_agent.session_completion_tokens = 0
-            mock_agent.session_total_tokens = 0
-            return mock_agent
-
+    async def test_session_key_cannot_reach_local_constructor_without_core(self, auth_adapter):
         app = _create_app(auth_adapter)
         async with TestClient(TestServer(app)) as cli:
-            with patch.object(auth_adapter, "_create_agent", side_effect=_fake_create_agent):
+            with patch.object(auth_adapter, "_create_agent") as local_constructor:
                 resp = await cli.post(
                     "/v1/chat/completions",
                     headers={
@@ -3764,9 +3735,8 @@ class TestSessionKeyHeader:
                     },
                     json={"model": "hermes-agent", "messages": [{"role": "user", "content": "hi"}]},
                 )
-            assert resp.status == 200
-            # _create_agent must be called with gateway_session_key threaded through
-            assert captured_kwargs.get("gateway_session_key") == "agent:main:webui:dm:user-7"
+            assert resp.status == 500
+            local_constructor.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_responses_endpoint_accepts_session_key(self, auth_adapter):

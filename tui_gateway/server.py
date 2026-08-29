@@ -1502,19 +1502,6 @@ def _start_agent_build(sid: str, session: dict) -> None:
                 pass
 
             _wire_callbacks(sid)
-            # Surface the self-improvement review's "💾 …" summary as an event
-            # the TUI/desktop render in-transcript, honoring
-            # display.memory_notifications. _init_session wires this for the
-            # eager/branch paths; deferred-built sessions (session.create and the
-            # default cold resume) build through here, so without this their
-            # review summaries would leak to stdout instead of the chat.
-            try:
-                agent.background_review_callback = lambda message, _sid=sid: _emit(
-                    "review.summary", _sid, {"text": str(message)}
-                )
-                agent.memory_notifications = _load_memory_notifications()
-            except Exception:
-                pass
             # Hydrate credits notices at session OPEN (not just on the first
             # message), so depletion / usage-band warnings show at "ready". Runs
             # off the build thread, after the notice_callback is wired. Fail-open.
@@ -4730,7 +4717,8 @@ def _make_agent(
     reasoning_config_override: dict | None = None,
     service_tier_override: str | None = None,
 ):
-    from run_agent import AIAgent
+    from agent.core_client_public import CoreManagedSurfaceAgent
+    from agent.core_surface_runtime import create_local_core_http_client
 
     # MCP tool discovery runs in a background daemon thread at startup so a
     # dead server can't freeze the shell.  The agent snapshots its tool list
@@ -4781,105 +4769,22 @@ def _make_agent(
             system_prompt = "\n\n".join(
                 part for part in (system_prompt, skills_prompt) if part
             ).strip()
-    # Prefer a per-session model override (set by a prior in-session /model
-    # switch) over global config/env resolution. Resume-time stored sessions may
-    # also pass scalar model/provider/runtime knobs from the persisted DB row.
+    # A session may select a model, but Core owns provider credentials, tools,
+    # lane, profile and the reviewed executor factory.
     if isinstance(model_override, dict) and model_override.get("model"):
         model = str(model_override.get("model") or "")
-        requested_provider = model_override.get("provider") or provider_override or None
-        override_base_url = model_override.get("base_url")
-        override_api_key = model_override.get("api_key")
-        override_api_mode = model_override.get("api_mode")
-        resolve_kwargs = {}
-        if str(requested_provider or "").strip().lower() == "custom":
-            # Session rows persisted before the custom-provider identity fix
-            # (see _runtime_model_config) stored the resolved provider
-            # "custom", which _get_named_custom_provider cannot match back to
-            # a named ``providers:`` / ``custom_providers:`` entry — the
-            # rebuild then either raised auth_unavailable, silently resolved
-            # placeholder credentials against the patched-back base_url, or
-            # (when no base_url was stored) routed to the OpenRouter default
-            # with no key, surfacing as "No LLM provider configured". Recover
-            # the entry identity from the persisted base_url, falling back to
-            # the configured provider when the override carries no base_url
-            # (the recurring Desktop/TUI regression vector).
-            from hermes_cli.runtime_provider import canonical_custom_identity
-
-            recovered = canonical_custom_identity(base_url=override_base_url or None)
-            if recovered:
-                requested_provider = recovered
-            if override_base_url:
-                # Failing identity recovery, still hand the base_url to the
-                # direct-alias branch so pool/env credentials resolve for it.
-                resolve_kwargs["explicit_base_url"] = override_base_url
-        resolve_kwargs["requested"] = requested_provider
-        resolve_kwargs["target_model"] = model or None
-        runtime = _resolve_runtime_with_fallback(resolve_kwargs)
-        # The switch already resolved concrete credentials/endpoint; honor them
-        # so a custom/named endpoint survives the rebuild even if global
-        # resolution would pick a different one.
-        if override_base_url:
-            runtime["base_url"] = override_base_url
-        if override_api_key:
-            runtime["api_key"] = override_api_key
-        if override_api_mode:
-            runtime["api_mode"] = override_api_mode
     else:
-        model, requested_provider = _resolve_startup_runtime()
+        model, _requested_provider = _resolve_startup_runtime()
         if isinstance(model_override, str) and model_override:
             model = model_override
-        if provider_override:
-            requested_provider = provider_override
-        runtime = _resolve_runtime_with_fallback({
-            "requested": requested_provider,
-            "target_model": model or None,
-        })
-    _pr = _load_provider_routing()
-    return AIAgent(
+    return CoreManagedSurfaceAgent(
+        client=create_local_core_http_client(),
+        registered_executor_id="tui_foreground_managed_root",
+        thread_key=key,
         model=model,
-        max_iterations=_cfg_max_turns(cfg, 90),
-        provider=runtime.get("provider"),
-        base_url=runtime.get("base_url"),
-        api_key=runtime.get("api_key"),
-        api_mode=runtime.get("api_mode"),
-        acp_command=runtime.get("command"),
-        acp_args=runtime.get("args"),
-        credential_pool=runtime.get("credential_pool"),
-        quiet_mode=True,
-        # verbose_logging controls DEBUG-level agent logging; it is intentionally
-        # independent of tool_progress_mode (which only controls per-tool
-        # display detail).  See cli.py PR (decoupling fix) for the matching
-        # change on the classic CLI side.
-        verbose_logging=False,
-        reasoning_config=(
-            reasoning_config_override
-            if reasoning_config_override is not None
-            else _load_reasoning_config()
-        ),
-        service_tier=(
-            service_tier_override
-            if service_tier_override is not None
-            else _load_service_tier()
-        ),
-        enabled_toolsets=_load_enabled_toolsets(),
-        # OpenRouter provider-routing prefs (config.yaml `provider_routing`).
-        # Mirrors the messaging gateway + CLI so the desktop/TUI honors the same
-        # routing instead of letting OpenRouter pick providers at random.
-        providers_allowed=_pr.get("only"),
-        providers_ignored=_pr.get("ignore"),
-        providers_order=_pr.get("order"),
-        provider_sort=_pr.get("sort"),
-        provider_require_parameters=_pr.get("require_parameters", False),
-        provider_data_collection=_pr.get("data_collection"),
         platform="tui",
         session_id=session_id or key,
-        session_db=session_db if session_db is not None else _get_db(),
         ephemeral_system_prompt=system_prompt or None,
-        checkpoints_enabled=is_truthy_value(os.environ.get("HERMES_TUI_CHECKPOINTS")),
-        pass_session_id=is_truthy_value(os.environ.get("HERMES_TUI_PASS_SESSION_ID")),
-        skip_context_files=is_truthy_value(os.environ.get("HERMES_IGNORE_RULES")),
-        skip_memory=is_truthy_value(os.environ.get("HERMES_IGNORE_RULES")),
-        fallback_model=_load_fallback_model(),
         **_agent_cbs(sid),
     )
 
@@ -4953,23 +4858,6 @@ def _init_session(
         register_gateway_notify(key, lambda data: _emit_approval_request(sid, data))
         load_permanent_allowlist()
     except Exception:
-        pass
-    # Surface the self-improvement background review's "💾 …" summary as a
-    # review.summary event so Ink can render it as a persistent system line
-    # in the transcript. In the CLI path this message is printed via
-    # prompt_toolkit; the TUI has no equivalent print surface, so without
-    # this callback the review would write the skill/memory change silently.
-    try:
-        agent.background_review_callback = lambda message, _sid=sid: _emit(
-            "review.summary", _sid, {"text": str(message)}
-        )
-        # Honor display.memory_notifications (off | on | verbose) like the
-        # messaging gateway and CLI do — otherwise the review always behaved as
-        # "on" on the TUI/desktop and a user who set "off" was ignored.
-        agent.memory_notifications = _load_memory_notifications()
-    except Exception:
-        # Bare AIAgents that don't expose the attribute (unlikely, but keep
-        # session startup resilient).
         pass
     _wire_callbacks(sid)
     with _sessions_lock:

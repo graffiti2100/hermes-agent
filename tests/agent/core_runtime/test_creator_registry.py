@@ -73,11 +73,10 @@ def test_m3_managed_child_factory_alias_registry_is_exact_and_closed():
     assert registered_managed_child_creators() == ("creator.delegated_child",)
 
 
-def test_changed_or_unknown_constructor_fails_validation(tmp_path):
+def test_changed_historical_source_ref_invalidates_registry_digest(tmp_path):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     manifest["rows"][0]["source_ref"] = "acp_adapter/session.py:999999"
     changed = tmp_path / "changed.json"
     changed.write_text(json.dumps(manifest), encoding="utf-8")
     errors = _load_validator().validate(ROOT, changed)
     assert any("registry digest mismatch" in error for error in errors)
-    assert any("constructor registry mismatch" in error for error in errors)

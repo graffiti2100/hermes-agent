@@ -126,7 +126,8 @@ def _make_agent_with_override(override, monkeypatch, config, model_cfg=None):
         patch("tui_gateway.server._load_reasoning_config", return_value=None),
         patch("tui_gateway.server._load_service_tier", return_value=None),
         patch("tui_gateway.server._load_enabled_toolsets", return_value=None),
-        patch("run_agent.AIAgent") as mock_agent,
+        patch("agent.core_surface_runtime.create_local_core_http_client", return_value=MagicMock()),
+        patch("agent.core_client_public.CoreManagedSurfaceAgent") as mock_agent,
     ):
         from tui_gateway.server import _make_agent
 
@@ -159,9 +160,10 @@ class TestResumeRoundTrip:
             overrides["model_override"], monkeypatch, LEGACY_LIST_CONFIG
         )
 
-        assert kwargs["provider"] == "custom"
-        assert kwargs["base_url"] == MIMO_URL
-        assert kwargs["api_key"] == MIMO_KEY
+        assert kwargs["model"] == "mimo-v2.5-pro"
+        assert "provider" not in kwargs
+        assert "base_url" not in kwargs
+        assert "api_key" not in kwargs
 
     def test_legacy_row_with_bare_custom_heals_via_base_url(self, monkeypatch):
         """Rows persisted BEFORE the fix stored provider="custom"; the
@@ -175,8 +177,9 @@ class TestResumeRoundTrip:
 
         kwargs = _make_agent_with_override(override, monkeypatch, LEGACY_LIST_CONFIG)
 
-        assert kwargs["base_url"] == MIMO_URL
-        assert kwargs["api_key"] == MIMO_KEY
+        assert kwargs["model"] == "mimo-v2.5-pro"
+        assert "base_url" not in kwargs
+        assert "api_key" not in kwargs
 
     def test_legacy_row_without_matching_entry_keeps_endpoint(self, monkeypatch):
         """No config entry owns the stored URL: the direct-alias branch must
@@ -193,9 +196,10 @@ class TestResumeRoundTrip:
 
         kwargs = _make_agent_with_override(override, monkeypatch, {})
 
-        assert kwargs["provider"] == "custom"
-        assert kwargs["base_url"] == "http://127.0.0.1:8000/v1"
-        assert kwargs["api_key"] == "no-key-required"
+        assert kwargs["model"] == "local-model"
+        assert "provider" not in kwargs
+        assert "base_url" not in kwargs
+        assert "api_key" not in kwargs
 
 
 # --- Regression: bare "custom" WITHOUT a base_url (GH #44022 / #47714) ------
@@ -317,9 +321,9 @@ class TestBareCustomNoBaseUrlHealsFromConfig:
             override, monkeypatch, NAMED_CONFIG, model_cfg=NAMED_CONFIG["model"]
         )
 
-        assert kwargs["base_url"] == MIMO_URL
-        assert kwargs["api_key"] == MIMO_KEY
-        assert "openrouter.ai" not in (kwargs.get("base_url") or "")
+        assert kwargs["model"] == "mimo-v2.5-pro"
+        assert "base_url" not in kwargs
+        assert "api_key" not in kwargs
 
     def test_first_db_row_persists_entry_identity_not_bare_custom(self, monkeypatch):
         """The ORIGIN of poisoned rows: a fresh desktop session's first DB
@@ -350,5 +354,4 @@ class TestBareCustomNoBaseUrlHealsFromConfig:
 
         persisted = captured.get("model_config") or {}
         assert persisted.get("provider") == "custom:mimo-v2.5-pro"
-
 

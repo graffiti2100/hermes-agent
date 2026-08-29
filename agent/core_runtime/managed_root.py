@@ -58,6 +58,17 @@ from .shadow import ShadowObservation, ShadowState
 
 
 REGISTRY_DIGEST = "067a18fa55f517da31a32a84d44d77e02bd478061aad2a19a14454a5f8303931"
+
+# Reviewed production ingresses share one Gateway-owned worker/service but keep
+# distinct executor identities so route closure remains auditable.
+PRODUCTION_SURFACE_EXECUTORS = (
+    "acp_managed_root",
+    "api_chat_completions_managed_root",
+    "api_responses_managed_root",
+    "api_session_managed_root",
+    "cli_managed_root",
+    "tui_foreground_managed_root",
+)
 RUNTIME_DOMAIN = RuntimeDomainId("gateway-managed-root-v1")
 _LEDGER_UNSET = object()
 _CREATORS = frozenset(("creator.gateway_messaging", "creator.feishu_comment"))
@@ -830,22 +841,25 @@ def create_managed_root_api_bindings(
         executor_factory = executor_factory_builder(service)
         if not callable(executor_factory):
             raise TypeError("executor_factory_builder must return a callable factory")
-        definition = ExecutorDefinition(
-            registered_executor_id="api_server_managed_root",
-            execution_classes=(ExecutionClass.MANAGED_ROOT,),
-            lane="agent_io",
-            profile=RegisteredExecutorProfile(
-                ExecutionProfileRevision(
-                    "profile-creator-api-server",
-                    1,
-                    REGISTRY_DIGEST,
+        definitions = tuple(
+            ExecutorDefinition(
+                registered_executor_id=executor_id,
+                execution_classes=(ExecutionClass.MANAGED_ROOT,),
+                lane="agent_io",
+                profile=RegisteredExecutorProfile(
+                    ExecutionProfileRevision(
+                        f"profile-{executor_id.replace('_', '-')}",
+                        1,
+                        REGISTRY_DIGEST,
+                    ),
+                    "managed_root",
                 ),
-                "managed_root",
-            ),
-            factory_generation=1,
-            factory=executor_factory,
+                factory_generation=1,
+                factory=executor_factory,
+            )
+            for executor_id in PRODUCTION_SURFACE_EXECUTORS
         )
-        registry = ExecutorRegistry((definition,))
+        registry = ExecutorRegistry(definitions)
         service.start()
 
         def authority() -> CoreAuthorityState:
@@ -1126,6 +1140,7 @@ __all__ = (
     "ManagedRootError",
     "ManagedRootPolicyError",
     "ManagedRootRun",
+    "PRODUCTION_SURFACE_EXECUTORS",
     "RUNTIME_DOMAIN",
     "ack_managed_root_creator_shutdown",
     "create_managed_root_agent",

@@ -11,6 +11,8 @@ from .managed_identity import (
     cancel_managed_root,
     managed_root_identity_from_session_meta,
 )
+from .http_transport import CoreHTTPClientV1, CoreHTTPUnavailable
+from .surface_agent import CoreManagedSurfaceAgent
 from .protocols import CoreControlClientV1, CoreQueryClientV1
 from .types import (
     CONTRACT_VERSION,
@@ -91,6 +93,9 @@ __all__ = (
     "CoreCapabilitiesV1",
     "CoreClientErrorV1",
     "CoreControlClientV1",
+    "CoreHTTPClientV1",
+    "CoreHTTPUnavailable",
+    "CoreManagedSurfaceAgent",
     "CoreManagedRootFactoryV1",
     "CoreErrorCodeV1",
     "CoreQueryClientV1",

@@ -1,19 +1,7 @@
-"""Background memory/skill review — fork the agent to evaluate the turn.
+"""Retired background-review helpers retained for historical data parsing.
 
-After every turn, ``AIAgent.run_conversation`` may call
-:func:`spawn_background_review` to fire off a daemon thread that replays
-the conversation snapshot in a forked :class:`AIAgent` and asks itself
-"should any skill/memory be saved or updated?".  Writes go straight to
-the memory + skill stores.  Main conversation and prompt cache are never
-touched.
-
-The fork inherits the parent's live runtime (provider, model, base_url,
-credentials, cached system prompt) so it hits the same prefix cache and
-uses the same auth.  It runs with a tool whitelist limited to memory and
-skill management tools; everything else is denied at runtime.
-
-See the ``hermes-agent-dev`` skill (``references/self-improvement-loop.md``)
-for invariants and PR review criteria.
+Phase 4 removed every production trigger and the model-execution constructor.
+Only pure summary/metadata compatibility helpers remain supported.
 """
 
 from __future__ import annotations
@@ -589,19 +577,18 @@ def build_memory_write_metadata(
     return {k: v for k, v in metadata.items() if v not in {None, ""}}
 
 
+def _retired_background_review_agent(**_kwargs: Any) -> Any:
+    raise RuntimeError("background review execution was retired by Phase 4 route closure")
+
+
 def _run_review_in_thread(
     agent: Any,
     messages_snapshot: List[Dict],
     prompt: str,
 ) -> None:
-    """Worker function executed in the background-review daemon thread.
+    """Retired worker body; any direct legacy invocation fails closed."""
+    raise RuntimeError("background review execution was retired by Phase 4 route closure")
 
-    Spawns a forked ``AIAgent`` inheriting the parent's runtime, runs the
-    review prompt, and surfaces a compact action summary back to the user
-    via ``agent._safe_print`` and ``agent.background_review_callback``.
-    """
-    # Local import to avoid a hard circular dep at module load.
-    from run_agent import AIAgent
     from tools.terminal_tool import set_approval_callback as _set_approval_callback
 
     # Install a non-interactive approval callback on this worker
@@ -665,7 +652,7 @@ def _run_review_in_thread(
             # Match parent's toolset config so ``tools[]`` is byte-identical
             # in the request body — Anthropic's cache key includes it.
             # (The runtime whitelist below still restricts dispatch.)
-            review_agent = AIAgent(
+            review_agent = _retired_background_review_agent(
                 model=_rt.get("model") or agent.model,
                 max_iterations=16,
                 quiet_mode=True,

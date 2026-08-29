@@ -1642,10 +1642,6 @@ class FeishuAdapter(BasePlatformAdapter):
             .register_p2_im_chat_access_event_bot_p2p_chat_entered_v1(self._on_p2p_chat_entered)
             .register_p2_im_message_recalled_v1(self._on_message_recalled)
             .register_p2_customized_event(
-                "drive.notice.comment_add_v1",
-                self._on_drive_comment_event,
-            )
-            .register_p2_customized_event(
                 "vc.bot.meeting_invited_v1",
                 self._on_meeting_invited_event,
             )
@@ -2522,24 +2518,6 @@ class FeishuAdapter(BasePlatformAdapter):
 
     def _on_message_recalled(self, data: Any) -> None:
         logger.debug("[Feishu] Message recalled by user")
-
-    def _on_drive_comment_event(self, data: Any) -> None:
-        """Handle drive document comment notification (drive.notice.comment_add_v1).
-
-        Delegates to :mod:`gateway.platforms.feishu_comment` for parsing,
-        logging, and reaction.  Scheduling follows the same
-        ``run_coroutine_threadsafe`` pattern used by ``_on_message_event``.
-        """
-        from plugins.platforms.feishu.feishu_comment import handle_drive_comment_event
-
-        loop = self._loop
-        if not self._loop_accepts_callbacks(loop):
-            logger.warning("[Feishu] Dropping drive comment event before adapter loop is ready")
-            return
-        self._submit_on_loop(
-            loop,
-            handle_drive_comment_event(self._client, data, self_open_id=self._bot_open_id),
-        )
 
     def _on_meeting_invited_event(self, data: Any) -> None:
         """Handle VC bot meeting invitation notification (vc.bot.meeting_invited_v1)."""
@@ -3493,8 +3471,6 @@ class FeishuAdapter(BasePlatformAdapter):
             self._on_reaction_event(event_type, data)
         elif event_type == "card.action.trigger":
             self._on_card_action_trigger(data)
-        elif event_type == "drive.notice.comment_add_v1":
-            self._on_drive_comment_event(data)
         elif event_type == "vc.bot.meeting_invited_v1":
             self._on_meeting_invited_event(data)
         else:

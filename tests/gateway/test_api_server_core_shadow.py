@@ -236,8 +236,8 @@ async def test_core_authority_retires_legacy_run_cache_without_get_or_outage_wri
     assert detail_data["truth_state"] == "unknown"
     assert detail_data["authority_source"] == "legacy_history"
     assert list_data["data"][0] == detail_data
-    assert admit.status == 409
-    assert stop.status == 409
+    assert admit.status == 410
+    assert stop.status == 410
     assert adapter._run_statuses == before
 
 

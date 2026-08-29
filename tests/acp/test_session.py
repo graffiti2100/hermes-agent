@@ -403,8 +403,7 @@ class TestListAndCleanup:
 class TestPersistence:
     """Verify that sessions are persisted to SessionDB and can be restored."""
 
-    def test_create_session_includes_registered_mcp_toolsets(self, tmp_path, monkeypatch):
-        captured = {}
+    def test_create_session_keeps_tool_authority_out_of_acp(self, tmp_path, monkeypatch):
 
         def fake_resolve_runtime_provider(requested=None, **kwargs):
             return {
@@ -415,10 +414,6 @@ class TestPersistence:
                 "command": None,
                 "args": [],
             }
-
-        def fake_agent(**kwargs):
-            captured.update(kwargs)
-            return SimpleNamespace(model=kwargs.get("model"), enabled_toolsets=kwargs.get("enabled_toolsets"))
 
         monkeypatch.setattr("hermes_cli.config.load_config", lambda: {
             "model": {"provider": "openrouter", "default": "test-model"},
@@ -434,11 +429,11 @@ class TestPersistence:
         )
         db = SessionDB(tmp_path / "state.db")
 
-        with patch("run_agent.AIAgent", side_effect=fake_agent):
-            manager = SessionManager(db=db)
-            manager.create_session(cwd="/work")
+        manager = SessionManager(db=db)
+        state = manager.create_session(cwd="/work")
 
-        assert captured["enabled_toolsets"] == ["hermes-acp", "mcp-olympus", "mcp-exa"]
+        assert state.agent._executor_id == "acp_managed_root"
+        assert not hasattr(state.agent, "enabled_toolsets")
 
     def test_create_session_writes_to_db(self, manager):
         state = manager.create_session(cwd="/project")
@@ -680,8 +675,8 @@ class TestPersistence:
             ],
         }]
 
-    def test_restore_preserves_persisted_provider_snapshot(self, tmp_path, monkeypatch):
-        """Restored ACP sessions should keep their original runtime provider."""
+    def test_restore_keeps_core_authority_instead_of_provider_credentials(self, tmp_path, monkeypatch):
+        """Restored ACP sessions cannot restore caller-selected credentials."""
         runtime_choice = {"provider": "anthropic"}
 
         def fake_resolve_runtime_provider(requested=None, **kwargs):
@@ -712,20 +707,19 @@ class TestPersistence:
         )
         db = SessionDB(tmp_path / "state.db")
 
-        with patch("run_agent.AIAgent", side_effect=fake_agent):
-            manager = SessionManager(db=db)
-            state = manager.create_session(cwd="/work")
-            manager.save_session(state.session_id)
+        manager = SessionManager(db=db)
+        state = manager.create_session(cwd="/work")
+        manager.save_session(state.session_id)
 
-            with manager._lock:
-                del manager._sessions[state.session_id]
+        with manager._lock:
+            del manager._sessions[state.session_id]
 
-            runtime_choice["provider"] = "openrouter"
-            restored = manager.get_session(state.session_id)
+        runtime_choice["provider"] = "openrouter"
+        restored = manager.get_session(state.session_id)
 
         assert restored is not None
-        assert restored.agent.provider == "anthropic"
-        assert restored.agent.base_url == "https://anthropic.example/v1"
+        assert restored.agent._executor_id == "acp_managed_root"
+        assert not hasattr(restored.agent, "provider")
 
     def test_acp_agents_route_human_output_to_stderr(self, tmp_path, monkeypatch):
         """ACP agents must keep stdout clean for JSON-RPC stdio transport."""
@@ -763,3 +757,7 @@ class TestPersistence:
 
         assert stdout_buf.getvalue() == ""
         assert stderr_buf.getvalue() == "ACP noise\n"
+
+@pytest.fixture(autouse=True)
+def _managed_surface_token(monkeypatch):
+    monkeypatch.setenv("API_SERVER_KEY", "test-core-token")

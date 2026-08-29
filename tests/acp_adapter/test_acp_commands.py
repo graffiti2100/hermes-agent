@@ -67,9 +67,8 @@ def make_agent_and_state():
     return acp_agent, state, fake, conn
 
 
-def test_acp_real_agent_gets_session_db_for_recall(monkeypatch):
-    """ACP sessions persist to SessionDB; recall must receive the same DB handle."""
-    captured = {}
+def test_acp_surface_keeps_local_db_and_credentials_out_of_execution(monkeypatch):
+    """ACP persistence stays adapter-owned while execution is Core-owned."""
     sentinel_db = NoopDb()
 
     class CapturingAgent(FakeAgent):
@@ -105,13 +104,14 @@ def test_acp_real_agent_gets_session_db_for_recall(monkeypatch):
         ),
     )
 
+    monkeypatch.setenv("API_SERVER_KEY", "test-core-token")
     manager = SessionManager(db=sentinel_db)
     agent = manager._make_agent(session_id="acp-session", cwd=".")
 
-    assert isinstance(agent, CapturingAgent)
-    assert captured["session_db"] is sentinel_db
-    assert captured["platform"] == "acp"
-    assert captured["session_id"] == "acp-session"
+    assert agent._executor_id == "acp_managed_root"
+    assert agent.platform == "acp"
+    assert agent.session_id == "acp-session"
+    assert not hasattr(agent, "_session_db")
 
 
 @pytest.mark.asyncio
