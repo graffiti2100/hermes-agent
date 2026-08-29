@@ -599,6 +599,58 @@ def test_query_event_cursor_is_signed_continuable_and_read_only(client_stack):
     assert db._conn.total_changes == changes_before
 
 
+def test_query_since_reconnects_without_duplicates_or_missing_projection_events(
+    client_stack,
+):
+    db, repository, service, registry, control, _captured, adapters, authority = client_stack
+    receipt = control.admit(_admit(registry.digest, "admit-projection-reconnect"))
+    assert adapters[0].started.wait(1)
+    before = db.core_get_execution(receipt.execution_id)
+    assert before is not None
+
+    for sequence in range(1, 102):
+        assert service.append_projection_event(
+            adapters[0].context.execution_id,
+            adapters[0].context.fence,
+            event_id=f"projection:reconnect:{sequence}",
+            event_kind="projection.text_delta",
+            public_data={"text": str(sequence)},
+        ) == "applied"
+
+    after = db.core_get_execution(receipt.execution_id)
+    assert after is not None
+    assert after["state_revision"] == before["state_revision"]
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+
+    first = query.read_events(
+        ExecutionEventQueryV1(receipt.execution_id, None, 100, since_sequence=0)
+    )
+    assert first.has_more is True
+    second = query.read_events(
+        ExecutionEventQueryV1(
+            receipt.execution_id,
+            None,
+            100,
+            since_sequence=first.events[-1].sequence,
+        )
+    )
+    projection_sequences = [
+        event.sequence
+        for event in (*first.events, *second.events)
+        if event.kind.value == "projection.text_delta"
+    ]
+
+    assert len(projection_sequences) == 101
+    assert len(set(projection_sequences)) == 101
+    assert projection_sequences == sorted(projection_sequences)
+    assert second.has_more is False
+    assert second.read_watermark == first.read_watermark
+
+
 def test_query_snapshot_uses_atomic_page_metadata_without_second_event_read(
     client_stack, monkeypatch
 ):

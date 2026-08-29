@@ -763,6 +763,11 @@ _EVENT_FIELDS: dict[PublicEventKindV1, frozenset[str]] = {
     PublicEventKindV1.APPROVAL_REQUESTED: frozenset(("approval_id", "approval_revision", "choices", "public_detail")),
     PublicEventKindV1.APPROVAL_RESOLVED: frozenset(("approval_id", "approval_revision", "choice")),
     PublicEventKindV1.APPROVAL_INVALIDATED: frozenset(("approval_id", "approval_revision", "reason")),
+    PublicEventKindV1.PROJECTION_TEXT_DELTA: frozenset(("text",)),
+    PublicEventKindV1.PROJECTION_TOOL_STARTED: frozenset(("tool_call_id", "tool_name", "preview")),
+    PublicEventKindV1.PROJECTION_TOOL_COMPLETED: frozenset(("tool_call_id", "tool_name", "preview")),
+    PublicEventKindV1.PROJECTION_TOOL_FAILED: frozenset(("tool_call_id", "tool_name", "preview")),
+    PublicEventKindV1.PROJECTION_TRUNCATED: frozenset(("reason",)),
 }
 _COMPRESSION_FIELDS = frozenset(("lineage_root_id", "compression_generation", "subject_tip_session_id", "result_tip_session_id", "predecessor_tip_session_id", "successor_tip_session_id", "outcome_class"))
 
@@ -826,6 +831,19 @@ def _validate_event_data(kind: PublicEventKindV1, data: Mapping[str, Any]) -> No
         _opaque(data["approval_id"], "public_data.approval_id")
         _uint(data["approval_revision"], "public_data.approval_revision", positive=True)
         if data["reason"] not in {"terminal", "attempt_replaced", "owner_lost", "policy_changed"}:
+            raise ValueError("public_data.reason is invalid")
+    elif kind is PublicEventKindV1.PROJECTION_TEXT_DELTA:
+        _text(data["text"], "public_data.text", 4096, empty=False)
+    elif kind in {
+        PublicEventKindV1.PROJECTION_TOOL_STARTED,
+        PublicEventKindV1.PROJECTION_TOOL_COMPLETED,
+        PublicEventKindV1.PROJECTION_TOOL_FAILED,
+    }:
+        _text(data["tool_call_id"], "public_data.tool_call_id", 128)
+        _text(data["tool_name"], "public_data.tool_name", 128)
+        _text(data["preview"], "public_data.preview", 1024)
+    elif kind is PublicEventKindV1.PROJECTION_TRUNCATED:
+        if data["reason"] != "execution_projection_limit":
             raise ValueError("public_data.reason is invalid")
 
 

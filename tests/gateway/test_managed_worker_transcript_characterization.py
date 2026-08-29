@@ -33,6 +33,9 @@ class _WorkerAdapter:
         self.agent.tool_complete_callback = _kwargs.get("tool_complete_callback")
         return self.agent
 
+    def _conversation_history_for_session(self, session_id):
+        return self.agent._session_db.get_messages_as_conversation(session_id)
+
     def _bind_api_server_session(self, *, session_key):
         assert session_key == "execution-pwa-1"
         return []
@@ -78,16 +81,20 @@ def test_real_managed_worker_owns_exact_user_and_assistant_transcript(tmp_path):
         agent._save_trajectory = lambda *_args, **_kwargs: None
         agent._cleanup_task_resources = lambda *_args, **_kwargs: None
 
-        assert db.get_messages(session_id, include_inactive=True) == []
+        db.create_session(session_id, "api_server")
+        db.append_message(session_id, "user", "Prior PWA turn")
+        db.append_message(session_id, "assistant", "Prior desktop reply")
 
         bound = SimpleNamespace(
             registered_executor_id="api_session_managed_root",
             thread_key="desktop-thread-1",
             input={
                 "input": user_text,
-                "conversation_history": [],
                 "session_id": session_id,
-                "metadata": {"source": "mobile-pwa"},
+                "metadata": {
+                    "source": "mobile-pwa",
+                    "history_source": "session_db",
+                },
             },
         )
         context = SimpleNamespace(
@@ -118,9 +125,14 @@ def test_real_managed_worker_owns_exact_user_and_assistant_transcript(tmp_path):
             if row["role"] in {"user", "assistant"}
         ]
         assert conversational == [
+            ("user", "Prior PWA turn"),
+            ("assistant", "Prior desktop reply"),
             ("user", user_text),
             ("assistant", assistant_text),
         ]
+        model_messages = agent.client.chat.completions.create.call_args.kwargs["messages"]
+        assert any(message.get("content") == "Prior PWA turn" for message in model_messages)
+        assert any(message.get("content") == "Prior desktop reply" for message in model_messages)
         assert observations[-1].kind.value == "completed"
         projection_indexes = [
             index for index, value in enumerate(timeline)

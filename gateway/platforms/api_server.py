@@ -1056,8 +1056,20 @@ class _CoreManagedRootWorker:
             raise ValueError("managed surface input has no user message")
         session_id = str(payload.get("session_id") or context.execution_id)
         instructions = payload.get("instructions")
-        history_value = payload.get("conversation_history") or ()
-        conversation_history = [dict(item) for item in history_value if isinstance(item, Mapping)]
+        metadata = payload.get("metadata") or {}
+        if (
+            self._bound.registered_executor_id == "api_session_managed_root"
+            and isinstance(metadata, Mapping)
+            and metadata.get("history_source") == "session_db"
+        ):
+            conversation_history = self._adapter._conversation_history_for_session(
+                session_id
+            )
+        else:
+            history_value = payload.get("conversation_history") or ()
+            conversation_history = [
+                dict(item) for item in history_value if isinstance(item, Mapping)
+            ]
         route = self._adapter._resolve_route(payload.get("model"))
         self._approval_session_key = str(context.execution_id)
         projection_sink = _CoreProjectionSink(self._service, context)
@@ -4503,14 +4515,21 @@ class APIServerAdapter(BasePlatformAdapter):
         ).hexdigest()[:40]
         request_id = f"api-{registered_executor_id}-{operation_digest}"
         command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
+        metadata = {"source": registered_executor_id}
         payload = {
             "input": user_message,
-            "conversation_history": conversation_history,
             "instructions": ephemeral_system_prompt,
             "session_id": session_id or thread_key,
             "model": None if route is None else route.get("model"),
-            "metadata": {"source": registered_executor_id},
+            "metadata": metadata,
         }
+        if registered_executor_id == "api_session_managed_root":
+            # The SessionDB is the canonical transcript. Loading it in the worker
+            # keeps the Core admission bytes stable across receipt-loss retries,
+            # even after the first attempt has appended the completed turn.
+            metadata["history_source"] = "session_db"
+        else:
+            payload["conversation_history"] = conversation_history
         payload = {key: value for key, value in payload.items() if value is not None}
         request = AdmitRequestV1(
             header=ControlHeaderV1(
@@ -4586,7 +4605,9 @@ class APIServerAdapter(BasePlatformAdapter):
                             {},
                             str(data.get("preview") or ""),
                         )
-                next_sequence = page.read_watermark
+                next_sequence = (
+                    page.events[-1].sequence if page.has_more else page.read_watermark
+                )
                 snapshot = await asyncio.to_thread(
                     self._core_query_client.get_execution,
                     receipt.execution_id,

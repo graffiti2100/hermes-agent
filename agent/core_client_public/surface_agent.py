@@ -162,7 +162,9 @@ class CoreManagedSurfaceAgent:
             ))
             for event in page.events:
                 emitted_text = self._emit_projection(event, callback) or emitted_text
-            next_sequence = page.read_watermark
+            next_sequence = (
+                page.events[-1].sequence if page.has_more else page.read_watermark
+            )
             snapshot = self._client.get_execution(receipt.execution_id)
             self._execution_revision = snapshot.execution_revision
             if snapshot.terminal_state is not None:

@@ -18,16 +18,20 @@ import os
 import stat
 import time
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from agent.core_client_public import AdoptionModeV1
+
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
     ResponseStore,
+    _CoreExecutionHandle,
     _IdempotencyCache,
     _derive_chat_session_id,
     _redact_api_error_text,
@@ -662,6 +666,97 @@ class TestAgentExecution:
                     session_id="session-123",
                 )
         local_constructor.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_session_retry_keeps_core_admission_stable_after_history_changes(self):
+        class _CoreClient:
+            def __init__(self):
+                self.requests = []
+
+            def capabilities(self):
+                return SimpleNamespace(
+                    adoption_mode=AdoptionModeV1.CORE_AUTHORITY,
+                    runtime_domain_id="domain-1",
+                    contract_digest="c" * 64,
+                    adoption_generation=1,
+                    registry_digest="d" * 64,
+                )
+
+            def admit(self, request):
+                self.requests.append(request)
+                return SimpleNamespace(execution_id="execution-1", execution_revision=1)
+
+            def read_events(self, _query):
+                return SimpleNamespace(events=(), read_watermark=1, has_more=False)
+
+            def get_execution(self, _execution_id):
+                return SimpleNamespace(
+                    terminal_state=SimpleNamespace(value="COMPLETED"),
+                    summary="done",
+                )
+
+        core = _CoreClient()
+        adapter = APIServerAdapter(
+            PlatformConfig(enabled=True, extra={}),
+            core_query_client=core,
+            core_control_client=core,
+        )
+
+        first, _ = await adapter._run_agent(
+            user_message="same turn",
+            conversation_history=[{"role": "user", "content": "prior"}],
+            session_id="session-1",
+            registered_executor_id="api_session_managed_root",
+            logical_operation_id="idem-session-1",
+        )
+        second, _ = await adapter._run_agent(
+            user_message="same turn",
+            conversation_history=[
+                {"role": "user", "content": "prior"},
+                {"role": "user", "content": "same turn"},
+                {"role": "assistant", "content": "done"},
+            ],
+            session_id="session-1",
+            registered_executor_id="api_session_managed_root",
+            logical_operation_id="idem-session-1",
+        )
+
+        assert first["core_execution_id"] == second["core_execution_id"]
+        assert core.requests[0] == core.requests[1]
+        assert "conversation_history" not in core.requests[0].input
+        assert core.requests[0].input["metadata"]["history_source"] == "session_db"
+
+    def test_disconnect_cancel_recovers_lost_response_without_second_cancel(self):
+        class _CancelClient:
+            def __init__(self):
+                self.cancel_requests = []
+                self.receipt_lookups = []
+
+            def cancel(self, request):
+                self.cancel_requests.append(request)
+                raise ConnectionError("response lost after durable cancel")
+
+            def get_command_receipt(self, command_key):
+                self.receipt_lookups.append(command_key)
+                return SimpleNamespace(execution_id="execution-1")
+
+        client = _CancelClient()
+        handle = _CoreExecutionHandle(
+            client,
+            SimpleNamespace(
+                runtime_domain_id="domain-1",
+                contract_digest="c" * 64,
+                adoption_generation=1,
+                registry_digest="d" * 64,
+            ),
+            SimpleNamespace(execution_id="execution-1"),
+        )
+
+        assert handle.interrupt("client disconnected") is True
+        assert len(client.cancel_requests) == 1
+        request = client.cancel_requests[0]
+        assert request.expected_execution_revision is None
+        assert client.receipt_lookups == [request.header.command_key]
 
 
 # ---------------------------------------------------------------------------
