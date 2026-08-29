@@ -1,0 +1,48 @@
+{
+  "schema_version": 7,
+  "name": "phase4-production-route-closure",
+  "required_ack_total": 13,
+  "reviewed_executors": [
+    "acp_managed_root",
+    "api_chat_completions_managed_root",
+    "api_responses_managed_root",
+    "api_session_managed_root",
+    "cli_managed_root",
+    "tui_foreground_managed_root"
+  ],
+  "routes": [
+    {"id":"CR-01","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-02","disposition":"RETIRED","required_ack":false},
+    {"id":"CR-03","disposition":"ISOLATED","required_ack":false},
+    {"id":"CR-04","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-05","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-06","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-07","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-08","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-09","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-10","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-11","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-12","disposition":"ISOLATED","required_ack":false},
+    {"id":"CR-13","disposition":"DIAGNOSTIC","required_ack":false},
+    {"id":"CR-14","disposition":"RETIRED","required_ack":true},
+    {"id":"CR-15","disposition":"ISOLATED","required_ack":false},
+    {"id":"CR-16","disposition":"ISOLATED","required_ack":false},
+    {"id":"CR-17","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-18","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-19","disposition":"CORE_MANAGED","required_ack":true},
+    {"id":"CR-20","disposition":"PREVIEW_SANDBOX","required_ack":false},
+    {"id":"RET-01","disposition":"RETIRED","required_ack":false},
+    {"id":"SEAM-01","disposition":"REGISTERED_SEAM","required_ack":false}
+  ],
+  "rejected_endpoints": [
+    "POST /v1/runs",
+    "POST /v1/runs/{id}/approval",
+    "POST /v1/runs/{id}/stop"
+  ],
+  "protected_systems": [
+    "gateway-supervision",
+    "pwa-auth-push-attachments-tts-tracking",
+    "ordinary-feishu-messaging-meetings-doc-drive",
+    "isolated-detached-maintenance-routes"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["schema_version", "name", "required_ack_total", "reviewed_executors", "routes", "rejected_endpoints", "protected_systems"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 7},
+    "name": {"const": "phase4-production-route-closure"},
+    "required_ack_total": {"const": 13},
+    "reviewed_executors": {"type":"array","minItems":6,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z][a-z0-9_.-]{0,63}$"}},
+    "routes": {"type":"array","minItems":22,"maxItems":22,"items":{"type":"object","required":["id","disposition","required_ack"],"additionalProperties":false,"properties":{"id":{"type":"string"},"disposition":{"enum":["CORE_MANAGED","RETIRED","ISOLATED","DIAGNOSTIC","PREVIEW_SANDBOX","REGISTERED_SEAM"]},"required_ack":{"type":"boolean"}}}},
+    "rejected_endpoints": {"type":"array","minItems":3,"uniqueItems":true,"items":{"type":"string"}},
+    "protected_systems": {"type":"array","minItems":4,"uniqueItems":true,"items":{"type":"string"}}
+  }
+}
