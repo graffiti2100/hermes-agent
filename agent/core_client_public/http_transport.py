@@ -142,7 +142,11 @@ class CoreHTTPClientV1:
         if result.registry_digest != self._registry_digest:
             raise CoreHTTPUnavailable("Core registry identity mismatch")
         if result.adoption_generation != self._generation or result.adoption_mode is not AdoptionModeV1.CORE_AUTHORITY:
-            raise CoreHTTPUnavailable("Core authority identity mismatch")
+            raise CoreHTTPUnavailable(
+                "Core authority identity mismatch: "
+                f"expected generation={self._generation} mode={AdoptionModeV1.CORE_AUTHORITY.value}; "
+                f"observed generation={result.adoption_generation} mode={result.adoption_mode.value}"
+            )
         if not self._features.issubset(result.features):
             raise CoreHTTPUnavailable("Core required feature is unavailable")
         return result

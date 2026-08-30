@@ -3,7 +3,14 @@ from __future__ import annotations
 import pytest
 
 from agent.core_runtime.managed_root import PRODUCTION_SURFACE_EXECUTORS
-from agent.core_surface_runtime import validate_surface_input
+from agent.core_surface_runtime import (
+    PRODUCTION_ROUTE_CLOSURE_ADOPTION_GENERATION,
+    validate_surface_input,
+)
+
+
+def test_production_route_closure_generation_matches_durable_authority_baseline():
+    assert PRODUCTION_ROUTE_CLOSURE_ADOPTION_GENERATION == 2
 
 
 def test_reviewed_surface_executor_set_is_complete_and_distinct():

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 
 from agent.core_runtime.managed_root import PRODUCTION_SURFACE_EXECUTORS
 
-PRODUCTION_ROUTE_CLOSURE_ADOPTION_GENERATION = 3
+PRODUCTION_ROUTE_CLOSURE_ADOPTION_GENERATION = 2
 
 SURFACE_FOR_EXECUTOR = {
     "acp_managed_root": "acp",

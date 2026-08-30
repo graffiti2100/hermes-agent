@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from agent.core_client_public import CoreHTTPClientV1, CoreHTTPUnavailable, FeatureV1, canonical_json_bytes
 from agent.core_client_public.http_transport import HTTPResult
 from agent.core_projection_public import ProjectionEventKindV1, ProjectionEventQueryV1
@@ -64,6 +66,19 @@ def test_capabilities_fail_closed_on_registry_generation_mode_or_feature_drift()
             pass
         else:
             raise AssertionError("identity drift did not fail closed")
+
+
+def test_authority_mismatch_reports_expected_and_observed_identity():
+    transport = client(capabilities(generation=2))
+
+    with pytest.raises(
+        CoreHTTPUnavailable,
+        match=(
+            r"^Core authority identity mismatch: expected generation=3 mode=CORE_AUTHORITY; "
+            r"observed generation=2 mode=CORE_AUTHORITY$"
+        ),
+    ):
+        transport.capabilities()
 
 
 def test_non_loopback_and_missing_auth_are_rejected_before_transport():
