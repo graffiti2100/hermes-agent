@@ -76,7 +76,6 @@ from agent.core_client_public import (
     CoreQueryClientV1,
     ExecutionEventQueryV1,
     ExecutionClassV1,
-    PublicEventKindV1,
     RespondApprovalRequestV1,
     ThreadExecutionQueryV1,
     canonical_json_bytes,
@@ -84,6 +83,7 @@ from agent.core_client_public import (
     decode_canonical_json,
     dto_from_dict,
 )
+from agent.core_projection_public import ProjectionEventKindV1, ProjectionEventQueryV1
 
 logger = logging.getLogger(__name__)
 
@@ -1896,7 +1896,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "responses_streaming": True,
                 "run_submission": False,
                 "run_status": True,
-                "run_events_sse": True,
+                "run_events_sse": False,
                 "run_stop": False,
                 "run_approval_response": False,
                 "tool_progress_events": True,
@@ -4568,6 +4568,7 @@ class APIServerAdapter(BasePlatformAdapter):
         capabilities = await asyncio.to_thread(self._core_query_client.capabilities)
         if capabilities.adoption_mode is not AdoptionModeV1.CORE_AUTHORITY:
             raise RuntimeError("Core is not the active API execution authority")
+        await asyncio.to_thread(self._core_query_client.projection_capabilities)
         if not logical_operation_id:
             raise RuntimeError("managed API execution requires Idempotency-Key")
         thread_key = gateway_session_key or session_id or str(uuid.uuid4())
@@ -4630,22 +4631,21 @@ class APIServerAdapter(BasePlatformAdapter):
             emitted_text = False
             while True:
                 page = await asyncio.to_thread(
-                    self._core_query_client.read_events,
-                    ExecutionEventQueryV1(
+                    self._core_query_client.read_projection_events,
+                    ProjectionEventQueryV1(
                         execution_id=receipt.execution_id,
-                        cursor=None,
                         limit=100,
                         since_sequence=next_sequence,
                     ),
                 )
                 for event in page.events:
                     data = event.public_data
-                    if event.kind is PublicEventKindV1.PROJECTION_TEXT_DELTA:
+                    if event.kind is ProjectionEventKindV1.TEXT_DELTA:
                         delta = str(data.get("text") or "")
                         if stream_delta_callback is not None and delta:
                             stream_delta_callback(delta)
                             emitted_text = True
-                    elif event.kind is PublicEventKindV1.PROJECTION_TOOL_STARTED:
+                    elif event.kind is ProjectionEventKindV1.TOOL_STARTED:
                         if tool_start_callback is not None:
                             tool_start_callback(
                                 str(data.get("tool_call_id") or event.event_id),
@@ -4653,8 +4653,8 @@ class APIServerAdapter(BasePlatformAdapter):
                                 {},
                             )
                     elif event.kind in {
-                        PublicEventKindV1.PROJECTION_TOOL_COMPLETED,
-                        PublicEventKindV1.PROJECTION_TOOL_FAILED,
+                        ProjectionEventKindV1.TOOL_COMPLETED,
+                        ProjectionEventKindV1.TOOL_FAILED,
                     } and tool_complete_callback is not None:
                         tool_complete_callback(
                             str(data.get("tool_call_id") or event.event_id),
@@ -4662,9 +4662,7 @@ class APIServerAdapter(BasePlatformAdapter):
                             {},
                             str(data.get("preview") or ""),
                         )
-                next_sequence = (
-                    page.events[-1].sequence if page.has_more else page.read_watermark
-                )
+                next_sequence = page.next_sequence
                 if page.has_more:
                     continue
                 snapshot = await asyncio.to_thread(
@@ -4813,6 +4811,23 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception as exc:
             return self._core_failure_response(exc)
 
+    async def _handle_core_projection_capabilities(
+        self, request: "web.Request"
+    ) -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            self._exact_query(request, frozenset())
+            result = await asyncio.to_thread(
+                self._core_query_client.projection_capabilities
+            )
+            return self._core_json_response(result)
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
     async def _handle_core_get_execution(self, request: "web.Request") -> "web.Response":
         auth_err = self._check_core_auth(request)
         if auth_err:
@@ -4853,17 +4868,37 @@ class APIServerAdapter(BasePlatformAdapter):
         if self._core_query_client is None:
             return self._core_unavailable_response()
         try:
-            query = self._exact_query(request, frozenset(("cursor", "since_sequence", "limit")))
+            query = self._exact_query(request, frozenset(("cursor", "limit")))
             dto = ExecutionEventQueryV1(
                 execution_id=request.match_info["execution_id"],
                 cursor=query.get("cursor"),
                 limit=int(query.get("limit", "50")),
-                since_sequence=(
-                    None if query.get("since_sequence") is None
-                    else int(query["since_sequence"])
-                ),
             )
             return self._core_json_response(await asyncio.to_thread(self._core_query_client.read_events, dto))
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
+    async def _handle_core_projection_events(
+        self, request: "web.Request"
+    ) -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            query = self._exact_query(
+                request, frozenset(("since_sequence", "limit"))
+            )
+            dto = ProjectionEventQueryV1(
+                execution_id=request.match_info["execution_id"],
+                since_sequence=int(query.get("since_sequence", "0")),
+                limit=int(query.get("limit", "50")),
+            )
+            result = await asyncio.to_thread(
+                self._core_query_client.read_projection_events, dto
+            )
+            return self._core_json_response(result)
         except Exception as exc:
             return self._core_failure_response(exc)
 
@@ -4941,9 +4976,17 @@ class APIServerAdapter(BasePlatformAdapter):
 
     def _register_core_routes(self, app: "web.Application") -> None:
         app.router.add_get("/v1/core/capabilities", self._handle_core_capabilities)
+        app.router.add_get(
+            "/v1/core/projection/capabilities",
+            self._handle_core_projection_capabilities,
+        )
         app.router.add_get("/v1/core/executions", self._handle_core_list_executions)
         app.router.add_get("/v1/core/executions/{execution_id}", self._handle_core_get_execution)
         app.router.add_get("/v1/core/executions/{execution_id}/events", self._handle_core_events)
+        app.router.add_get(
+            "/v1/core/executions/{execution_id}/projection-events",
+            self._handle_core_projection_events,
+        )
         app.router.add_get("/v1/core/executions/{execution_id}/approvals", self._handle_core_approvals)
         app.router.add_get("/v1/core/compressions/current", self._handle_core_compression)
         app.router.add_get(

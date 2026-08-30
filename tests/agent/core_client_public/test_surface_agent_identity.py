@@ -5,9 +5,9 @@ import pytest
 from agent.core_client_public import (
     CommandKindV1,
     CoreManagedSurfaceAgent,
-    PublicEventKindV1,
 )
 from agent.core_client_public.encoding import canonical_sha256
+from agent.core_projection_public import ProjectionEventKindV1
 from hermes_state import SessionDB
 
 
@@ -22,6 +22,9 @@ class _AmbiguousAdmitClient:
             adoption_generation=1,
             registry_digest="d" * 64,
         )
+
+    def projection_capabilities(self):
+        return SimpleNamespace(protocol_version="projection_events_v1")
 
     def admit(self, request):
         self.requests.append(request)
@@ -47,8 +50,10 @@ class _AmbiguousAdmitClient:
             execution_revision=1,
         )
 
-    def read_events(self, query):
-        return SimpleNamespace(events=(), read_watermark=0, has_more=False)
+    def read_projection_events(self, query):
+        return SimpleNamespace(
+            events=(), read_watermark=0, next_sequence=0, has_more=False
+        )
 
 
 class _PagedProjectionClient(_AmbiguousAdmitClient):
@@ -61,7 +66,7 @@ class _PagedProjectionClient(_AmbiguousAdmitClient):
         self.requests.append(request)
         return SimpleNamespace(execution_id="execution-1", execution_revision=1)
 
-    def read_events(self, query):
+    def read_projection_events(self, query):
         self.queries.append(query)
         if len(self.queries) == 1:
             assert query.since_sequence == 0
@@ -70,12 +75,13 @@ class _PagedProjectionClient(_AmbiguousAdmitClient):
                     SimpleNamespace(
                         sequence=sequence,
                         event_id=f"projection-{sequence}",
-                        kind=PublicEventKindV1.PROJECTION_TEXT_DELTA,
+                        kind=ProjectionEventKindV1.TEXT_DELTA,
                         public_data={"text": str(sequence)},
                     )
                     for sequence in range(1, 101)
                 ),
                 read_watermark=101,
+                next_sequence=100,
                 has_more=True,
             )
         assert query.since_sequence == 100
@@ -84,11 +90,12 @@ class _PagedProjectionClient(_AmbiguousAdmitClient):
                 SimpleNamespace(
                     sequence=101,
                     event_id="projection-101",
-                    kind=PublicEventKindV1.PROJECTION_TEXT_DELTA,
+                    kind=ProjectionEventKindV1.TEXT_DELTA,
                     public_data={"text": "101"},
                 ),
             ),
             read_watermark=101,
+            next_sequence=101,
             has_more=False,
         )
 

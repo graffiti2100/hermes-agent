@@ -34,6 +34,13 @@ from .types import (
     ThreadExecutionQueryV1,
     dto_from_dict,
 )
+from agent.core_projection_public import (
+    PROJECTION_PROTOCOL_VERSION,
+    ProjectionCapabilitiesV1,
+    ProjectionEventPageV1,
+    ProjectionEventQueryV1,
+    projection_dto_from_dict,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,9 +160,49 @@ class CoreHTTPClientV1:
         args = {"limit": query.limit}
         if query.cursor is not None:
             args["cursor"] = query.cursor
-        if query.since_sequence is not None:
-            args["since_sequence"] = query.since_sequence
         return self._request("GET", f"/v1/core/executions/{quote(query.execution_id, safe='')}/events?{urlencode(args)}", ExecutionEventPageV1)
+
+    def projection_capabilities(self) -> ProjectionCapabilitiesV1:
+        result = self._projection_request(
+            "/v1/core/projection/capabilities",
+            ProjectionCapabilitiesV1,
+        )
+        assert isinstance(result, ProjectionCapabilitiesV1)
+        if result.protocol_version != PROJECTION_PROTOCOL_VERSION:
+            raise CoreHTTPUnavailable("Core projection protocol mismatch")
+        return result
+
+    def read_projection_events(
+        self, query: ProjectionEventQueryV1
+    ) -> ProjectionEventPageV1:
+        args = {"since_sequence": query.since_sequence, "limit": query.limit}
+        result = self._projection_request(
+            f"/v1/core/executions/{quote(query.execution_id, safe='')}/projection-events?{urlencode(args)}",
+            ProjectionEventPageV1,
+        )
+        assert isinstance(result, ProjectionEventPageV1)
+        return result
+
+    def _projection_request(self, path: str, cls: type[object]) -> object:
+        headers = {
+            "accept": "application/json",
+            "authorization": f"Bearer {self._token}",
+        }
+        result = self._requester(
+            "GET",
+            f"{self._base_url}{path}",
+            headers,
+            None,
+            self._timeout,
+        )
+        try:
+            decode_canonical_json(result.body)
+            value = json.loads(result.body.decode("utf-8"))
+        except Exception as exc:
+            raise CoreHTTPUnavailable("Core returned malformed JSON") from exc
+        if result.status >= 400:
+            raise self._error(value)
+        return projection_dto_from_dict(cls, value)
 
     def list_approvals(self, query: ApprovalQueryV1) -> ApprovalPageV1:
         args = {"state": query.state.value, "limit": query.limit}

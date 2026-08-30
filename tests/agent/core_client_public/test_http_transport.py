@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from agent.core_client_public import CoreHTTPClientV1, CoreHTTPUnavailable, FeatureV1, canonical_json_bytes
 from agent.core_client_public.http_transport import HTTPResult
+from agent.core_projection_public import ProjectionEventKindV1, ProjectionEventQueryV1
 
 
 DIGEST_A = "a" * 64
@@ -81,3 +82,52 @@ def test_non_loopback_and_missing_auth_are_rejected_before_transport():
             pass
         else:
             raise AssertionError("unsafe transport configuration was accepted")
+
+
+def test_projection_extension_is_discovered_and_read_on_separate_paths():
+    responses = {
+        "/v1/core/projection/capabilities": {
+            "protocol_version": "projection_events_v1",
+            "max_page_size": 100,
+            "max_text_bytes": 4096,
+            "max_events_per_execution": 2048,
+            "max_bytes_per_execution": 1_048_576,
+        },
+        "/v1/core/executions/execution-1/projection-events?since_sequence=0&limit=10": {
+            "execution_id": "execution-1",
+            "read_watermark": 1,
+            "next_sequence": 1,
+            "events": [
+                {
+                    "event_id": "projection-1",
+                    "execution_id": "execution-1",
+                    "sequence": 1,
+                    "execution_revision": 1,
+                    "kind": "projection.text_delta",
+                    "created_at": "2026-08-30T00:00:00.000Z",
+                    "public_data": {"text": "hello"},
+                }
+            ],
+            "has_more": False,
+        },
+    }
+
+    def request(_method, url, _headers, _body, _timeout):
+        path = url.removeprefix("http://127.0.0.1:8642")
+        return HTTPResult(200, canonical_json_bytes(responses[path]))
+
+    transport = CoreHTTPClientV1(
+        base_url="http://127.0.0.1:8642",
+        bearer_token="secret-token",
+        expected_contract_digest=DIGEST_A,
+        expected_registry_digest=DIGEST_B,
+        expected_adoption_generation=3,
+        requester=request,
+    )
+
+    assert transport.projection_capabilities().max_text_bytes == 4096
+    page = transport.read_projection_events(
+        ProjectionEventQueryV1("execution-1", since_sequence=0, limit=10)
+    )
+    assert page.events[0].kind is ProjectionEventKindV1.TEXT_DELTA
+    assert page.events[0].public_data["text"] == "hello"

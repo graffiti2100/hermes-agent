@@ -48,6 +48,14 @@ from agent.core_client_public import (
     ThreadExecutionPageV1,
     canonical_sha256,
 )
+from agent.core_projection_public import (
+    PROJECTION_PROTOCOL_VERSION,
+    ProjectionCapabilitiesV1,
+    ProjectionEventKindV1,
+    ProjectionEventPageV1,
+    ProjectionEventQueryV1,
+    ProjectionExecutionEventV1,
+)
 from agent.core_contracts import (
     AgentGeneration,
     CapabilityManifestRevision,
@@ -133,7 +141,6 @@ class CoreAuthorityState:
                 FeatureV1.COMPRESSION,
                 FeatureV1.CURSOR,
                 FeatureV1.LEGACY_DRAIN_PROJECTION,
-                FeatureV1.PROJECTION_EVENTS,
             ),
         )
 
@@ -785,7 +792,6 @@ class CoreQueryBindingV1:
         try:
             page = self.__reader.query_since(
                 ExecutionId(query.execution_id),
-                since_sequence=query.since_sequence,
                 cursor=query.cursor,
                 limit=query.limit,
             )
@@ -816,11 +822,6 @@ class CoreQueryBindingV1:
             "queued": (PublicEventKindV1.EXECUTION_QUEUED, {}),
             "starting": (PublicEventKindV1.EXECUTION_RUNNING, {}),
             "running": (PublicEventKindV1.EXECUTION_RUNNING, {}),
-            "projection.text_delta": (PublicEventKindV1.PROJECTION_TEXT_DELTA, None),
-            "projection.tool_started": (PublicEventKindV1.PROJECTION_TOOL_STARTED, None),
-            "projection.tool_completed": (PublicEventKindV1.PROJECTION_TOOL_COMPLETED, None),
-            "projection.tool_failed": (PublicEventKindV1.PROJECTION_TOOL_FAILED, None),
-            "projection.truncated": (PublicEventKindV1.PROJECTION_TRUNCATED, None),
         }
         for event in page.events:
             mapped = simple_kinds.get(event.kind)
@@ -844,6 +845,65 @@ class CoreQueryBindingV1:
             read_watermark=page.read_watermark,
             events=tuple(public_events),
             next_cursor=page.next_cursor,
+            has_more=page.has_more,
+        )
+
+    @staticmethod
+    def projection_capabilities() -> ProjectionCapabilitiesV1:
+        return ProjectionCapabilitiesV1(
+            protocol_version=PROJECTION_PROTOCOL_VERSION,
+            max_page_size=100,
+            max_text_bytes=4096,
+            max_events_per_execution=2048,
+            max_bytes_per_execution=1_048_576,
+        )
+
+    def read_projection_events(
+        self, query: ProjectionEventQueryV1
+    ) -> ProjectionEventPageV1:
+        if type(query) is not ProjectionEventQueryV1:
+            raise TypeError("query must be exactly ProjectionEventQueryV1")
+        try:
+            page = self.__reader.query_since(
+                ExecutionId(query.execution_id),
+                since_sequence=query.since_sequence,
+                limit=query.limit,
+            )
+        except ProjectionNotFound as exc:
+            raise _error(
+                CoreErrorCodeV1.NOT_FOUND,
+                "execution was not found",
+                execution_id=query.execution_id,
+                details={"resource": "execution"},
+            ) from exc
+        events = []
+        kinds = {
+            kind.value: kind
+            for kind in ProjectionEventKindV1
+        }
+        for event in page.events:
+            kind = kinds.get(event.kind)
+            if kind is None:
+                continue
+            events.append(
+                ProjectionExecutionEventV1(
+                    event_id=event.event_id,
+                    execution_id=str(event.execution_id),
+                    sequence=event.sequence,
+                    execution_revision=event.execution_revision,
+                    kind=kind,
+                    created_at=_timestamp(event.created_at),
+                    public_data=event.public_data,
+                )
+            )
+        next_sequence = (
+            page.events[-1].sequence if page.has_more else page.read_watermark
+        )
+        return ProjectionEventPageV1(
+            execution_id=query.execution_id,
+            read_watermark=page.read_watermark,
+            next_sequence=next_sequence,
+            events=tuple(events),
             has_more=page.has_more,
         )
 

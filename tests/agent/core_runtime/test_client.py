@@ -26,6 +26,7 @@ from agent.core_client_public import (
     ThreadExecutionQueryV1,
     canonical_sha256,
 )
+from agent.core_projection_public import ProjectionEventKindV1, ProjectionEventQueryV1
 from agent.core_contracts import (
     CapabilityManifestRevision,
     CredentialGrantId,
@@ -626,22 +627,21 @@ def test_query_since_reconnects_without_duplicates_or_missing_projection_events(
         capabilities_provider=lambda: authority.capabilities(registry.digest),
     )
 
-    first = query.read_events(
-        ExecutionEventQueryV1(receipt.execution_id, None, 100, since_sequence=0)
+    first = query.read_projection_events(
+        ProjectionEventQueryV1(receipt.execution_id, since_sequence=0, limit=100)
     )
     assert first.has_more is True
-    second = query.read_events(
-        ExecutionEventQueryV1(
+    second = query.read_projection_events(
+        ProjectionEventQueryV1(
             receipt.execution_id,
-            None,
-            100,
-            since_sequence=first.events[-1].sequence,
+            since_sequence=first.next_sequence,
+            limit=100,
         )
     )
     projection_sequences = [
         event.sequence
         for event in (*first.events, *second.events)
-        if event.kind.value == "projection.text_delta"
+        if event.kind is ProjectionEventKindV1.TEXT_DELTA
     ]
 
     assert len(projection_sequences) == 101
@@ -649,6 +649,31 @@ def test_query_since_reconnects_without_duplicates_or_missing_projection_events(
     assert projection_sequences == sorted(projection_sequences)
     assert second.has_more is False
     assert second.read_watermark == first.read_watermark
+
+
+def test_base_v1_event_reader_never_exposes_projection_extension_kinds(client_stack):
+    _db, repository, service, registry, control, _captured, adapters, authority = client_stack
+    receipt = control.admit(_admit(registry.digest, "admit-base-event-compat"))
+    assert adapters[0].started.wait(1)
+    assert service.append_projection_event(
+        adapters[0].context.execution_id,
+        adapters[0].context.fence,
+        event_id="projection:base-compat:1",
+        event_kind="projection.text_delta",
+        public_data={"text": "extension-only"},
+    ) == "applied"
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+
+    page = query.read_events(ExecutionEventQueryV1(receipt.execution_id, None, 100))
+
+    assert all(not event.kind.value.startswith("projection.") for event in page.events)
+    assert "projection_events_v1" not in {
+        feature.value for feature in query.capabilities().features
+    }
 
 
 def test_query_snapshot_uses_atomic_page_metadata_without_second_event_read(

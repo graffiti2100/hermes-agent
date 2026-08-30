@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, fields
 
 import pytest
 
@@ -13,6 +13,8 @@ from agent.core_client_public import (
     CoreErrorCodeV1,
     CoreQueryClientV1,
     ExecutionClassV1,
+    ExecutionEventQueryV1,
+    FeatureV1,
     PublicEventKindV1,
     PublicExecutionEventV1,
     ReceiptDispositionV1,
@@ -107,6 +109,18 @@ def test_closed_enums_and_public_error_list():
     assert CoreErrorCodeV1.CURSOR_AHEAD.value == "cursor_ahead"
     assert "exact_duplicate" not in {item.value for item in CoreErrorCodeV1}
     assert ReceiptDispositionV1.EXACT_DUPLICATE.value == "exact_duplicate"
+
+
+def test_projection_extension_does_not_change_exact_core_v1_wire_types():
+    assert "projection_events_v1" not in {feature.value for feature in FeatureV1}
+    assert not any(
+        kind.value.startswith("projection.") for kind in PublicEventKindV1
+    )
+    assert [field.name for field in fields(ExecutionEventQueryV1)] == [
+        "execution_id",
+        "cursor",
+        "limit",
+    ]
 
 
 def test_embedded_canonical_fixture_has_byte_and_hash_parity():

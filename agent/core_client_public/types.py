@@ -43,7 +43,6 @@ class FeatureV1(str, Enum):
     COMPRESSION = "compression_v1"
     CURSOR = "cursor_v1"
     LEGACY_DRAIN_PROJECTION = "legacy_drain_projection_v1"
-    PROJECTION_EVENTS = "projection_events_v1"
 
 
 class CancelReasonCodeV1(str, Enum):
@@ -160,11 +159,6 @@ class PublicEventKindV1(str, Enum):
     COMPRESSION_FAILED = "compression.failed"
     COMPRESSION_CANCELLED = "compression.cancelled"
     COMPRESSION_INTERRUPTED = "compression.interrupted"
-    PROJECTION_TEXT_DELTA = "projection.text_delta"
-    PROJECTION_TOOL_STARTED = "projection.tool_started"
-    PROJECTION_TOOL_COMPLETED = "projection.tool_completed"
-    PROJECTION_TOOL_FAILED = "projection.tool_failed"
-    PROJECTION_TRUNCATED = "projection.truncated"
 
 
 class CoreErrorCodeV1(str, Enum):
@@ -445,16 +439,11 @@ class ExecutionEventQueryV1:
     execution_id: str
     cursor: str | None
     limit: int
-    since_sequence: int | None = None
 
     def __post_init__(self) -> None:
         _opaque(self.execution_id, "execution_id")
         if self.cursor is not None:
             _cursor(self.cursor)
-        if self.since_sequence is not None:
-            _uint(self.since_sequence, "since_sequence")
-        if self.cursor is not None and self.since_sequence is not None:
-            raise ValueError("cursor and since_sequence are mutually exclusive")
         _page_limit(self.limit)
 
 
@@ -763,11 +752,6 @@ _EVENT_FIELDS: dict[PublicEventKindV1, frozenset[str]] = {
     PublicEventKindV1.APPROVAL_REQUESTED: frozenset(("approval_id", "approval_revision", "choices", "public_detail")),
     PublicEventKindV1.APPROVAL_RESOLVED: frozenset(("approval_id", "approval_revision", "choice")),
     PublicEventKindV1.APPROVAL_INVALIDATED: frozenset(("approval_id", "approval_revision", "reason")),
-    PublicEventKindV1.PROJECTION_TEXT_DELTA: frozenset(("text",)),
-    PublicEventKindV1.PROJECTION_TOOL_STARTED: frozenset(("tool_call_id", "tool_name", "preview")),
-    PublicEventKindV1.PROJECTION_TOOL_COMPLETED: frozenset(("tool_call_id", "tool_name", "preview")),
-    PublicEventKindV1.PROJECTION_TOOL_FAILED: frozenset(("tool_call_id", "tool_name", "preview")),
-    PublicEventKindV1.PROJECTION_TRUNCATED: frozenset(("reason",)),
 }
 _COMPRESSION_FIELDS = frozenset(("lineage_root_id", "compression_generation", "subject_tip_session_id", "result_tip_session_id", "predecessor_tip_session_id", "successor_tip_session_id", "outcome_class"))
 
@@ -831,19 +815,6 @@ def _validate_event_data(kind: PublicEventKindV1, data: Mapping[str, Any]) -> No
         _opaque(data["approval_id"], "public_data.approval_id")
         _uint(data["approval_revision"], "public_data.approval_revision", positive=True)
         if data["reason"] not in {"terminal", "attempt_replaced", "owner_lost", "policy_changed"}:
-            raise ValueError("public_data.reason is invalid")
-    elif kind is PublicEventKindV1.PROJECTION_TEXT_DELTA:
-        _text(data["text"], "public_data.text", 4096, empty=False)
-    elif kind in {
-        PublicEventKindV1.PROJECTION_TOOL_STARTED,
-        PublicEventKindV1.PROJECTION_TOOL_COMPLETED,
-        PublicEventKindV1.PROJECTION_TOOL_FAILED,
-    }:
-        _text(data["tool_call_id"], "public_data.tool_call_id", 128)
-        _text(data["tool_name"], "public_data.tool_name", 128)
-        _text(data["preview"], "public_data.preview", 1024)
-    elif kind is PublicEventKindV1.PROJECTION_TRUNCATED:
-        if data["reason"] != "execution_projection_limit":
             raise ValueError("public_data.reason is invalid")
 
 

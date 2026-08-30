@@ -28,9 +28,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from agent.core_client_public import (
     AdoptionModeV1,
     CommandKindV1,
-    PublicEventKindV1,
 )
 from agent.core_client_public.encoding import canonical_sha256
+from agent.core_projection_public import ProjectionEventKindV1
 from hermes_state import SessionDB
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -688,12 +688,17 @@ class TestAgentExecution:
                     registry_digest="d" * 64,
                 )
 
+            def projection_capabilities(self):
+                return SimpleNamespace(protocol_version="projection_events_v1")
+
             def admit(self, request):
                 self.requests.append(request)
                 return SimpleNamespace(execution_id="execution-1", execution_revision=1)
 
-            def read_events(self, _query):
-                return SimpleNamespace(events=(), read_watermark=1, has_more=False)
+            def read_projection_events(self, _query):
+                return SimpleNamespace(
+                    events=(), read_watermark=1, next_sequence=1, has_more=False
+                )
 
             def get_execution(self, _execution_id):
                 return SimpleNamespace(
@@ -814,10 +819,13 @@ class TestAgentExecution:
                     registry_digest="d" * 64,
                 )
 
+            def projection_capabilities(self):
+                return SimpleNamespace(protocol_version="projection_events_v1")
+
             def admit(self, _request):
                 return SimpleNamespace(execution_id="execution-1", execution_revision=1)
 
-            def read_events(self, query):
+            def read_projection_events(self, query):
                 self.queries.append(query)
                 if len(self.queries) == 1:
                     return SimpleNamespace(
@@ -825,12 +833,13 @@ class TestAgentExecution:
                             SimpleNamespace(
                                 sequence=sequence,
                                 event_id=f"projection-{sequence}",
-                                kind=PublicEventKindV1.PROJECTION_TEXT_DELTA,
+                                kind=ProjectionEventKindV1.TEXT_DELTA,
                                 public_data={"text": str(sequence)},
                             )
                             for sequence in range(1, 101)
                         ),
                         read_watermark=101,
+                        next_sequence=100,
                         has_more=True,
                     )
                 return SimpleNamespace(
@@ -838,11 +847,12 @@ class TestAgentExecution:
                         SimpleNamespace(
                             sequence=101,
                             event_id="projection-101",
-                            kind=PublicEventKindV1.PROJECTION_TEXT_DELTA,
+                            kind=ProjectionEventKindV1.TEXT_DELTA,
                             public_data={"text": "101"},
                         ),
                     ),
                     read_watermark=101,
+                    next_sequence=101,
                     has_more=False,
                 )
 
@@ -1096,7 +1106,7 @@ class TestCapabilitiesEndpoint:
             assert "API-server host" in data["runtime"]["description"]
             assert data["features"]["chat_completions"] is True
             assert data["features"]["run_status"] is True
-            assert data["features"]["run_events_sse"] is True
+            assert data["features"]["run_events_sse"] is False
             assert data["features"]["session_continuity_header"] == "X-Hermes-Session-Id"
             assert data["endpoints"]["run_status"]["path"] == "/v1/runs/{run_id}"
             assert data["endpoints"]["skills"] == {"method": "GET", "path": "/v1/skills"}

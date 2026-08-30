@@ -15,9 +15,8 @@ from .types import (
     CommandKindV1,
     ControlHeaderV1,
     ExecutionClassV1,
-    ExecutionEventQueryV1,
-    PublicEventKindV1,
 )
+from agent.core_projection_public import ProjectionEventKindV1, ProjectionEventQueryV1
 
 
 class CoreManagedSurfaceAgent:
@@ -82,15 +81,15 @@ class CoreManagedSurfaceAgent:
 
     def _emit_projection(self, event, callback) -> bool:
         data = event.public_data
-        if event.kind is PublicEventKindV1.PROJECTION_TEXT_DELTA:
+        if event.kind is ProjectionEventKindV1.TEXT_DELTA:
             text = str(data.get("text") or "")
             if text and callable(callback):
                 callback(text)
             return bool(text)
         callback_name = {
-            PublicEventKindV1.PROJECTION_TOOL_STARTED: "tool_start_callback",
-            PublicEventKindV1.PROJECTION_TOOL_COMPLETED: "tool_complete_callback",
-            PublicEventKindV1.PROJECTION_TOOL_FAILED: "tool_progress_callback",
+            ProjectionEventKindV1.TOOL_STARTED: "tool_start_callback",
+            ProjectionEventKindV1.TOOL_COMPLETED: "tool_complete_callback",
+            ProjectionEventKindV1.TOOL_FAILED: "tool_progress_callback",
         }.get(event.kind)
         tool_callback = getattr(self, callback_name, None) if callback_name else None
         if callable(tool_callback):
@@ -106,6 +105,7 @@ class CoreManagedSurfaceAgent:
 
     def run_conversation(self, user_message: str, conversation_history=None, task_id: str | None = None, **_kwargs):
         capabilities = self._client.capabilities()
+        self._client.projection_capabilities()
         payload = {
             "input": user_message,
             "conversation_history": list(conversation_history or ()),
@@ -178,17 +178,14 @@ class CoreManagedSurfaceAgent:
             self, "stream_delta_callback", None
         )
         while time.monotonic() < deadline:
-            page = self._client.read_events(ExecutionEventQueryV1(
+            page = self._client.read_projection_events(ProjectionEventQueryV1(
                 execution_id=receipt.execution_id,
-                cursor=None,
                 limit=100,
                 since_sequence=next_sequence,
             ))
             for event in page.events:
                 emitted_text = self._emit_projection(event, callback) or emitted_text
-            next_sequence = (
-                page.events[-1].sequence if page.has_more else page.read_watermark
-            )
+            next_sequence = page.next_sequence
             if page.has_more:
                 continue
             snapshot = self._client.get_execution(receipt.execution_id)
