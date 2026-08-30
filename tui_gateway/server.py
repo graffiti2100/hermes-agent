@@ -1436,7 +1436,7 @@ def _start_agent_build(sid: str, session: dict) -> None:
             # Build against the session's profile (global-remote): bind its
             # HERMES_HOME so config/skills/model resolve to it, and hand the
             # agent that profile's db so turns persist to the right state.db.
-            session_db = None
+            session_db = _get_db()
             if profile_home:
                 home_token = set_hermes_home_override(profile_home)
                 try:
@@ -4784,6 +4784,7 @@ def _make_agent(
         model=model,
         platform="tui",
         session_id=session_id or key,
+        session_db=session_db,
         ephemeral_system_prompt=system_prompt or None,
         **_agent_cbs(sid),
     )

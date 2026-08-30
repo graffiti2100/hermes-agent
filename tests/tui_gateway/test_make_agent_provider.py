@@ -3,7 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 
-def _build(*, config=None, model_override=None):
+def _build(*, config=None, model_override=None, session_db=None):
     client = MagicMock(name="core-client")
     with (
         patch("tui_gateway.server._load_cfg", return_value=config or {"agent": {}, "model": {"default": "default-model"}}),
@@ -13,7 +13,13 @@ def _build(*, config=None, model_override=None):
     ):
         from tui_gateway.server import _make_agent
 
-        _make_agent("sid-1", "thread-1", session_id="session-1", model_override=model_override)
+        _make_agent(
+            "sid-1",
+            "thread-1",
+            session_id="session-1",
+            session_db=session_db,
+            model_override=model_override,
+        )
     return client, surface.call_args.kwargs
 
 
@@ -24,6 +30,12 @@ def test_make_agent_uses_fixed_core_executor_and_client():
     assert kwargs["thread_key"] == "thread-1"
     assert kwargs["session_id"] == "session-1"
     assert kwargs["platform"] == "tui"
+
+
+def test_make_agent_passes_durable_operation_store_to_managed_surface():
+    session_db = object()
+    _client, kwargs = _build(session_db=session_db)
+    assert kwargs["session_db"] is session_db
 
 
 def test_make_agent_accepts_model_but_not_provider_authority_fields():
