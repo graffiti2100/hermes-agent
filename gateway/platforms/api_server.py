@@ -1060,6 +1060,7 @@ class _CoreManagedRootWorker:
         self._cancelled = Event()
         self._approval_session_key = ""
         self._approval_serial = 0
+        self._projection_sink: _CoreProjectionSink | None = None
 
     @staticmethod
     def _user_message(raw_input: object) -> str:
@@ -1112,6 +1113,7 @@ class _CoreManagedRootWorker:
         route = self._adapter._resolve_route(payload.get("model"))
         self._approval_session_key = str(context.execution_id)
         projection_sink = _CoreProjectionSink(self._service, context)
+        self._projection_sink = projection_sink
         self._agent = self._adapter._create_agent(
             ephemeral_system_prompt=(None if instructions is None else str(instructions)),
             session_id=session_id,
@@ -1209,6 +1211,12 @@ class _CoreManagedRootWorker:
         interrupt = getattr(self._agent, "interrupt", None)
         if callable(interrupt):
             interrupt(reason)
+        projection_sink = self._projection_sink
+        if projection_sink is not None:
+            # CANCEL_ACKNOWLEDGED is terminal.  Fence every callback buffered
+            # before the cancel signal before Core can commit that terminal.
+            projection_sink.flush()
+            projection_sink.raise_if_failed()
         return WorkerObservation(
             RequestId(f"cancel-{context.execution_id}"),
             context.execution_id,

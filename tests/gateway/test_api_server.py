@@ -31,6 +31,14 @@ from agent.core_client_public import (
     CommandKindV1,
 )
 from agent.core_client_public.encoding import canonical_sha256
+from agent.core_contracts import (
+    AgentGeneration,
+    ExecutionAttemptId,
+    ExecutionFence,
+    ExecutionId,
+    OwnerGeneration,
+    RuntimeEpoch,
+)
 from agent.core_projection_public import ProjectionEventKindV1
 from hermes_state import SessionDB
 
@@ -745,8 +753,8 @@ class TestAgentExecution:
 
             def run_conversation(self, **_kwargs):
                 self.stream_delta_callback("partial before cancel")
-                worker_ref[0]._cancelled.set()
-                self.interrupt("user stopped")
+                observation = worker_ref[0].request_cancel(context, "user stopped")
+                timeline.append(observation.kind.value)
                 return {"final_response": "stopped"}
 
         class _Adapter:
@@ -776,15 +784,20 @@ class TestAgentExecution:
             },
         )
         context = SimpleNamespace(
-            execution_id="execution-1",
-            fence=SimpleNamespace(execution_attempt_id="attempt-1"),
+            execution_id=ExecutionId("execution-1"),
+            fence=ExecutionFence(
+                ExecutionAttemptId("attempt-1"),
+                RuntimeEpoch(1),
+                OwnerGeneration(1),
+                AgentGeneration(1),
+            ),
         )
         worker = _CoreManagedRootWorker(_Adapter(), bound, _Service())
         worker_ref.append(worker)
 
         worker.start(context, lambda _value: timeline.append("terminal"))
 
-        assert timeline == ["interrupt", "projection"]
+        assert timeline == ["interrupt", "projection", "cancel_acknowledged"]
 
     def test_managed_worker_projection_append_failure_prevents_terminal_observation(self):
         terminal = []
