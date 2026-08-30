@@ -101,8 +101,11 @@ def _has_typed_failure_result(tool_name: str, result: object) -> bool:
             return False
     if not isinstance(data, dict):
         return False
-    if tool_name == "terminal" and data.get("exit_code") is not None:
-        return data.get("exit_code") != 0
+    if tool_name == "terminal":
+        if data.get("status") == "outcome_unknown":
+            return True
+        if data.get("exit_code") is not None:
+            return data.get("exit_code") != 0
     return data.get("success") is False
 
 

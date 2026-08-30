@@ -584,8 +584,10 @@ def test_outcome_unknown_ends_turn_without_retry_or_second_model_request(tmp_pat
     release = threading.Event()
     progress: list[str] = []
     complete: list[str] = []
+    failed: list[str] = []
     agent.tool_progress_callback = lambda event, *_a, **_k: progress.append(event)
     agent.tool_complete_callback = lambda *_a, **_k: complete.append("complete")
+    agent.tool_failed_callback = lambda *_a, **_k: failed.append("failed")
     agent._append_guardrail_observation = MagicMock(
         side_effect=lambda _name, _args, value, **_kw: value
     )
@@ -619,8 +621,9 @@ def test_outcome_unknown_ends_turn_without_retry_or_second_model_request(tmp_pat
     matching = [m for m in result["messages"] if m.get("tool_call_id") == "terminal-call"]
     assert len(matching) == 1
     assert json.loads(matching[0]["content"])["status"] == "outcome_unknown"
-    assert progress.count("tool.completed") == 1
-    assert complete == ["complete"]
+    assert progress.count("tool.completed") == 0
+    assert failed == ["failed"]
+    assert complete == []
     assert verification.call_count == 1
     assert hooks.call_count == 1
     assert agent._append_guardrail_observation.call_count == 1
