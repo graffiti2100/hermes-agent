@@ -212,6 +212,55 @@ def test_surface_does_not_silently_drop_unrelated_float_values():
     assert client.requests == []
 
 
+def test_surface_bounds_large_desktop_replay_at_latest_complete_user_turn():
+    client = _AmbiguousAdmitClient()
+    agent = CoreManagedSurfaceAgent(
+        client=client,
+        registered_executor_id="tui_foreground_managed_root",
+        session_id="20260829_191213_669634",
+        thread_key="20260829_191213_669634",
+        model="gpt-5.6-sol",
+    )
+    history = [
+        {"role": "user", "content": "old context " + "x" * 50_000},
+        {"role": "assistant", "content": "old answer " + "y" * 20_000},
+        {"role": "user", "content": "latest complete turn"},
+        {"role": "assistant", "content": "latest answer " + "z" * 55_000},
+    ]
+
+    agent.run_conversation(
+        "real Desktop follow-up",
+        conversation_history=history,
+        logical_operation_id="desktop-large-history-turn",
+    )
+
+    admitted = list(client.requests[0].input["conversation_history"])
+    assert admitted == history[2:]
+    assert history[0]["content"].startswith("old context ")
+
+
+def test_surface_keeps_all_desktop_replay_when_admission_fits():
+    client = _AmbiguousAdmitClient()
+    agent = CoreManagedSurfaceAgent(
+        client=client,
+        registered_executor_id="tui_foreground_managed_root",
+        session_id="session-1",
+        thread_key="session-1",
+    )
+    history = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second"},
+    ]
+
+    agent.run_conversation(
+        "next turn",
+        conversation_history=history,
+        logical_operation_id="desktop-small-history-turn",
+    )
+
+    assert list(client.requests[0].input["conversation_history"]) == history
+
+
 def test_cli_pending_operation_identity_survives_database_reopen(tmp_path):
     path = tmp_path / "state.db"
     fingerprint = canonical_sha256({"input": "same logical turn"})

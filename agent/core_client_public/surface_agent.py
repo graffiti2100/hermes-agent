@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import time
 
-from .encoding import canonical_sha256
+from .encoding import canonical_json_bytes, canonical_sha256
 from .types import (
     CONTRACT_VERSION,
     AdmitRequestV1,
@@ -23,6 +23,8 @@ from .projection_delivery import deliver_tool_projection_event
 
 class CoreManagedSurfaceAgent:
     """Translate the legacy agent-shaped UI boundary into Core V1 commands."""
+
+    _MAX_ADMISSION_INPUT_BYTES = 65_536
 
     def __init__(self, *, client, registered_executor_id: str, session_id: str, thread_key: str | None = None, model: str = "", platform: str = "", stream_delta_callback=None, tool_start_callback=None, tool_complete_callback=None, tool_failed_callback=None, tool_progress_callback=None, ephemeral_system_prompt: str | None = None, **_ignored) -> None:
         self._client = client
@@ -112,6 +114,34 @@ class CoreManagedSurfaceAgent:
             result.append(item)
         return result
 
+    @classmethod
+    def _bounded_admission_payload(cls, payload):
+        """Keep the newest complete user-turn suffix within the Core input cap."""
+        if len(canonical_json_bytes(payload)) <= cls._MAX_ADMISSION_INPUT_BYTES:
+            return payload
+        history = payload.get("conversation_history") or []
+        empty = dict(payload)
+        empty["conversation_history"] = []
+        history_budget = (
+            cls._MAX_ADMISSION_INPUT_BYTES - len(canonical_json_bytes(empty)) + 2
+        )
+        used = 2  # canonical bytes for []
+        count = 0
+        start = None
+        for index in range(len(history) - 1, -1, -1):
+            item_size = len(canonical_json_bytes(history[index]))
+            candidate = used + item_size + (1 if count else 0)
+            if candidate > history_budget:
+                break
+            used = candidate
+            count += 1
+            item = history[index]
+            if type(item) is dict and item.get("role") == "user":
+                start = index
+        bounded = dict(payload)
+        bounded["conversation_history"] = history[start:] if start is not None else []
+        return bounded
+
     def run_conversation(self, user_message: str, conversation_history=None, task_id: str | None = None, **_kwargs):
         capabilities = self._client.capabilities()
         self._client.projection_capabilities()
@@ -124,6 +154,7 @@ class CoreManagedSurfaceAgent:
             "metadata": {"source": self._executor_id},
         }
         payload = {key: value for key, value in payload.items() if value is not None}
+        payload = self._bounded_admission_payload(payload)
         payload_fingerprint = canonical_sha256(payload)
         logical_operation_id = _kwargs.get("logical_operation_id")
         recovered_pending = False
