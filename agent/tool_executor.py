@@ -91,6 +91,21 @@ class ToolResultPersistenceError(RuntimeError):
     """The selected tool result could not be made durable."""
 
 
+def _has_typed_failure_result(tool_name: str, result: object) -> bool:
+    """Read only explicit result status fields; never infer from error text."""
+    data = result
+    if isinstance(result, str):
+        try:
+            data = json.loads(result)
+        except (TypeError, json.JSONDecodeError):
+            return False
+    if not isinstance(data, dict):
+        return False
+    if tool_name == "terminal" and data.get("exit_code") is not None:
+        return data.get("exit_code") != 0
+    return data.get("success") is False
+
+
 def _resolve_concurrent_tool_timeout() -> float | None:
     raw = os.getenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "").strip()
     if not raw:
@@ -889,11 +904,12 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 logging.debug(f"Tool start callback error: {cb_err}")
 
     # ── Concurrent execution ─────────────────────────────────────────
-    # Each slot holds (function_name, function_args, function_result, duration, error_flag, blocked_flag, middleware_trace)
+    # Each slot holds (function_name, function_args, function_result, duration,
+    # display_error_flag, blocked_flag, middleware_trace, typed_failure_flag).
     results = [None] * num_tools
     for i, (tc, name, args, middleware_trace, block_result, blocked_by_guardrail) in enumerate(parsed_calls):
         if block_result is not None:
-            results[i] = (name, args, block_result, 0.0, True, True, middleware_trace)
+            results[i] = (name, args, block_result, 0.0, True, True, middleware_trace, False)
 
     # Touch activity before launching workers so the gateway knows
     # we're executing tools (not stuck).
@@ -930,6 +946,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # ContextVars are propagated by propagate_context_to_thread() at the
         # submit site below (GHSA-qg5c-hvr5-hjgr, #13617).
         start = time.time()
+        typed_failure = False
         try:
             try:
                 result = agent._invoke_tool(
@@ -958,18 +975,29 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 )
                 duration = time.time() - start
                 logger.info("tool %s cancelled (%.2fs)", function_name, duration)
-                results[index] = (function_name, function_args, result, duration, True, False, middleware_trace)
+                results[index] = (function_name, function_args, result, duration, True, False, middleware_trace, True)
                 return
             except Exception as tool_error:
+                typed_failure = True
                 result = f"Error executing tool '{function_name}': {tool_error}"
                 logger.error("_invoke_tool raised for %s: %s", function_name, tool_error, exc_info=True)
             duration = time.time() - start
             is_error, _ = _detect_tool_failure(function_name, result)
+            typed_failure = typed_failure or _has_typed_failure_result(function_name, result)
             if is_error:
                 logger.info("tool %s failed (%.2fs): %s", function_name, duration, result[:200])
             else:
                 logger.info("tool %s completed (%.2fs, %d chars)", function_name, duration, len(result))
-            results[index] = (function_name, function_args, result, duration, is_error, False, middleware_trace)
+            results[index] = (
+                function_name,
+                function_args,
+                result,
+                duration,
+                is_error,
+                False,
+                middleware_trace,
+                typed_failure,
+            )
         finally:
             # Tear down worker-tid tracking.  Clear any interrupt bit we may
             # have set so the next task scheduled onto this recycled tid
@@ -1045,6 +1073,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                                     True,
                                     False,
                                     middleware_trace,
+                                    True,
                                 )
                         break
                     futures.append(f)
@@ -1160,6 +1189,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     for i, (tc, name, args, middleware_trace, block_result, blocked_by_guardrail) in enumerate(parsed_calls):
         r = results[i]
         blocked = False
+        terminal_is_error = False
+        typed_failure = False
         _source_is_hard_capped_mcp = False
         # A worker can finish and write results[i] in the window between the
         # deadline snapshot (timed_out_indices, taken from not_done) and this
@@ -1181,6 +1212,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 middleware_trace=list(middleware_trace),
             )
             tool_duration = float(timeout_s or 0.0)
+            terminal_is_error = True
+            typed_failure = True
         elif r is None:
             # Tool was cancelled (interrupt) or thread didn't return
             if agent._interrupt_requested:
@@ -1212,8 +1245,20 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     middleware_trace=list(middleware_trace),
                 )
             tool_duration = 0.0
+            terminal_is_error = True
+            typed_failure = True
         else:
-            function_name, function_args, function_result, tool_duration, is_error, blocked, middleware_trace = r
+            (
+                function_name,
+                function_args,
+                function_result,
+                tool_duration,
+                is_error,
+                blocked,
+                middleware_trace,
+                typed_failure,
+            ) = r
+            terminal_is_error = bool(is_error)
             _source_is_hard_capped_mcp = bool(
                 getattr(function_result, "was_hard_capped", False)
             )
@@ -1242,11 +1287,16 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                 except Exception as _ver_err:
                     logging.debug("file-mutation verifier record failed: %s", _ver_err)
 
-            if not blocked and agent.tool_progress_callback:
+            if (
+                not blocked
+                and agent.tool_progress_callback
+                and (not typed_failure or not getattr(agent, "tool_failed_callback", None))
+            ):
                 try:
                     agent.tool_progress_callback(
                         "tool.completed", function_name, None, None,
-                        duration=tool_duration, is_error=is_error,
+                        duration=tool_duration,
+                        is_error=(terminal_is_error and not getattr(agent, "tool_failed_callback", None)),
                         result=function_result, tool_call_id=tc.id,
                     )
                 except Exception as cb_err:
@@ -1272,7 +1322,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         agent._current_tool = None
         agent._touch_activity(f"tool completed: {name} ({tool_duration:.1f}s)")
 
-        if not blocked and agent.tool_complete_callback:
+        if not blocked and typed_failure and getattr(agent, "tool_failed_callback", None):
+            try:
+                display_args = _redact_tool_args_for_display(name, args) or args
+                agent.tool_failed_callback(tc.id, name, display_args, function_result)
+            except Exception as cb_err:
+                logging.debug(f"Tool failed callback error: {cb_err}")
+        elif not blocked and agent.tool_complete_callback:
             try:
                 display_args = _redact_tool_args_for_display(name, args) or args
                 agent.tool_complete_callback(tc.id, name, display_args, function_result)
@@ -1435,6 +1491,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         _execution_blocked = _block_msg is not None or _guardrail_block_decision is not None
         _terminal_admission: dict[str, Any] | None = None
         _durable_terminal_message: dict[str, Any] | None = None
+        _typed_failure = False
 
         if (
             not _execution_blocked
@@ -1748,6 +1805,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 )
                 _delegate_result = function_result
             except Exception as tool_error:
+                _typed_failure = True
                 function_result = (
                     f"Error executing tool 'delegate_task': {tool_error}"
                 )
@@ -1789,6 +1847,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 )
                 _ce_result = function_result
             except Exception as tool_error:
+                _typed_failure = True
                 function_result = json.dumps({"error": f"Context engine tool '{function_name}' failed: {tool_error}"})
                 logger.error("context_engine.handle_tool_call raised for %s: %s", function_name, tool_error, exc_info=True)
             finally:
@@ -1823,6 +1882,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 )
                 _mem_result = function_result
             except Exception as tool_error:
+                _typed_failure = True
                 function_result = json.dumps({"error": f"Memory tool '{function_name}' failed: {tool_error}"})
                 logger.error("memory_manager.handle_tool_call raised for %s: %s", function_name, tool_error, exc_info=True)
             finally:
@@ -1891,6 +1951,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     pass
                 raise
             except Exception as tool_error:
+                _typed_failure = True
                 function_result = f"Error executing tool '{function_name}': {tool_error}"
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             finally:
@@ -1932,6 +1993,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     pass
                 raise
             except Exception as tool_error:
+                _typed_failure = True
                 function_result = f"Error executing tool '{function_name}': {tool_error}"
                 logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
             tool_duration = time.time() - tool_start_time
@@ -2059,6 +2121,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         # Log tool errors to the persistent error log so [error] tags
         # in the UI always have a corresponding detailed entry on disk.
         _is_error_result, _ = _detect_tool_failure(function_name, function_result)
+        _typed_failure = _typed_failure or _has_typed_failure_result(function_name, function_result)
         # The agent-runtime tools above (todo, session_search, memory,
         # context-engine, memory-manager, clarify, delegate_task) are
         # dispatched inline — they never reach handle_function_call, so the
@@ -2110,11 +2173,16 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             except Exception as _ver_err:
                 logging.debug("file-mutation verifier record failed: %s", _ver_err)
 
-        if not _execution_blocked and agent.tool_progress_callback:
+        if (
+            not _execution_blocked
+            and agent.tool_progress_callback
+            and (not _typed_failure or not getattr(agent, "tool_failed_callback", None))
+        ):
             try:
                 agent.tool_progress_callback(
                     "tool.completed", function_name, None, None,
-                    duration=tool_duration, is_error=_is_error_result,
+                    duration=tool_duration,
+                    is_error=(_is_error_result and not getattr(agent, "tool_failed_callback", None)),
                     result=function_result, tool_call_id=tool_call.id,
                 )
             except Exception as cb_err:
@@ -2128,7 +2196,13 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             _log_result = _multimodal_text_summary(function_result)
             logging.debug(f"Tool result ({len(_log_result)} chars): {_log_result}")
 
-        if not _execution_blocked and agent.tool_complete_callback:
+        if not _execution_blocked and _typed_failure and getattr(agent, "tool_failed_callback", None):
+            try:
+                display_args = _redact_tool_args_for_display(function_name, function_args) or function_args
+                agent.tool_failed_callback(tool_call.id, function_name, display_args, function_result)
+            except Exception as cb_err:
+                logging.debug(f"Tool failed callback error: {cb_err}")
+        elif not _execution_blocked and agent.tool_complete_callback:
             try:
                 display_args = _redact_tool_args_for_display(function_name, function_args) or function_args
                 agent.tool_complete_callback(tool_call.id, function_name, display_args, function_result)

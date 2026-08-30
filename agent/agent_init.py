@@ -237,6 +237,7 @@ def init_agent(
     tool_progress_callback: callable = None,
     tool_start_callback: callable = None,
     tool_complete_callback: callable = None,
+    tool_failed_callback: callable = None,
     thinking_callback: callable = None,
     reasoning_callback: callable = None,
     clarify_callback: callable = None,
@@ -469,6 +470,7 @@ def init_agent(
     agent.tool_progress_callback = tool_progress_callback
     agent.tool_start_callback = tool_start_callback
     agent.tool_complete_callback = tool_complete_callback
+    agent.tool_failed_callback = tool_failed_callback
     agent.suppress_status_output = False
     agent.thinking_callback = thinking_callback
     agent.reasoning_callback = reasoning_callback

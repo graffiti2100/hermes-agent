@@ -2261,6 +2261,29 @@ class TestExecuteToolCalls:
         assert len(completed) == 1
         assert completed[0][1]["is_error"] is True
         assert len(complete_calls) == 1
+
+    def test_delegate_dispatch_exception_uses_typed_failure_when_available(self, agent):
+        tc = _mock_tool_call(
+            name="delegate_task",
+            arguments='{"goal":"trigger policy failure"}',
+            call_id="delegate-typed-1",
+        )
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
+        failures = []
+        completions = []
+        progress = []
+        agent.tool_failed_callback = lambda *args: failures.append(args)
+        agent.tool_complete_callback = lambda *args: completions.append(args)
+        agent.tool_progress_callback = lambda *args, **kwargs: progress.append((args, kwargs))
+        agent._dispatch_delegate_task = MagicMock(
+            side_effect=RuntimeError("managed child policy rejected parent")
+        )
+
+        agent._execute_tool_calls_sequential(mock_msg, [], "task-1")
+
+        assert [entry[0] for entry in failures] == ["delegate-typed-1"]
+        assert completions == []
+        assert not [item for item in progress if item[0][0] == "tool.completed"]
         assert agent._current_tool is None
 
     def test_delegate_keyboard_interrupt_still_propagates(self, agent):
@@ -2751,6 +2774,56 @@ class TestConcurrentToolExecution:
         # Second tool should succeed
         assert messages[1]["tool_call_id"] == "c2"
         assert "success" in messages[1]["content"]
+
+    def test_concurrent_typed_failure_is_not_reported_as_completion(self, agent):
+        tc1 = _mock_tool_call(name="web_search", arguments='{"q": "boom"}', call_id="c1")
+        tc2 = _mock_tool_call(name="web_search", arguments='{"q": "ok"}', call_id="c2")
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc1, tc2])
+        messages = []
+        failures = []
+        completions = []
+        agent.tool_failed_callback = lambda call_id, name, args, result: failures.append(
+            (call_id, name, args, result)
+        )
+        agent.tool_complete_callback = lambda call_id, name, args, result: completions.append(
+            (call_id, name, args, result)
+        )
+
+        def fake_handle(name, args, task_id, **kwargs):
+            if args.get("q") == "boom":
+                raise RuntimeError("boom")
+            return "success"
+
+        with patch("run_agent.handle_function_call", side_effect=fake_handle):
+            agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
+
+        assert [entry[0] for entry in failures] == ["c1"]
+        assert [entry[0] for entry in completions] == ["c2"]
+
+    def test_concurrent_error_field_without_typed_failure_completes(self, agent):
+        tc1 = _mock_tool_call(name="web_search", arguments='{"q": "domain"}', call_id="c1")
+        tc2 = _mock_tool_call(name="web_search", arguments='{"q": "ok"}', call_id="c2")
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc1, tc2])
+        messages = []
+        failures = []
+        completions = []
+        progress = []
+        agent.tool_failed_callback = lambda *args: failures.append(args)
+        agent.tool_complete_callback = lambda *args: completions.append(args)
+        agent.tool_progress_callback = lambda *args, **kwargs: progress.append((args, kwargs))
+
+        def fake_handle(name, args, task_id, **kwargs):
+            if args.get("q") == "domain":
+                return '{"error":"successful domain payload"}'
+            return "success"
+
+        with patch("run_agent.handle_function_call", side_effect=fake_handle):
+            agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
+
+        assert failures == []
+        assert {entry[0] for entry in completions} == {"c1", "c2"}
+        terminal_progress = [item for item in progress if item[0][0] == "tool.completed"]
+        assert all(item[1]["is_error"] is False for item in terminal_progress)
 
     def test_concurrent_submit_shutdown_error_returns_tool_errors(self, agent):
         """Submit-time interpreter shutdown should not escape the outer loop."""

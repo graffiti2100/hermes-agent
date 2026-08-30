@@ -711,6 +711,7 @@ class TestAgentExecution:
         )
         sink = _CoreProjectionSink(_Service(), context)
 
+        sink.tool_started("call-2", "web_search", {})
         sink.tool_progress(
             "tool.completed",
             "web_search",
@@ -720,13 +721,106 @@ class TestAgentExecution:
         )
         sink.tool_completed("call-2", "web_search", {}, "network error")
 
-        assert len(events) == 1
-        assert events[0].kind is ProjectionEventKindV1.TOOL_FAILED
-        assert events[0].public_data == {
+        terminal = [event for event in events if event.kind is not ProjectionEventKindV1.TOOL_STARTED]
+        assert len(terminal) == 1
+        assert terminal[0].kind is ProjectionEventKindV1.TOOL_FAILED
+        assert terminal[0].public_data == {
             "tool_call_id": "call-2",
             "tool_name": "web_search",
             "preview": "network error",
         }
+
+    def test_b3_success_payload_error_field_is_not_a_tool_failure(self):
+        events = []
+
+        class _Service:
+            def append_projection_event(self, execution_id, _fence, **kwargs):
+                events.append((execution_id, kwargs["event_kind"], kwargs["public_data"]))
+                return "applied"
+
+        context = SimpleNamespace(
+            execution_id="execution-success",
+            fence=SimpleNamespace(execution_attempt_id="attempt-success"),
+        )
+        sink = _CoreProjectionSink(_Service(), context)
+        sink.tool_started("call-domain-error", "lookup", {})
+        sink.tool_completed(
+            "call-domain-error",
+            "lookup",
+            {},
+            {"error": "this is successful domain data"},
+        )
+
+        assert [event[1] for event in events] == [
+            "projection.tool_started",
+            "projection.tool_completed",
+        ]
+
+    def test_b3_typed_failure_wins_over_progress_and_late_completion_once(self):
+        events = []
+
+        class _Service:
+            def append_projection_event(self, execution_id, _fence, **kwargs):
+                events.append((execution_id, kwargs["event_kind"], kwargs["public_data"]))
+                return "applied"
+
+        context = SimpleNamespace(
+            execution_id="execution-dedup",
+            fence=SimpleNamespace(execution_attempt_id="attempt-dedup"),
+        )
+        sink = _CoreProjectionSink(_Service(), context)
+        sink.tool_started("call-dedup", "web_search", {})
+        sink.tool_progress(
+            "tool.completed",
+            "web_search",
+            is_error=True,
+            result="progress fallback",
+            tool_call_id="call-dedup",
+        )
+        sink.tool_failed("call-dedup", "web_search", {}, "typed failure")
+        sink.tool_completed("call-dedup", "web_search", {}, "late completion")
+
+        terminal = [event for event in events if event[1] != "projection.tool_started"]
+        assert [event[1] for event in terminal] == ["projection.tool_failed"]
+        assert terminal[0][2]["preview"] == "typed failure"
+
+    def test_b3_unstarted_failure_is_not_invented_and_attempts_are_isolated(self):
+        events = []
+
+        class _Service:
+            def append_projection_event(self, execution_id, _fence, **kwargs):
+                events.append((execution_id, kwargs["event_kind"], kwargs["public_data"]))
+                return "applied"
+
+        service = _Service()
+        first = _CoreProjectionSink(
+            service,
+            SimpleNamespace(
+                execution_id="execution-attempts",
+                fence=SimpleNamespace(execution_attempt_id="attempt-1"),
+            ),
+        )
+        first.tool_failed("call-shared", "web_search", {}, "never started")
+        assert events == []
+
+        first.tool_started("call-shared", "web_search", {})
+        first.tool_failed("call-shared", "web_search", {}, "attempt one")
+        second = _CoreProjectionSink(
+            service,
+            SimpleNamespace(
+                execution_id="execution-attempts",
+                fence=SimpleNamespace(execution_attempt_id="attempt-2"),
+            ),
+        )
+        second.tool_started("call-shared", "web_search", {})
+        second.tool_failed("call-shared", "web_search", {}, "attempt two")
+
+        assert [event[1] for event in events] == [
+            "projection.tool_started",
+            "projection.tool_failed",
+            "projection.tool_started",
+            "projection.tool_failed",
+        ]
 
     def test_projection_sink_flushes_short_delta_before_terminal(self):
         appended = []

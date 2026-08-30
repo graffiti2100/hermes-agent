@@ -925,7 +925,8 @@ class _CoreProjectionSink:
         self._failed: Exception | None = None
         self._exhausted = False
         self._pending_tool_failures: dict[str, str] = {}
-        self._delivered_tool_failures: set[str] = set()
+        self._started_tool_calls: set[str] = set()
+        self._terminal_tool_calls: set[str] = set()
         self._lock = RLock()
         self._flush_timer: Timer | None = None
 
@@ -1009,8 +1010,12 @@ class _CoreProjectionSink:
     def tool_started(self, tool_call_id: object, name: object, _args: object) -> None:
         with self._lock:
             self.flush()
+            call_id = self._utf8_prefix(tool_call_id, 128)
+            if not call_id or call_id in self._started_tool_calls:
+                return
+            self._started_tool_calls.add(call_id)
             self._append("projection.tool_started", {
-                "tool_call_id": self._utf8_prefix(tool_call_id, 128),
+                "tool_call_id": call_id,
                 "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
                 "preview": "",
             })
@@ -1019,13 +1024,11 @@ class _CoreProjectionSink:
         with self._lock:
             self.flush()
             call_id = self._utf8_prefix(tool_call_id, 128)
-            if call_id in self._delivered_tool_failures:
-                self._delivered_tool_failures.discard(call_id)
+            if call_id not in self._started_tool_calls or call_id in self._terminal_tool_calls:
                 return
             pending_failure = self._pending_tool_failures.pop(call_id, None)
-            failed = pending_failure is not None or (
-                isinstance(result, Mapping) and bool(result.get("error"))
-            )
+            failed = pending_failure is not None
+            self._terminal_tool_calls.add(call_id)
             self._append(
                 "projection.tool_failed" if failed else "projection.tool_completed",
                 {
@@ -1034,6 +1037,20 @@ class _CoreProjectionSink:
                     "preview": pending_failure or ("failed" if failed else "completed"),
                 },
             )
+
+    def tool_failed(self, tool_call_id: object, name: object, _args: object, result: object) -> None:
+        with self._lock:
+            self.flush()
+            call_id = self._utf8_prefix(tool_call_id, 128)
+            if call_id not in self._started_tool_calls or call_id in self._terminal_tool_calls:
+                return
+            self._pending_tool_failures.pop(call_id, None)
+            self._terminal_tool_calls.add(call_id)
+            self._append("projection.tool_failed", {
+                "tool_call_id": call_id,
+                "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
+                "preview": self._preview(result),
+            })
 
     def tool_progress(
         self,
@@ -1047,21 +1064,22 @@ class _CoreProjectionSink:
             event_name = str(event_type)
             call_id = self._utf8_prefix(kwargs.get("tool_call_id"), 128)
             if event_name == "tool.completed" and bool(kwargs.get("is_error")):
-                if call_id:
+                if call_id in self._started_tool_calls and call_id not in self._terminal_tool_calls:
                     self._pending_tool_failures[call_id] = self._preview(
                         kwargs.get("result") or preview or "failed"
                     )
                 return
             if event_name != "tool.failed":
                 return
+            if call_id not in self._started_tool_calls or call_id in self._terminal_tool_calls:
+                return
             self.flush()
+            self._terminal_tool_calls.add(call_id)
             self._append("projection.tool_failed", {
                 "tool_call_id": call_id,
                 "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
                 "preview": self._preview(preview),
             })
-            if call_id:
-                self._delivered_tool_failures.add(call_id)
 
     def raise_if_failed(self) -> None:
         with self._lock:
@@ -1150,6 +1168,7 @@ class _CoreManagedRootWorker:
                 tool_progress_callback=projection_sink.tool_progress,
                 tool_start_callback=projection_sink.tool_started,
                 tool_complete_callback=projection_sink.tool_completed,
+                tool_failed_callback=projection_sink.tool_failed,
             )
             self._run_committed = True
         self._agent._core_execution_id = str(context.execution_id)
