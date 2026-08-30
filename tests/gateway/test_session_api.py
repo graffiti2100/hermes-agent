@@ -307,6 +307,35 @@ async def test_session_chat_stream_emits_lifecycle_events_and_keepalive_safe_sha
 
 
 @pytest.mark.asyncio
+async def test_red_b3_session_stream_delivers_real_structured_tool_lifecycle(adapter, session_db):
+    session_id = session_db.create_session("stream-tool-session", "api_server")
+
+    async def fake_run(**kwargs):
+        start = kwargs.get("tool_start_callback")
+        complete = kwargs.get("tool_complete_callback")
+        assert callable(start), "session stream omitted the structured tool-start callback"
+        assert callable(complete), "session stream omitted the structured tool-complete callback"
+        start("call-1", "terminal", {"command": "echo ok"})
+        complete("call-1", "terminal", {"command": "echo ok"}, "ok")
+        return {"final_response": "done", "session_id": session_id}, {"total_tokens": 2}
+
+    app = _create_session_app(adapter)
+    with patch.object(adapter, "_run_agent", side_effect=fake_run):
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat/stream",
+                json={"message": "run a tool"},
+                headers={"Idempotency-Key": "session-stream-tool-red"},
+            )
+            assert resp.status == 200, await resp.text()
+            body = await resp.text()
+
+    assert "event: tool.started" in body
+    assert "event: tool.completed" in body
+    assert "call-1" in body
+
+
+@pytest.mark.asyncio
 async def test_session_chat_stream_run_completed_carries_turn_transcript(adapter, session_db):
     """run.completed must include the full interleaved turn transcript so a
     client that lost intermediate (pre-tool-call) assistant text from the live

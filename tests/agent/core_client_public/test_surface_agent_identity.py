@@ -262,6 +262,80 @@ def test_surface_terminal_snapshot_final_drain_closes_last_delta_race():
     assert client.page_reads == 2
 
 
+def test_red_b3_surface_agent_delivers_tool_lifecycle_callbacks():
+    class _ToolProjectionClient(_PagedProjectionClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.page_reads = 0
+
+        def read_projection_events(self, _query):
+            self.page_reads += 1
+            if self.page_reads == 1:
+                return SimpleNamespace(
+                    events=(
+                        SimpleNamespace(
+                            sequence=1,
+                            event_id="tool-start",
+                            kind=ProjectionEventKindV1.TOOL_STARTED,
+                            public_data={
+                                "tool_call_id": "call-1",
+                                "tool_name": "terminal",
+                                "preview": "run command",
+                            },
+                        ),
+                        SimpleNamespace(
+                            sequence=2,
+                            event_id="tool-complete",
+                            kind=ProjectionEventKindV1.TOOL_COMPLETED,
+                            public_data={
+                                "tool_call_id": "call-1",
+                                "tool_name": "terminal",
+                                "preview": "ok",
+                            },
+                        ),
+                        SimpleNamespace(
+                            sequence=3,
+                            event_id="tool-failed",
+                            kind=ProjectionEventKindV1.TOOL_FAILED,
+                            public_data={
+                                "tool_call_id": "call-2",
+                                "tool_name": "web_search",
+                                "preview": "network error",
+                            },
+                        ),
+                    ),
+                    read_watermark=3,
+                    next_sequence=3,
+                    has_more=False,
+                )
+            return SimpleNamespace(
+                events=(), read_watermark=3, next_sequence=3, has_more=False
+            )
+
+    client = _ToolProjectionClient()
+    started = []
+    completed = []
+    failed = []
+    agent = CoreManagedSurfaceAgent(
+        client=client,
+        registered_executor_id="tui_foreground_managed_root",
+        session_id="session-1",
+        tool_start_callback=lambda *args: started.append(args),
+        tool_complete_callback=lambda *args: completed.append(args),
+        tool_progress_callback=lambda *args: failed.append(args),
+    )
+
+    result = agent.run_conversation(
+        "run tools",
+        logical_operation_id="pending-turn-tools",
+    )
+
+    assert result["completed"] is True
+    assert started == [("call-1", "terminal", {})]
+    assert completed == [("call-1", "terminal", {}, "ok")]
+    assert failed == [("tool.failed", "web_search", "network error", None)]
+
+
 def test_surface_cancel_recovers_only_matching_receipt_with_stable_request():
     client = _AmbiguousCancelClient()
     agent = CoreManagedSurfaceAgent(
