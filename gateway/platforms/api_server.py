@@ -924,6 +924,8 @@ class _CoreProjectionSink:
         self._serial = 0
         self._failed: Exception | None = None
         self._exhausted = False
+        self._pending_tool_failures: dict[str, str] = {}
+        self._delivered_tool_failures: set[str] = set()
         self._lock = RLock()
         self._flush_timer: Timer | None = None
 
@@ -1016,13 +1018,20 @@ class _CoreProjectionSink:
     def tool_completed(self, tool_call_id: object, name: object, _args: object, result: object) -> None:
         with self._lock:
             self.flush()
-            failed = isinstance(result, Mapping) and bool(result.get("error"))
+            call_id = self._utf8_prefix(tool_call_id, 128)
+            if call_id in self._delivered_tool_failures:
+                self._delivered_tool_failures.discard(call_id)
+                return
+            pending_failure = self._pending_tool_failures.pop(call_id, None)
+            failed = pending_failure is not None or (
+                isinstance(result, Mapping) and bool(result.get("error"))
+            )
             self._append(
                 "projection.tool_failed" if failed else "projection.tool_completed",
                 {
-                    "tool_call_id": self._utf8_prefix(tool_call_id, 128),
+                    "tool_call_id": call_id,
                     "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
-                    "preview": "failed" if failed else "completed",
+                    "preview": pending_failure or ("failed" if failed else "completed"),
                 },
             )
 
@@ -1032,17 +1041,27 @@ class _CoreProjectionSink:
         name: object = "",
         preview: object = "",
         _args: object = None,
-        **_kwargs: object,
+        **kwargs: object,
     ) -> None:
         with self._lock:
-            if str(event_type) != "tool.failed":
+            event_name = str(event_type)
+            call_id = self._utf8_prefix(kwargs.get("tool_call_id"), 128)
+            if event_name == "tool.completed" and bool(kwargs.get("is_error")):
+                if call_id:
+                    self._pending_tool_failures[call_id] = self._preview(
+                        kwargs.get("result") or preview or "failed"
+                    )
+                return
+            if event_name != "tool.failed":
                 return
             self.flush()
             self._append("projection.tool_failed", {
-                "tool_call_id": "",
+                "tool_call_id": call_id,
                 "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
                 "preview": self._preview(preview),
             })
+            if call_id:
+                self._delivered_tool_failures.add(call_id)
 
     def raise_if_failed(self) -> None:
         with self._lock:

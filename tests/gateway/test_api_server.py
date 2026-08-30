@@ -39,7 +39,7 @@ from agent.core_contracts import (
     OwnerGeneration,
     RuntimeEpoch,
 )
-from agent.core_projection_public import ProjectionEventKindV1
+from agent.core_projection_public import ProjectionEventKindV1, ProjectionExecutionEventV1
 from hermes_state import SessionDB
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -673,6 +673,45 @@ def auth_adapter():
 
 
 class TestAgentExecution:
+    def test_b3_projection_sink_preserves_real_tool_failure_schema_once(self):
+        events = []
+
+        class _Service:
+            def append_projection_event(self, execution_id, _fence, **kwargs):
+                events.append(ProjectionExecutionEventV1(
+                    event_id=kwargs["event_id"],
+                    execution_id=execution_id,
+                    sequence=len(events) + 1,
+                    execution_revision=1,
+                    kind=kwargs["event_kind"],
+                    created_at="2026-08-30T00:00:00Z",
+                    public_data=kwargs["public_data"],
+                ))
+                return "applied"
+
+        context = SimpleNamespace(
+            execution_id="execution-1",
+            fence=SimpleNamespace(execution_attempt_id="attempt-1"),
+        )
+        sink = _CoreProjectionSink(_Service(), context)
+
+        sink.tool_progress(
+            "tool.completed",
+            "web_search",
+            is_error=True,
+            result="network error",
+            tool_call_id="call-2",
+        )
+        sink.tool_completed("call-2", "web_search", {}, "network error")
+
+        assert len(events) == 1
+        assert events[0].kind is ProjectionEventKindV1.TOOL_FAILED
+        assert events[0].public_data == {
+            "tool_call_id": "call-2",
+            "tool_name": "web_search",
+            "preview": "network error",
+        }
+
     def test_projection_sink_flushes_short_delta_before_terminal(self):
         appended = []
         flushed = Event()
