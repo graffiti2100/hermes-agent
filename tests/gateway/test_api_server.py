@@ -1202,6 +1202,100 @@ class TestAgentExecution:
         assert emitted == ["last delta"]
         assert core.page_reads == 2
 
+    @pytest.mark.asyncio
+    async def test_b3_run_agent_routes_tool_failure_to_primary_or_typed_fallback_once(self):
+        class _FailedToolCoreClient:
+            def __init__(self):
+                self.page_reads = 0
+
+            def capabilities(self):
+                return SimpleNamespace(
+                    adoption_mode=AdoptionModeV1.CORE_AUTHORITY,
+                    runtime_domain_id="domain-1",
+                    contract_digest="c" * 64,
+                    adoption_generation=1,
+                    registry_digest="d" * 64,
+                )
+
+            def projection_capabilities(self):
+                return SimpleNamespace(protocol_version="projection_events_v1")
+
+            def admit(self, _request):
+                return SimpleNamespace(execution_id="execution-1", execution_revision=1)
+
+            def read_projection_events(self, _query):
+                self.page_reads += 1
+                events = ()
+                next_sequence = 1
+                if self.page_reads == 1:
+                    events = (SimpleNamespace(
+                        event_id="tool-failed",
+                        kind=ProjectionEventKindV1.TOOL_FAILED,
+                        public_data={
+                            "tool_call_id": "call-2",
+                            "tool_name": "web_search",
+                            "preview": "network error",
+                        },
+                    ),)
+                return SimpleNamespace(
+                    events=events,
+                    read_watermark=next_sequence,
+                    next_sequence=next_sequence,
+                    has_more=False,
+                )
+
+            def get_execution(self, _execution_id):
+                return SimpleNamespace(
+                    terminal_state=SimpleNamespace(value="COMPLETED"),
+                    summary="done",
+                )
+
+        primary_core = _FailedToolCoreClient()
+        primary_adapter = APIServerAdapter(
+            PlatformConfig(enabled=True, extra={}),
+            core_query_client=primary_core,
+            core_control_client=primary_core,
+        )
+        primary = []
+        fallback = []
+        completed = []
+        await primary_adapter._run_agent(
+            user_message="failed tool",
+            conversation_history=[],
+            session_id="session-1",
+            registered_executor_id="api_session_managed_root",
+            logical_operation_id="idem-failed-primary",
+            tool_complete_callback=lambda *args: completed.append(args),
+            tool_failed_callback=lambda *args: primary.append(args),
+            tool_progress_callback=lambda *args, **kwargs: fallback.append((args, kwargs)),
+        )
+
+        assert primary == [("call-2", "web_search", {}, "network error")]
+        assert fallback == []
+        assert completed == []
+
+        fallback_core = _FailedToolCoreClient()
+        fallback_adapter = APIServerAdapter(
+            PlatformConfig(enabled=True, extra={}),
+            core_query_client=fallback_core,
+            core_control_client=fallback_core,
+        )
+        await fallback_adapter._run_agent(
+            user_message="failed tool",
+            conversation_history=[],
+            session_id="session-1",
+            registered_executor_id="api_session_managed_root",
+            logical_operation_id="idem-failed-fallback",
+            tool_complete_callback=lambda *args: completed.append(args),
+            tool_progress_callback=lambda *args, **kwargs: fallback.append((args, kwargs)),
+        )
+
+        assert fallback == [(
+            ("tool.failed", "web_search", "network error", {}),
+            {"tool_call_id": "call-2", "error": "network error"},
+        )]
+        assert completed == []
+
 
 # ---------------------------------------------------------------------------
 # /health endpoint

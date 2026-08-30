@@ -191,7 +191,11 @@ async def test_session_chat_loads_history_and_preserves_session_headers(auth_ada
             resp = await cli.post(
                 f"/api/sessions/{session_id}/chat",
                 json={"message": "next", "system_message": "stay focused"},
-                headers={"Authorization": "Bearer sk-test", "X-Hermes-Session-Key": "client-42"},
+                headers={
+                    "Authorization": "Bearer sk-test",
+                    "X-Hermes-Session-Key": "client-42",
+                    "Idempotency-Key": "session-chat-history",
+                },
             )
             assert resp.status == 200
             payload = await resp.json()
@@ -236,7 +240,10 @@ async def test_session_chat_accepts_multimodal_message(auth_adapter, session_db)
             resp = await cli.post(
                 f"/api/sessions/{session_id}/chat",
                 json={"message": image_payload},
-                headers={"Authorization": "Bearer sk-test"},
+                headers={
+                    "Authorization": "Bearer sk-test",
+                    "Idempotency-Key": "session-chat-image",
+                },
             )
             assert resp.status == 200, await resp.text()
 
@@ -268,6 +275,7 @@ async def test_session_chat_stream_accepts_multimodal_message(adapter, session_d
             resp = await cli.post(
                 f"/api/sessions/{session_id}/chat/stream",
                 json={"message": image_payload},
+                headers={"Idempotency-Key": "session-stream-image"},
             )
             assert resp.status == 200, await resp.text()
             assert resp.headers["Content-Type"].startswith("text/event-stream")
@@ -291,7 +299,11 @@ async def test_session_chat_stream_emits_lifecycle_events_and_keepalive_safe_sha
     app = _create_session_app(adapter)
     with patch.object(adapter, "_run_agent", side_effect=fake_run):
         async with TestClient(TestServer(app)) as cli:
-            resp = await cli.post(f"/api/sessions/{session_id}/chat/stream", json={"message": "stream please"})
+            resp = await cli.post(
+                f"/api/sessions/{session_id}/chat/stream",
+                json={"message": "stream please"},
+                headers={"Idempotency-Key": "session-stream-lifecycle"},
+            )
             assert resp.status == 200
             assert resp.headers["Content-Type"].startswith("text/event-stream")
             body = await resp.text()
@@ -313,10 +325,13 @@ async def test_red_b3_session_stream_delivers_real_structured_tool_lifecycle(ada
     async def fake_run(**kwargs):
         start = kwargs.get("tool_start_callback")
         complete = kwargs.get("tool_complete_callback")
+        failed = kwargs.get("tool_failed_callback")
         assert callable(start), "session stream omitted the structured tool-start callback"
         assert callable(complete), "session stream omitted the structured tool-complete callback"
+        assert callable(failed), "session stream omitted the structured tool-failure callback"
         start("call-1", "terminal", {"command": "echo ok"})
         complete("call-1", "terminal", {"command": "echo ok"}, "ok")
+        failed("call-2", "web_search", {"query": "status"}, "network error")
         return {"final_response": "done", "session_id": session_id}, {"total_tokens": 2}
 
     app = _create_session_app(adapter)
@@ -332,7 +347,10 @@ async def test_red_b3_session_stream_delivers_real_structured_tool_lifecycle(ada
 
     assert "event: tool.started" in body
     assert "event: tool.completed" in body
+    assert "event: tool.failed" in body
     assert "call-1" in body
+    assert "call-2" in body
+    assert "network error" in body
 
 
 @pytest.mark.asyncio
@@ -377,6 +395,7 @@ async def test_session_chat_stream_run_completed_carries_turn_transcript(adapter
             resp = await cli.post(
                 f"/api/sessions/{session_id}/chat/stream",
                 json={"message": "search then summarize"},
+                headers={"Idempotency-Key": "session-stream-transcript"},
             )
             assert resp.status == 200
             body = await resp.text()
@@ -428,7 +447,10 @@ async def test_session_header_rejected_without_api_key(adapter, session_db):
         resp = await cli.post(
             f"/api/sessions/{session_id}/chat",
             json={"message": "hello"},
-            headers={"X-Hermes-Session-Key": "client-42"},
+            headers={
+                "X-Hermes-Session-Key": "client-42",
+                "Idempotency-Key": "session-chat-unauthorized",
+            },
         )
         assert resp.status == 403
         data = await resp.json()

@@ -18,11 +18,13 @@ from .types import (
 )
 from agent.core_projection_public import ProjectionEventKindV1, ProjectionEventQueryV1
 
+from .projection_delivery import deliver_tool_projection_event
+
 
 class CoreManagedSurfaceAgent:
     """Translate the legacy agent-shaped UI boundary into Core V1 commands."""
 
-    def __init__(self, *, client, registered_executor_id: str, session_id: str, thread_key: str | None = None, model: str = "", platform: str = "", stream_delta_callback=None, ephemeral_system_prompt: str | None = None, **_ignored) -> None:
+    def __init__(self, *, client, registered_executor_id: str, session_id: str, thread_key: str | None = None, model: str = "", platform: str = "", stream_delta_callback=None, tool_start_callback=None, tool_complete_callback=None, tool_failed_callback=None, tool_progress_callback=None, ephemeral_system_prompt: str | None = None, **_ignored) -> None:
         self._client = client
         self._executor_id = registered_executor_id
         self.session_id = session_id
@@ -30,6 +32,10 @@ class CoreManagedSurfaceAgent:
         self.model = model
         self.platform = platform
         self._stream_delta_callback = stream_delta_callback
+        self.tool_start_callback = tool_start_callback
+        self.tool_complete_callback = tool_complete_callback
+        self.tool_failed_callback = tool_failed_callback
+        self.tool_progress_callback = tool_progress_callback
         self._instructions = ephemeral_system_prompt
         self._operation_store = _ignored.get("session_db")
         self._core_execution_id: str | None = None
@@ -86,21 +92,13 @@ class CoreManagedSurfaceAgent:
             if text and callable(callback):
                 callback(text)
             return bool(text)
-        callback_name = {
-            ProjectionEventKindV1.TOOL_STARTED: "tool_start_callback",
-            ProjectionEventKindV1.TOOL_COMPLETED: "tool_complete_callback",
-            ProjectionEventKindV1.TOOL_FAILED: "tool_progress_callback",
-        }.get(event.kind)
-        tool_callback = getattr(self, callback_name, None) if callback_name else None
-        if callable(tool_callback):
-            name = str(data.get("tool_name") or "")
-            preview = str(data.get("preview") or "")
-            if callback_name == "tool_start_callback":
-                tool_callback(str(data.get("tool_call_id") or event.event_id), name, {})
-            elif callback_name == "tool_complete_callback":
-                tool_callback(str(data.get("tool_call_id") or event.event_id), name, {}, preview)
-            else:
-                tool_callback("tool.failed", name, preview, None)
+        deliver_tool_projection_event(
+            event,
+            tool_start_callback=self.tool_start_callback,
+            tool_complete_callback=self.tool_complete_callback,
+            tool_failed_callback=self.tool_failed_callback,
+            tool_progress_callback=self.tool_progress_callback,
+        )
         return False
 
     def run_conversation(self, user_message: str, conversation_history=None, task_id: str | None = None, **_kwargs):

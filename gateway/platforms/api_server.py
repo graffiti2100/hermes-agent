@@ -84,6 +84,7 @@ from agent.core_client_public import (
     dto_from_dict,
 )
 from agent.core_projection_public import ProjectionEventKindV1, ProjectionEventQueryV1
+from agent.core_client_public.projection_delivery import deliver_tool_projection_event
 
 logger = logging.getLogger(__name__)
 
@@ -2532,7 +2533,40 @@ class APIServerAdapter(BasePlatformAdapter):
                 _enqueue("tool.progress", {"message_id": message_id, "tool_name": tool_name or "_thinking", "delta": preview or ""})
             elif event_type in {"tool.started", "tool.completed", "tool.failed"}:
                 event_name = event_type.replace("tool.", "tool.")
-                _enqueue(event_name, {"message_id": message_id, "tool_name": tool_name, "preview": preview, "args": args})
+                _enqueue(event_name, {
+                    "message_id": message_id,
+                    "tool_call_id": kwargs.get("tool_call_id"),
+                    "tool_name": tool_name,
+                    "preview": preview,
+                    "args": args,
+                    "error": kwargs.get("error"),
+                })
+
+        def _tool_started(tool_call_id, tool_name, args) -> None:
+            _enqueue("tool.started", {
+                "message_id": message_id,
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "args": args,
+            })
+
+        def _tool_completed(tool_call_id, tool_name, args, preview) -> None:
+            _enqueue("tool.completed", {
+                "message_id": message_id,
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "args": args,
+                "preview": preview,
+            })
+
+        def _tool_failed(tool_call_id, tool_name, args, error) -> None:
+            _enqueue("tool.failed", {
+                "message_id": message_id,
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "args": args,
+                "error": error,
+            })
 
         async def _run_and_signal() -> None:
             try:
@@ -2545,6 +2579,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     session_id=session_id,
                     stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress,
+                    tool_start_callback=_tool_started,
+                    tool_complete_callback=_tool_completed,
+                    tool_failed_callback=_tool_failed,
                     gateway_session_key=gateway_session_key,
                     registered_executor_id="api_session_managed_root",
                     logical_operation_id=idempotency_key,
@@ -4598,6 +4635,7 @@ class APIServerAdapter(BasePlatformAdapter):
         tool_progress_callback=None,
         tool_start_callback=None,
         tool_complete_callback=None,
+        tool_failed_callback=None,
         agent_ref: Optional[list] = None,
         gateway_session_key: Optional[str] = None,
         route: Optional[Dict[str, Any]] = None,
@@ -4695,22 +4733,13 @@ class APIServerAdapter(BasePlatformAdapter):
                         if stream_delta_callback is not None and delta:
                             stream_delta_callback(delta)
                             emitted_text = True
-                    elif event.kind is ProjectionEventKindV1.TOOL_STARTED:
-                        if tool_start_callback is not None:
-                            tool_start_callback(
-                                str(data.get("tool_call_id") or event.event_id),
-                                str(data.get("tool_name") or ""),
-                                {},
-                            )
-                    elif event.kind in {
-                        ProjectionEventKindV1.TOOL_COMPLETED,
-                        ProjectionEventKindV1.TOOL_FAILED,
-                    } and tool_complete_callback is not None:
-                        tool_complete_callback(
-                            str(data.get("tool_call_id") or event.event_id),
-                            str(data.get("tool_name") or ""),
-                            {},
-                            str(data.get("preview") or ""),
+                    else:
+                        deliver_tool_projection_event(
+                            event,
+                            tool_start_callback=tool_start_callback,
+                            tool_complete_callback=tool_complete_callback,
+                            tool_failed_callback=tool_failed_callback,
+                            tool_progress_callback=tool_progress_callback,
                         )
 
             while True:

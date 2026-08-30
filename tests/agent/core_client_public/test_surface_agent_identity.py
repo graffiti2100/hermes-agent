@@ -316,13 +316,15 @@ def test_red_b3_surface_agent_delivers_tool_lifecycle_callbacks():
     started = []
     completed = []
     failed = []
+    fallback = []
     agent = CoreManagedSurfaceAgent(
         client=client,
         registered_executor_id="tui_foreground_managed_root",
         session_id="session-1",
         tool_start_callback=lambda *args: started.append(args),
         tool_complete_callback=lambda *args: completed.append(args),
-        tool_progress_callback=lambda *args: failed.append(args),
+        tool_failed_callback=lambda *args: failed.append(args),
+        tool_progress_callback=lambda *args, **kwargs: fallback.append((args, kwargs)),
     )
 
     result = agent.run_conversation(
@@ -333,7 +335,35 @@ def test_red_b3_surface_agent_delivers_tool_lifecycle_callbacks():
     assert result["completed"] is True
     assert started == [("call-1", "terminal", {})]
     assert completed == [("call-1", "terminal", {}, "ok")]
-    assert failed == [("tool.failed", "web_search", "network error", None)]
+    assert failed == [("call-2", "web_search", {}, "network error")]
+    assert fallback == []
+
+
+def test_b3_surface_tool_failure_falls_back_only_to_typed_progress():
+    fallback = []
+    agent = CoreManagedSurfaceAgent(
+        client=_AmbiguousAdmitClient(),
+        registered_executor_id="cli_managed_root",
+        session_id="session-1",
+        tool_complete_callback=lambda *args: pytest.fail(f"failure became completion: {args}"),
+        tool_progress_callback=lambda *args, **kwargs: fallback.append((args, kwargs)),
+    )
+    event = SimpleNamespace(
+        event_id="tool-failed",
+        kind=ProjectionEventKindV1.TOOL_FAILED,
+        public_data={
+            "tool_call_id": "call-2",
+            "tool_name": "web_search",
+            "preview": "network error",
+        },
+    )
+
+    agent._emit_projection(event, None)
+
+    assert fallback == [(
+        ("tool.failed", "web_search", "network error", {}),
+        {"tool_call_id": "call-2", "error": "network error"},
+    )]
 
 
 def test_surface_cancel_recovers_only_matching_receipt_with_stable_request():
