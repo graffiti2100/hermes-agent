@@ -25,7 +25,13 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from agent.core_client_public import AdoptionModeV1
+from agent.core_client_public import (
+    AdoptionModeV1,
+    CommandKindV1,
+    PublicEventKindV1,
+)
+from agent.core_client_public.encoding import canonical_sha256
+from hermes_state import SessionDB
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import (
@@ -668,7 +674,7 @@ class TestAgentExecution:
         local_constructor.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_session_retry_keeps_core_admission_stable_after_history_changes(self):
+    async def test_session_retry_uses_durable_first_history_snapshot(self, tmp_path):
         class _CoreClient:
             def __init__(self):
                 self.requests = []
@@ -701,30 +707,58 @@ class TestAgentExecution:
             core_query_client=core,
             core_control_client=core,
         )
+        db = SessionDB(db_path=tmp_path / "state.db")
+        db.create_session("session-1", "api_server")
+        adapter._session_db = db
 
-        first, _ = await adapter._run_agent(
-            user_message="same turn",
-            conversation_history=[{"role": "user", "content": "prior"}],
-            session_id="session-1",
-            registered_executor_id="api_session_managed_root",
-            logical_operation_id="idem-session-1",
-        )
-        second, _ = await adapter._run_agent(
-            user_message="same turn",
-            conversation_history=[
-                {"role": "user", "content": "prior"},
-                {"role": "user", "content": "same turn"},
-                {"role": "assistant", "content": "done"},
-            ],
-            session_id="session-1",
-            registered_executor_id="api_session_managed_root",
-            logical_operation_id="idem-session-1",
-        )
+        first_history = [{"role": "user", "content": "prior"}]
+        changed_history = [
+            {"role": "user", "content": "prior"},
+            {"role": "user", "content": "same turn"},
+            {"role": "assistant", "content": "done"},
+        ]
+        try:
+            frozen_first = adapter._freeze_session_admission_history(
+                session_id="session-1",
+                idempotency_key="idem-session-1",
+                user_message="same turn",
+                system_prompt=None,
+                gateway_session_key=None,
+                conversation_history=first_history,
+            )
+            first, _ = await adapter._run_agent(
+                user_message="same turn",
+                conversation_history=frozen_first,
+                session_id="session-1",
+                registered_executor_id="api_session_managed_root",
+                logical_operation_id="idem-session-1",
+            )
+            frozen_retry = adapter._freeze_session_admission_history(
+                session_id="session-1",
+                idempotency_key="idem-session-1",
+                user_message="same turn",
+                system_prompt=None,
+                gateway_session_key=None,
+                conversation_history=changed_history,
+            )
+            second, _ = await adapter._run_agent(
+                user_message="same turn",
+                conversation_history=frozen_retry,
+                session_id="session-1",
+                registered_executor_id="api_session_managed_root",
+                logical_operation_id="idem-session-1",
+            )
+        finally:
+            db.close()
 
         assert first["core_execution_id"] == second["core_execution_id"]
         assert core.requests[0] == core.requests[1]
-        assert "conversation_history" not in core.requests[0].input
-        assert core.requests[0].input["metadata"]["history_source"] == "session_db"
+        assert [
+            dict(message)
+            for message in core.requests[0].input["conversation_history"]
+        ] == [
+                {"role": "user", "content": "prior"},
+        ]
 
     def test_disconnect_cancel_recovers_lost_response_without_second_cancel(self):
         class _CancelClient:
@@ -738,7 +772,13 @@ class TestAgentExecution:
 
             def get_command_receipt(self, command_key):
                 self.receipt_lookups.append(command_key)
-                return SimpleNamespace(execution_id="execution-1")
+                request = self.cancel_requests[-1]
+                return SimpleNamespace(
+                    command_key=command_key,
+                    command_kind=CommandKindV1.CANCEL,
+                    command_fingerprint=canonical_sha256(request),
+                    execution_id="execution-1",
+                )
 
         client = _CancelClient()
         handle = _CoreExecutionHandle(
@@ -757,6 +797,83 @@ class TestAgentExecution:
         request = client.cancel_requests[0]
         assert request.expected_execution_revision is None
         assert client.receipt_lookups == [request.header.command_key]
+
+    @pytest.mark.asyncio
+    async def test_terminal_snapshot_does_not_skip_remaining_projection_pages(self):
+        class _PagedCoreClient:
+            def __init__(self):
+                self.queries = []
+                self.snapshot_reads = 0
+
+            def capabilities(self):
+                return SimpleNamespace(
+                    adoption_mode=AdoptionModeV1.CORE_AUTHORITY,
+                    runtime_domain_id="domain-1",
+                    contract_digest="c" * 64,
+                    adoption_generation=1,
+                    registry_digest="d" * 64,
+                )
+
+            def admit(self, _request):
+                return SimpleNamespace(execution_id="execution-1", execution_revision=1)
+
+            def read_events(self, query):
+                self.queries.append(query)
+                if len(self.queries) == 1:
+                    return SimpleNamespace(
+                        events=tuple(
+                            SimpleNamespace(
+                                sequence=sequence,
+                                event_id=f"projection-{sequence}",
+                                kind=PublicEventKindV1.PROJECTION_TEXT_DELTA,
+                                public_data={"text": str(sequence)},
+                            )
+                            for sequence in range(1, 101)
+                        ),
+                        read_watermark=101,
+                        has_more=True,
+                    )
+                return SimpleNamespace(
+                    events=(
+                        SimpleNamespace(
+                            sequence=101,
+                            event_id="projection-101",
+                            kind=PublicEventKindV1.PROJECTION_TEXT_DELTA,
+                            public_data={"text": "101"},
+                        ),
+                    ),
+                    read_watermark=101,
+                    has_more=False,
+                )
+
+            def get_execution(self, _execution_id):
+                self.snapshot_reads += 1
+                return SimpleNamespace(
+                    terminal_state=SimpleNamespace(value="COMPLETED"),
+                    summary="done",
+                )
+
+        core = _PagedCoreClient()
+        adapter = APIServerAdapter(
+            PlatformConfig(enabled=True, extra={}),
+            core_query_client=core,
+            core_control_client=core,
+        )
+        emitted = []
+
+        result, _ = await adapter._run_agent(
+            user_message="paged projection",
+            conversation_history=[],
+            session_id="session-1",
+            registered_executor_id="api_stateless_managed_root",
+            logical_operation_id="idem-paged",
+            stream_delta_callback=emitted.append,
+        )
+
+        assert result["completed"] is True
+        assert emitted == [str(sequence) for sequence in range(1, 102)]
+        assert [query.since_sequence for query in core.queries] == [0, 100]
+        assert core.snapshot_reads == 1
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ from .types import (
     CancelReasonCodeV1,
     CancelRequestV1,
     CommandKeyV1,
+    CommandKindV1,
     ControlHeaderV1,
     ExecutionClassV1,
     ExecutionEventQueryV1,
@@ -54,13 +55,30 @@ class CoreManagedSurfaceAgent:
         digest = hashlib.sha256(logical_operation_id.encode("utf-8")).hexdigest()[:40]
         return f"{prefix}-{digest}"
 
-    def _recover_receipt(self, command_key: CommandKeyV1, original: Exception):
+    @staticmethod
+    def _validate_receipt(receipt, request, command_kind: CommandKindV1):
+        if (
+            receipt.command_key != request.header.command_key
+            or receipt.command_kind is not command_kind
+            or receipt.command_fingerprint != canonical_sha256(request)
+        ):
+            raise RuntimeError("Core command receipt does not match the attempted command")
+        return receipt
+
+    def _recover_receipt(
+        self,
+        command_key: CommandKeyV1,
+        original: Exception,
+        request,
+        command_kind: CommandKindV1,
+    ):
         if getattr(original, "code", None) is not None:
             raise original
         try:
-            return self._client.get_command_receipt(command_key)
+            receipt = self._client.get_command_receipt(command_key)
         except Exception:
             raise original
+        return self._validate_receipt(receipt, request, command_kind)
 
     def _emit_projection(self, event, callback) -> bool:
         data = event.public_data
@@ -135,7 +153,11 @@ class CoreManagedSurfaceAgent:
         receipt = None
         if recovered_pending:
             try:
-                receipt = self._client.get_command_receipt(command_key)
+                receipt = self._validate_receipt(
+                    self._client.get_command_receipt(command_key),
+                    request,
+                    CommandKindV1.ADMIT,
+                )
             except Exception as lookup_error:
                 code = getattr(getattr(lookup_error, "code", None), "value", "")
                 if code != "not_found":
@@ -144,7 +166,9 @@ class CoreManagedSurfaceAgent:
             try:
                 receipt = self._client.admit(request)
             except Exception as exc:
-                receipt = self._recover_receipt(command_key, exc)
+                receipt = self._recover_receipt(
+                    command_key, exc, request, CommandKindV1.ADMIT
+                )
         self._core_execution_id = receipt.execution_id
         self._execution_revision = receipt.execution_revision
         deadline = time.monotonic() + 600.0
@@ -165,6 +189,8 @@ class CoreManagedSurfaceAgent:
             next_sequence = (
                 page.events[-1].sequence if page.has_more else page.read_watermark
             )
+            if page.has_more:
+                continue
             snapshot = self._client.get_execution(receipt.execution_id)
             self._execution_revision = snapshot.execution_revision
             if snapshot.terminal_state is not None:
@@ -194,34 +220,23 @@ class CoreManagedSurfaceAgent:
             return False
         capabilities = self._client.capabilities()
         logical_id = f"cancel:{self._core_execution_id}:{hashlib.sha256(str(reason).encode('utf-8')).hexdigest()}"
-        for attempt in range(2):
-            snapshot = self._client.get_execution(self._core_execution_id)
-            request_id = self._request_id("surface-cancel", f"{logical_id}:attempt-{attempt}")
-            command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
-            request = CancelRequestV1(
-                header=self._header(capabilities, request_id),
-                execution_id=self._core_execution_id,
-                reason_code=CancelReasonCodeV1.USER_REQUESTED,
-                reason_detail=str(reason)[:512],
-                expected_execution_revision=snapshot.execution_revision,
+        request_id = self._request_id("surface-cancel", logical_id)
+        command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
+        request = CancelRequestV1(
+            header=self._header(capabilities, request_id),
+            execution_id=self._core_execution_id,
+            reason_code=CancelReasonCodeV1.USER_REQUESTED,
+            reason_detail=str(reason)[:512],
+            expected_execution_revision=None,
+        )
+        try:
+            self._client.cancel(request)
+            return True
+        except Exception as exc:
+            self._recover_receipt(
+                command_key, exc, request, CommandKindV1.CANCEL
             )
-            try:
-                self._client.cancel(request)
-                return True
-            except Exception as exc:
-                try:
-                    self._recover_receipt(command_key, exc)
-                    return True
-                except Exception:
-                    code = getattr(getattr(exc, "code", None), "value", "")
-                    details = getattr(exc, "details", {})
-                    if not (
-                        attempt == 0
-                        and code == "conflict"
-                        and details.get("reason") == "execution_revision"
-                    ):
-                        raise
-        return False
+            return True
 
     def close(self) -> None:
         return None

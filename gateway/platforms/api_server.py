@@ -68,6 +68,7 @@ from agent.core_client_public import (
     CancelReasonCodeV1,
     CancelRequestV1,
     CommandKeyV1,
+    CommandKindV1,
     ControlHeaderV1,
     CompressionQueryV1,
     CoreClientErrorV1,
@@ -85,6 +86,17 @@ from agent.core_client_public import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _validated_core_receipt(receipt: object, request: object, command_kind: CommandKindV1):
+    header = getattr(request, "header", None)
+    if (
+        getattr(receipt, "command_key", None) != getattr(header, "command_key", None)
+        or getattr(receipt, "command_kind", None) is not command_kind
+        or getattr(receipt, "command_fingerprint", None) != canonical_sha256(request)
+    ):
+        raise RuntimeError("Core command receipt does not match the attempted command")
+    return receipt
 
 
 def _hermes_version() -> str:
@@ -878,7 +890,11 @@ class _CoreExecutionHandle:
             return True
         except Exception as exc:
             try:
-                self._client.get_command_receipt(command_key)
+                _validated_core_receipt(
+                    self._client.get_command_receipt(command_key),
+                    request,
+                    CommandKindV1.CANCEL,
+                )
                 return True
             except Exception:
                 logger.error(
@@ -1056,20 +1072,10 @@ class _CoreManagedRootWorker:
             raise ValueError("managed surface input has no user message")
         session_id = str(payload.get("session_id") or context.execution_id)
         instructions = payload.get("instructions")
-        metadata = payload.get("metadata") or {}
-        if (
-            self._bound.registered_executor_id == "api_session_managed_root"
-            and isinstance(metadata, Mapping)
-            and metadata.get("history_source") == "session_db"
-        ):
-            conversation_history = self._adapter._conversation_history_for_session(
-                session_id
-            )
-        else:
-            history_value = payload.get("conversation_history") or ()
-            conversation_history = [
-                dict(item) for item in history_value if isinstance(item, Mapping)
-            ]
+        history_value = payload.get("conversation_history") or ()
+        conversation_history = [
+            dict(item) for item in history_value if isinstance(item, Mapping)
+        ]
         route = self._adapter._resolve_route(payload.get("model"))
         self._approval_session_key = str(context.execution_id)
         projection_sink = _CoreProjectionSink(self._service, context)
@@ -2090,6 +2096,33 @@ class APIServerAdapter(BasePlatformAdapter):
             logger.warning("Failed to load session history for %s: %s", session_id, exc)
             return []
 
+    def _freeze_session_admission_history(
+        self,
+        *,
+        session_id: str,
+        idempotency_key: str,
+        user_message: str,
+        system_prompt: Optional[str],
+        gateway_session_key: Optional[str],
+        conversation_history: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        db = self._ensure_session_db()
+        if db is None:
+            raise RuntimeError("Session database unavailable")
+        request_fingerprint = canonical_sha256(
+            {
+                "user_message": user_message,
+                "system_prompt": system_prompt,
+                "gateway_session_key": gateway_session_key,
+            }
+        )
+        return db.reserve_api_session_admission(
+            session_id=session_id,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+            conversation_history=conversation_history,
+        )
+
     async def _handle_list_sessions(self, request: "web.Request") -> "web.Response":
         """GET /api/sessions — list persisted Hermes sessions."""
         auth_err = self._check_auth(request)
@@ -2327,6 +2360,20 @@ class APIServerAdapter(BasePlatformAdapter):
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_message must be a string", code="invalid_system_message"), status=400)
         history = self._conversation_history_for_session(session_id)
+        try:
+            history = self._freeze_session_admission_history(
+                session_id=session_id,
+                idempotency_key=idempotency_key,
+                user_message=user_message,
+                system_prompt=system_prompt,
+                gateway_session_key=gateway_session_key,
+                conversation_history=history,
+            )
+        except RuntimeError as exc:
+            return web.json_response(
+                _openai_error(str(exc), code="idempotency_conflict"),
+                status=409,
+            )
         result, usage = await self._run_agent(
             user_message=user_message,
             conversation_history=history,
@@ -2375,6 +2422,21 @@ class APIServerAdapter(BasePlatformAdapter):
         system_prompt = body.get("system_message") or body.get("instructions")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_message must be a string", code="invalid_system_message"), status=400)
+        history = self._conversation_history_for_session(session_id)
+        try:
+            history = self._freeze_session_admission_history(
+                session_id=session_id,
+                idempotency_key=idempotency_key,
+                user_message=user_message,
+                system_prompt=system_prompt,
+                gateway_session_key=gateway_session_key,
+                conversation_history=history,
+            )
+        except RuntimeError as exc:
+            return web.json_response(
+                _openai_error(str(exc), code="idempotency_conflict"),
+                status=409,
+            )
 
         loop = asyncio.get_running_loop()
         queue: "asyncio.Queue[Optional[tuple[str, Dict[str, Any]]]]" = asyncio.Queue()
@@ -2420,7 +2482,6 @@ class APIServerAdapter(BasePlatformAdapter):
             try:
                 await queue.put(_event_payload("run.started", {"user_message": {"role": "user", "content": user_message}}))
                 await queue.put(_event_payload("message.started", {"message": {"id": message_id, "role": "assistant"}}))
-                history = self._conversation_history_for_session(session_id)
                 result, usage = await self._run_agent(
                     user_message=user_message,
                     conversation_history=history,
@@ -4515,21 +4576,14 @@ class APIServerAdapter(BasePlatformAdapter):
         ).hexdigest()[:40]
         request_id = f"api-{registered_executor_id}-{operation_digest}"
         command_key = CommandKeyV1(capabilities.runtime_domain_id, request_id)
-        metadata = {"source": registered_executor_id}
         payload = {
             "input": user_message,
             "instructions": ephemeral_system_prompt,
             "session_id": session_id or thread_key,
             "model": None if route is None else route.get("model"),
-            "metadata": metadata,
+            "metadata": {"source": registered_executor_id},
+            "conversation_history": conversation_history,
         }
-        if registered_executor_id == "api_session_managed_root":
-            # The SessionDB is the canonical transcript. Loading it in the worker
-            # keeps the Core admission bytes stable across receipt-loss retries,
-            # even after the first attempt has appended the completed turn.
-            metadata["history_source"] = "session_db"
-        else:
-            payload["conversation_history"] = conversation_history
         payload = {key: value for key, value in payload.items() if value is not None}
         request = AdmitRequestV1(
             header=ControlHeaderV1(
@@ -4559,6 +4613,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     receipt = await asyncio.to_thread(
                         self._core_control_client.get_command_receipt,
                         command_key,
+                    )
+                    receipt = _validated_core_receipt(
+                        receipt, request, CommandKindV1.ADMIT
                     )
                 except Exception:
                     raise original
@@ -4608,6 +4665,8 @@ class APIServerAdapter(BasePlatformAdapter):
                 next_sequence = (
                     page.events[-1].sequence if page.has_more else page.read_watermark
                 )
+                if page.has_more:
+                    continue
                 snapshot = await asyncio.to_thread(
                     self._core_query_client.get_execution,
                     receipt.execution_id,

@@ -93,6 +93,51 @@ class TestSessionLifecycle:
         assert session["model"] == "test-model"
         assert session["ended_at"] is None
 
+    def test_api_session_admission_keeps_first_history_after_reopen(self, tmp_path):
+        path = tmp_path / "state.db"
+        first_history = [{"role": "user", "content": "prior"}]
+        db = SessionDB(db_path=path)
+        db.create_session("session-1", "api_server")
+        try:
+            frozen = db.reserve_api_session_admission(
+                session_id="session-1",
+                idempotency_key="idem-1",
+                request_fingerprint="a" * 64,
+                conversation_history=first_history,
+            )
+            assert frozen == first_history
+        finally:
+            db.close()
+
+        reopened = SessionDB(db_path=path)
+        try:
+            recovered = reopened.reserve_api_session_admission(
+                session_id="session-1",
+                idempotency_key="idem-1",
+                request_fingerprint="a" * 64,
+                conversation_history=[{"role": "assistant", "content": "new"}],
+            )
+            assert recovered == first_history
+        finally:
+            reopened.close()
+
+    def test_api_session_admission_rejects_key_reuse_for_different_request(self, db):
+        db.create_session("session-1", "api_server")
+        db.reserve_api_session_admission(
+            session_id="session-1",
+            idempotency_key="idem-1",
+            request_fingerprint="a" * 64,
+            conversation_history=[],
+        )
+
+        with pytest.raises(RuntimeError, match="different session request"):
+            db.reserve_api_session_admission(
+                session_id="session-1",
+                idempotency_key="idem-1",
+                request_fingerprint="b" * 64,
+                conversation_history=[],
+            )
+
 
     def test_get_nonexistent_session(self, db):
         assert db.get_session("nonexistent") is None

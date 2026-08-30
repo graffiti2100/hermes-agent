@@ -1,6 +1,12 @@
 from types import SimpleNamespace
 
-from agent.core_client_public import CoreManagedSurfaceAgent, PublicEventKindV1
+import pytest
+
+from agent.core_client_public import (
+    CommandKindV1,
+    CoreManagedSurfaceAgent,
+    PublicEventKindV1,
+)
 from agent.core_client_public.encoding import canonical_sha256
 from hermes_state import SessionDB
 
@@ -33,7 +39,13 @@ class _AmbiguousAdmitClient:
 
     def get_command_receipt(self, command_key):
         assert command_key == self.requests[0].header.command_key
-        return SimpleNamespace(execution_id="execution-1", execution_revision=1)
+        return SimpleNamespace(
+            command_key=command_key,
+            command_kind=CommandKindV1.ADMIT,
+            command_fingerprint=canonical_sha256(self.requests[0]),
+            execution_id="execution-1",
+            execution_revision=1,
+        )
 
     def read_events(self, query):
         return SimpleNamespace(events=(), read_watermark=0, has_more=False)
@@ -84,38 +96,37 @@ class _PagedProjectionClient(_AmbiguousAdmitClient):
         self.snapshot_reads += 1
         return SimpleNamespace(
             execution_revision=1,
-            terminal_state=(
-                None
-                if self.snapshot_reads == 1
-                else SimpleNamespace(value="COMPLETED")
-            ),
+            terminal_state=SimpleNamespace(value="COMPLETED"),
             summary="done",
         )
 
 
-class _RevisionConflict(Exception):
-    code = SimpleNamespace(value="conflict")
-    details = {"reason": "execution_revision"}
-
-
-class _CancelRetryClient(_AmbiguousAdmitClient):
+class _AmbiguousCancelClient(_AmbiguousAdmitClient):
     def __init__(self) -> None:
         super().__init__()
         self.cancel_requests = []
-        self.snapshot_revision = 0
-
-    def get_execution(self, execution_id):
-        self.snapshot_revision += 1
-        return SimpleNamespace(execution_revision=self.snapshot_revision)
+        self.receipt_lookups = []
 
     def cancel(self, request):
         self.cancel_requests.append(request)
-        if len(self.cancel_requests) == 1:
-            raise _RevisionConflict("revision advanced before cancel")
-        return SimpleNamespace(execution_id=request.execution_id)
+        raise ConnectionError("response lost after durable cancel")
 
-    def get_command_receipt(self, _command_key):
-        raise _RevisionConflict("conflicted command has no receipt")
+    def get_command_receipt(self, command_key):
+        self.receipt_lookups.append(command_key)
+        request = self.cancel_requests[-1]
+        return SimpleNamespace(
+            command_key=command_key,
+            command_kind=CommandKindV1.CANCEL,
+            command_fingerprint=canonical_sha256(request),
+            execution_id=request.execution_id,
+        )
+
+
+class _MismatchedReceiptClient(_AmbiguousAdmitClient):
+    def get_command_receipt(self, command_key):
+        receipt = super().get_command_receipt(command_key)
+        receipt.command_fingerprint = "0" * 64
+        return receipt
 
 
 def test_surface_recovers_ambiguous_admit_with_stable_logical_identity():
@@ -190,10 +201,11 @@ def test_surface_projection_pagination_does_not_skip_events_above_page_limit():
     assert result["completed"] is True
     assert emitted == [str(sequence) for sequence in range(1, 102)]
     assert [query.since_sequence for query in client.queries] == [0, 100]
+    assert client.snapshot_reads == 1
 
 
-def test_surface_cancel_retries_revision_conflict_once_with_new_command_identity():
-    client = _CancelRetryClient()
+def test_surface_cancel_recovers_only_matching_receipt_with_stable_request():
+    client = _AmbiguousCancelClient()
     agent = CoreManagedSurfaceAgent(
         client=client,
         registered_executor_id="cli_managed_root",
@@ -202,9 +214,22 @@ def test_surface_cancel_retries_revision_conflict_once_with_new_command_identity
     agent._core_execution_id = "execution-1"
 
     assert agent.interrupt("user stopped") is True
-    assert len(client.cancel_requests) == 2
-    assert [request.expected_execution_revision for request in client.cancel_requests] == [1, 2]
-    assert (
-        client.cancel_requests[0].header.command_key
-        != client.cancel_requests[1].header.command_key
+    assert len(client.cancel_requests) == 1
+    request = client.cancel_requests[0]
+    assert request.expected_execution_revision is None
+    assert client.receipt_lookups == [request.header.command_key]
+
+
+def test_surface_ambiguous_admit_rejects_mismatched_receipt():
+    client = _MismatchedReceiptClient()
+    agent = CoreManagedSurfaceAgent(
+        client=client,
+        registered_executor_id="cli_managed_root",
+        session_id="session-1",
     )
+
+    with pytest.raises(RuntimeError, match="receipt does not match"):
+        agent.run_conversation(
+            "same logical turn",
+            logical_operation_id="pending-turn-mismatch",
+        )

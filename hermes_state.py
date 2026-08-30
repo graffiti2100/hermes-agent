@@ -788,6 +788,15 @@ CREATE TABLE IF NOT EXISTS surface_pending_operations (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_surface_pending_operation
 ON surface_pending_operations(ingress, session_id) WHERE state='pending';
 
+CREATE TABLE IF NOT EXISTS api_session_admissions (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    idempotency_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    conversation_history TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (session_id, idempotency_key)
+);
+
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -2717,6 +2726,57 @@ class SessionDB(TerminalSettlementMixin):
             )
 
         self._execute_write(_do)
+
+    def reserve_api_session_admission(
+        self,
+        *,
+        session_id: str,
+        idempotency_key: str,
+        request_fingerprint: str,
+        conversation_history: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Freeze the first transcript snapshot for an idempotent API turn."""
+
+        if (
+            not session_id
+            or not idempotency_key
+            or not re.fullmatch(r"[0-9a-f]{64}", request_fingerprint)
+        ):
+            raise ValueError("invalid API session admission identity")
+        history_json = json.dumps(
+            conversation_history,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+        def _do(conn):
+            existing = conn.execute(
+                "SELECT request_fingerprint,conversation_history "
+                "FROM api_session_admissions WHERE session_id=? AND idempotency_key=?",
+                (session_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_fingerprint"] != request_fingerprint:
+                    raise RuntimeError(
+                        "Idempotency-Key was already used for a different session request"
+                    )
+                return json.loads(existing["conversation_history"])
+            conn.execute(
+                "INSERT INTO api_session_admissions "
+                "(session_id,idempotency_key,request_fingerprint,conversation_history,created_at) "
+                "VALUES (?,?,?,?,?)",
+                (
+                    session_id,
+                    idempotency_key,
+                    request_fingerprint,
+                    history_json,
+                    time.time(),
+                ),
+            )
+            return json.loads(history_json)
+
+        return list(self._execute_write(_do))
 
     def create_session(self, session_id: str, source: str, **kwargs) -> str:
         """Create a new session record. Returns the session_id."""
