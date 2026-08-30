@@ -16,6 +16,8 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
+import sys
 from threading import Event, Thread
 import time
 import uuid
@@ -673,6 +675,20 @@ def auth_adapter():
 
 
 class TestAgentExecution:
+    def test_core_projection_public_imports_in_a_fresh_interpreter(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from agent.core_projection_public import ProjectionExecutionEventV1",
+            ],
+            cwd=os.getcwd(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
     def test_b3_projection_sink_preserves_real_tool_failure_schema_once(self):
         events = []
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass, fields
 from enum import Enum
 from typing import Any, Mapping, TypeVar
 
-from agent.core_client_public.types import freeze_json
+from agent.core_json_public import freeze_json
 
 
 PROJECTION_PROTOCOL_VERSION = "projection_events_v1"
