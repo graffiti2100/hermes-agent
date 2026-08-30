@@ -101,12 +101,23 @@ class CoreManagedSurfaceAgent:
         )
         return False
 
+    @staticmethod
+    def _admission_history(conversation_history):
+        """Copy replay messages without the local-storage timestamp field."""
+        result = []
+        for item in conversation_history or ():
+            if type(item) is dict and "timestamp" in item:
+                item = dict(item)
+                item.pop("timestamp")
+            result.append(item)
+        return result
+
     def run_conversation(self, user_message: str, conversation_history=None, task_id: str | None = None, **_kwargs):
         capabilities = self._client.capabilities()
         self._client.projection_capabilities()
         payload = {
             "input": user_message,
-            "conversation_history": list(conversation_history or ()),
+            "conversation_history": self._admission_history(conversation_history),
             "session_id": self.session_id,
             "model": self.model or None,
             "instructions": self._instructions,

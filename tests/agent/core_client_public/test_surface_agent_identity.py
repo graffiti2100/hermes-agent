@@ -163,6 +163,55 @@ def test_surface_recovers_ambiguous_admit_with_stable_logical_identity():
     )
 
 
+def test_surface_strips_storage_timestamp_before_canonical_admission():
+    client = _AmbiguousAdmitClient()
+    agent = CoreManagedSurfaceAgent(
+        client=client,
+        registered_executor_id="tui_foreground_managed_root",
+        session_id="session-1",
+        thread_key="session-1",
+    )
+    history = [
+        {
+            "role": "user",
+            "content": "prior turn",
+            "timestamp": 1788058448.5596218,
+        }
+    ]
+
+    agent.run_conversation(
+        "next turn",
+        conversation_history=history,
+        logical_operation_id="pending-turn-with-storage-timestamp",
+    )
+
+    assert list(client.requests[0].input["conversation_history"]) == [
+        {"role": "user", "content": "prior turn"}
+    ]
+    assert history[0]["timestamp"] == 1788058448.5596218
+
+
+def test_surface_does_not_silently_drop_unrelated_float_values():
+    client = _AmbiguousAdmitClient()
+    agent = CoreManagedSurfaceAgent(
+        client=client,
+        registered_executor_id="tui_foreground_managed_root",
+        session_id="session-1",
+        thread_key="session-1",
+    )
+
+    with pytest.raises(ValueError, match="unsupported canonical value: float"):
+        agent.run_conversation(
+            "next turn",
+            conversation_history=[
+                {"role": "user", "content": "prior turn", "score": 0.5}
+            ],
+            logical_operation_id="pending-turn-with-unsupported-float",
+        )
+
+    assert client.requests == []
+
+
 def test_cli_pending_operation_identity_survives_database_reopen(tmp_path):
     path = tmp_path / "state.db"
     fingerprint = canonical_sha256({"input": "same logical turn"})
