@@ -237,7 +237,6 @@ def init_agent(
     tool_progress_callback: callable = None,
     tool_start_callback: callable = None,
     tool_complete_callback: callable = None,
-    tool_failed_callback: callable = None,
     thinking_callback: callable = None,
     reasoning_callback: callable = None,
     clarify_callback: callable = None,
@@ -277,6 +276,7 @@ def init_agent(
     checkpoint_max_total_size_mb: int = 500,
     checkpoint_max_file_size_mb: int = 10,
     pass_session_id: bool = False,
+    tool_failed_callback: callable = None,
 ):
     """
     Initialize the AI Agent.

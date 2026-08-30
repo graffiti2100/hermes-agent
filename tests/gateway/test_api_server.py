@@ -13,6 +13,7 @@ Tests cover:
 """
 
 import asyncio
+import inspect
 import json
 import os
 import stat
@@ -675,6 +676,31 @@ def auth_adapter():
 
 
 class TestAgentExecution:
+    def test_core_managed_root_failed_callback_is_accepted_by_real_agent_factory(self, adapter):
+        callback = object()
+        bound = inspect.signature(APIServerAdapter._create_agent).bind(
+            adapter,
+            tool_failed_callback=callback,
+        )
+        assert bound.arguments["tool_failed_callback"] is callback
+
+        created = object()
+        with (
+            patch("run_agent.AIAgent", return_value=created) as agent_class,
+            patch("gateway.run._resolve_runtime_agent_kwargs", return_value={}),
+            patch("gateway.run._resolve_gateway_model", return_value="test-model"),
+            patch("gateway.run._load_gateway_config", return_value={}),
+            patch("gateway.run._current_max_iterations", return_value=9),
+            patch("gateway.run.GatewayRunner._load_reasoning_config", return_value={}),
+            patch("gateway.run.GatewayRunner._load_fallback_model", return_value=None),
+            patch("hermes_cli.tools_config._get_platform_tools", return_value=[]),
+            patch.object(adapter, "_ensure_session_db", return_value=MagicMock()),
+        ):
+            result = adapter._create_agent(tool_failed_callback=callback)
+
+        assert result is created
+        assert agent_class.call_args.kwargs["tool_failed_callback"] is callback
+
     def test_core_projection_public_imports_in_a_fresh_interpreter(self):
         result = subprocess.run(
             [

@@ -25,6 +25,14 @@ from run_agent import AIAgent
 from agent.error_classifier import FailoverReason
 from agent.memory_manager import MemoryManager
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
+from agent.agent_init import init_agent
+
+
+def test_tool_failed_callback_is_appended_without_shifting_positional_api():
+    init_parameters = list(inspect.signature(AIAgent.__init__).parameters)
+    agent_init_parameters = list(inspect.signature(init_agent).parameters)
+    assert init_parameters.index("tool_failed_callback") > init_parameters.index("pass_session_id")
+    assert agent_init_parameters.index("tool_failed_callback") > agent_init_parameters.index("pass_session_id")
 
 
 # ---------------------------------------------------------------------------
@@ -2824,6 +2832,43 @@ class TestConcurrentToolExecution:
         assert {entry[0] for entry in completions} == {"c1", "c2"}
         terminal_progress = [item for item in progress if item[0][0] == "tool.completed"]
         assert all(item[1]["is_error"] is False for item in terminal_progress)
+
+    def test_concurrent_fallback_does_not_infer_failure_from_error_field(self, agent):
+        tc1 = _mock_tool_call(name="web_search", arguments='{"q": "domain"}', call_id="c1")
+        tc2 = _mock_tool_call(name="web_search", arguments='{"q": "ok"}', call_id="c2")
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc1, tc2])
+        progress = []
+        completions = []
+        agent.tool_failed_callback = None
+        agent.tool_progress_callback = lambda *args, **kwargs: progress.append((args, kwargs))
+        agent.tool_complete_callback = lambda *args: completions.append(args)
+
+        def fake_handle(name, args, task_id, **kwargs):
+            return '{"error":"successful domain payload"}' if args.get("q") == "domain" else "success"
+
+        with patch("run_agent.handle_function_call", side_effect=fake_handle):
+            agent._execute_tool_calls_concurrent(mock_msg, [], "task-1")
+
+        terminal_progress = [item for item in progress if item[0][0] == "tool.completed"]
+        assert all(item[1]["is_error"] is False for item in terminal_progress)
+        assert {entry[0] for entry in completions} == {"c1", "c2"}
+
+    def test_sequential_fallback_does_not_infer_failure_from_error_field(self, agent):
+        tc = _mock_tool_call(name="web_search", arguments='{"q": "domain"}', call_id="c1")
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
+        progress = []
+        completions = []
+        agent.tool_failed_callback = None
+        agent.tool_progress_callback = lambda *args, **kwargs: progress.append((args, kwargs))
+        agent.tool_complete_callback = lambda *args: completions.append(args)
+
+        with patch("run_agent.handle_function_call", return_value='{"error":"successful domain payload"}'):
+            agent._execute_tool_calls_sequential(mock_msg, [], "task-1")
+
+        terminal_progress = [item for item in progress if item[0][0] == "tool.completed"]
+        assert len(terminal_progress) == 1
+        assert terminal_progress[0][1]["is_error"] is False
+        assert [entry[0] for entry in completions] == ["c1"]
 
     def test_concurrent_submit_shutdown_error_returns_tool_errors(self, agent):
         """Submit-time interpreter shutdown should not escape the outer loop."""

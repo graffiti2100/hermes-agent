@@ -1296,7 +1296,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     agent.tool_progress_callback(
                         "tool.completed", function_name, None, None,
                         duration=tool_duration,
-                        is_error=(terminal_is_error and not getattr(agent, "tool_failed_callback", None)),
+                        is_error=typed_failure,
                         result=function_result, tool_call_id=tc.id,
                     )
                 except Exception as cb_err:
@@ -2182,7 +2182,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 agent.tool_progress_callback(
                     "tool.completed", function_name, None, None,
                     duration=tool_duration,
-                    is_error=(_is_error_result and not getattr(agent, "tool_failed_callback", None)),
+                    is_error=_typed_failure,
                     result=function_result, tool_call_id=tool_call.id,
                 )
             except Exception as cb_err:
