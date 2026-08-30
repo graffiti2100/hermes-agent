@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import time
 
-from .encoding import canonical_json_bytes, canonical_sha256
+from .encoding import canonical_sha256
+from .history_reference import (
+    durable_history_descriptor,
+    normalized_durable_history,
+)
 from .types import (
     CONTRACT_VERSION,
     AdmitRequestV1,
@@ -23,8 +27,6 @@ from .projection_delivery import deliver_tool_projection_event
 
 class CoreManagedSurfaceAgent:
     """Translate the legacy agent-shaped UI boundary into Core V1 commands."""
-
-    _MAX_ADMISSION_INPUT_BYTES = 65_536
 
     def __init__(self, *, client, registered_executor_id: str, session_id: str, thread_key: str | None = None, model: str = "", platform: str = "", stream_delta_callback=None, tool_start_callback=None, tool_complete_callback=None, tool_failed_callback=None, tool_progress_callback=None, ephemeral_system_prompt: str | None = None, **_ignored) -> None:
         self._client = client
@@ -106,55 +108,39 @@ class CoreManagedSurfaceAgent:
     @staticmethod
     def _admission_history(conversation_history):
         """Copy replay messages without the local-storage timestamp field."""
-        result = []
-        for item in conversation_history or ():
-            if type(item) is dict and "timestamp" in item:
-                item = dict(item)
-                item.pop("timestamp")
-            result.append(item)
-        return result
+        return normalized_durable_history(conversation_history)
 
-    @classmethod
-    def _bounded_admission_payload(cls, payload):
-        """Keep the newest complete user-turn suffix within the Core input cap."""
-        if len(canonical_json_bytes(payload)) <= cls._MAX_ADMISSION_INPUT_BYTES:
-            return payload
-        history = payload.get("conversation_history") or []
-        empty = dict(payload)
-        empty["conversation_history"] = []
-        history_budget = (
-            cls._MAX_ADMISSION_INPUT_BYTES - len(canonical_json_bytes(empty)) + 2
-        )
-        used = 2  # canonical bytes for []
-        count = 0
-        start = None
-        for index in range(len(history) - 1, -1, -1):
-            item_size = len(canonical_json_bytes(history[index]))
-            candidate = used + item_size + (1 if count else 0)
-            if candidate > history_budget:
-                break
-            used = candidate
-            count += 1
-            item = history[index]
-            if type(item) is dict and item.get("role") == "user":
-                start = index
-        bounded = dict(payload)
-        bounded["conversation_history"] = history[start:] if start is not None else []
-        return bounded
+    def _durable_history(self):
+        loader = getattr(self._operation_store, "get_messages_as_conversation", None)
+        if not callable(loader):
+            return None
+        try:
+            return list(loader(self.session_id))
+        except Exception as exc:
+            raise RuntimeError("durable conversation history is unavailable") from exc
 
     def run_conversation(self, user_message: str, conversation_history=None, task_id: str | None = None, **_kwargs):
         capabilities = self._client.capabilities()
         self._client.projection_capabilities()
+        durable_history = self._durable_history()
+        metadata = {"source": self._executor_id}
         payload = {
             "input": user_message,
-            "conversation_history": self._admission_history(conversation_history),
             "session_id": self.session_id,
             "model": self.model or None,
             "instructions": self._instructions,
-            "metadata": {"source": self._executor_id},
+            "metadata": metadata,
         }
+        if durable_history is None:
+            payload["conversation_history"] = self._admission_history(
+                conversation_history
+            )
+        else:
+            metadata.update({
+                "history_source": "session_db",
+                **durable_history_descriptor(durable_history),
+            })
         payload = {key: value for key, value in payload.items() if value is not None}
-        payload = self._bounded_admission_payload(payload)
         payload_fingerprint = canonical_sha256(payload)
         logical_operation_id = _kwargs.get("logical_operation_id")
         recovered_pending = False
@@ -253,15 +239,20 @@ class CoreManagedSurfaceAgent:
                         execution_id=receipt.execution_id,
                     )
                 failed = snapshot.terminal_state.value != "COMPLETED"
-                return {
+                result = {
                     "final_response": summary,
                     "completed": not failed,
                     "failed": failed,
                     "error": summary if failed else None,
                     "session_id": self.session_id,
                     "core_execution_id": receipt.execution_id,
-                    "messages": [],
                 }
+                refreshed_history = self._durable_history()
+                if refreshed_history is not None and (
+                    refreshed_history or not conversation_history
+                ):
+                    result["messages"] = refreshed_history
+                return result
             time.sleep(0.05)
         raise TimeoutError("Core managed surface execution did not terminalize in time")
 

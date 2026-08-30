@@ -1137,16 +1137,39 @@ class _CoreManagedRootWorker:
         session_id = str(payload.get("session_id") or context.execution_id)
         instructions = payload.get("instructions")
         metadata = payload.get("metadata") or {}
+        history_value = payload.get("conversation_history") or ()
         if (
             "conversation_history" not in payload
             and isinstance(metadata, Mapping)
             and metadata.get("history_source") == "session_db"
         ):
-            raise RuntimeError(
-                "legacy managed admission has no frozen conversation_history; "
-                "refusing to execute with silently degraded context"
+            from agent.core_client_public.history_reference import (
+                durable_history_descriptor,
             )
-        history_value = payload.get("conversation_history") or ()
+
+            if (
+                not isinstance(metadata.get("history_count"), int)
+                or not isinstance(metadata.get("history_digest"), str)
+            ):
+                raise RuntimeError(
+                    "legacy managed admission has no frozen conversation_history; "
+                    "refusing to execute with silently degraded context"
+                )
+            loader = getattr(
+                self._adapter, "_core_conversation_history_for_session", None
+            )
+            if not callable(loader):
+                raise RuntimeError("durable conversation history loader is unavailable")
+            try:
+                history_value = loader(session_id)
+            except Exception as exc:
+                raise RuntimeError("durable conversation history is unavailable") from exc
+            expected = {
+                "history_count": metadata.get("history_count"),
+                "history_digest": metadata.get("history_digest"),
+            }
+            if durable_history_descriptor(history_value) != expected:
+                raise RuntimeError("durable conversation history mismatch")
         conversation_history = [
             dict(item) for item in history_value if isinstance(item, Mapping)
         ]
@@ -2192,6 +2215,15 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.warning("Failed to load session history for %s: %s", session_id, exc)
             return []
+
+    def _core_conversation_history_for_session(
+        self, session_id: str
+    ) -> List[Dict[str, Any]]:
+        """Load authoritative history for a digest-verified Core admission."""
+        db = self._ensure_session_db()
+        if db is None:
+            raise RuntimeError("Session database unavailable")
+        return db.get_messages_as_conversation(session_id)
 
     def _freeze_session_admission_history(
         self,

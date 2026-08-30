@@ -212,31 +212,39 @@ def test_surface_does_not_silently_drop_unrelated_float_values():
     assert client.requests == []
 
 
-def test_surface_bounds_large_desktop_replay_at_latest_complete_user_turn():
+def test_surface_references_full_durable_desktop_history_without_truncating(tmp_path):
     client = _AmbiguousAdmitClient()
+    db = SessionDB(db_path=tmp_path / "state.db")
+    session_id = "desktop-long-session"
+    db.create_session(session_id, "tui")
+    db.append_message(session_id, "user", "old decision " + "x" * 50_000)
+    db.append_message(session_id, "assistant", "option one means preserve Y")
+    db.append_message(session_id, "user", "latest complete turn")
+    db.append_message(session_id, "assistant", "choose 1 or 2 " + "z" * 55_000)
+    history = db.get_messages_as_conversation(session_id)
     agent = CoreManagedSurfaceAgent(
         client=client,
         registered_executor_id="tui_foreground_managed_root",
-        session_id="20260829_191213_669634",
-        thread_key="20260829_191213_669634",
+        session_id=session_id,
+        thread_key=session_id,
         model="gpt-5.6-sol",
+        session_db=db,
     )
-    history = [
-        {"role": "user", "content": "old context " + "x" * 50_000},
-        {"role": "assistant", "content": "old answer " + "y" * 20_000},
-        {"role": "user", "content": "latest complete turn"},
-        {"role": "assistant", "content": "latest answer " + "z" * 55_000},
-    ]
+    try:
+        result = agent.run_conversation(
+            "1",
+            conversation_history=history,
+            logical_operation_id="desktop-large-history-turn",
+        )
+    finally:
+        db.close()
 
-    agent.run_conversation(
-        "real Desktop follow-up",
-        conversation_history=history,
-        logical_operation_id="desktop-large-history-turn",
-    )
-
-    admitted = list(client.requests[0].input["conversation_history"])
-    assert admitted == history[2:]
-    assert history[0]["content"].startswith("old context ")
+    admitted = client.requests[0].input
+    assert "conversation_history" not in admitted
+    assert admitted["metadata"]["history_source"] == "session_db"
+    assert admitted["metadata"]["history_count"] == len(history)
+    assert len(admitted["metadata"]["history_digest"]) == 64
+    assert result["messages"] == history
 
 
 def test_surface_keeps_all_desktop_replay_when_admission_fits():
