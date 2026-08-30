@@ -191,6 +191,19 @@ class CoreManagedSurfaceAgent:
             snapshot = self._client.get_execution(receipt.execution_id)
             self._execution_revision = snapshot.execution_revision
             if snapshot.terminal_state is not None:
+                # Terminal fences later appends, so a final drain closes the
+                # page-read/snapshot-read race without polling heuristics.
+                while True:
+                    final_page = self._client.read_projection_events(ProjectionEventQueryV1(
+                        execution_id=receipt.execution_id,
+                        limit=100,
+                        since_sequence=next_sequence,
+                    ))
+                    for event in final_page.events:
+                        emitted_text = self._emit_projection(event, callback) or emitted_text
+                    next_sequence = final_page.next_sequence
+                    if not final_page.has_more:
+                        break
                 summary = snapshot.summary or snapshot.terminal_state.value
                 if callable(callback) and summary and not emitted_text:
                     callback(summary)

@@ -1095,6 +1095,16 @@ class _CoreManagedRootWorker:
             raise ValueError("managed surface input has no user message")
         session_id = str(payload.get("session_id") or context.execution_id)
         instructions = payload.get("instructions")
+        metadata = payload.get("metadata") or {}
+        if (
+            "conversation_history" not in payload
+            and isinstance(metadata, Mapping)
+            and metadata.get("history_source") == "session_db"
+        ):
+            raise RuntimeError(
+                "legacy managed admission has no frozen conversation_history; "
+                "refusing to execute with silently degraded context"
+            )
         history_value = payload.get("conversation_history") or ()
         conversation_history = [
             dict(item) for item in history_value if isinstance(item, Mapping)
@@ -1146,13 +1156,18 @@ class _CoreManagedRootWorker:
         )
         register_gateway_notify(self._approval_session_key, approval_notify)
         try:
-            result = self._agent.run_conversation(
-                user_message=user_message,
-                conversation_history=conversation_history,
-                task_id=session_id,
-            )
-            projection_sink.flush()
-            projection_sink.raise_if_failed()
+            try:
+                result = self._agent.run_conversation(
+                    user_message=user_message,
+                    conversation_history=conversation_history,
+                    task_id=session_id,
+                )
+            finally:
+                # Projection must be fenced before Core observes either a success
+                # or an exception and commits the terminal state.  This also
+                # cancels the idle timer, making failure/cancel ordering stable.
+                projection_sink.flush()
+                projection_sink.raise_if_failed()
             if self._cancelled.is_set():
                 return
             failed = isinstance(result, Mapping) and bool(result.get("failed"))
@@ -4652,15 +4667,9 @@ class APIServerAdapter(BasePlatformAdapter):
             deadline = asyncio.get_running_loop().time() + 600.0
             next_sequence = 0
             emitted_text = False
-            while True:
-                page = await asyncio.to_thread(
-                    self._core_query_client.read_projection_events,
-                    ProjectionEventQueryV1(
-                        execution_id=receipt.execution_id,
-                        limit=100,
-                        since_sequence=next_sequence,
-                    ),
-                )
+
+            def consume_projection_page(page):
+                nonlocal emitted_text
                 for event in page.events:
                     data = event.public_data
                     if event.kind is ProjectionEventKindV1.TEXT_DELTA:
@@ -4685,6 +4694,17 @@ class APIServerAdapter(BasePlatformAdapter):
                             {},
                             str(data.get("preview") or ""),
                         )
+
+            while True:
+                page = await asyncio.to_thread(
+                    self._core_query_client.read_projection_events,
+                    ProjectionEventQueryV1(
+                        execution_id=receipt.execution_id,
+                        limit=100,
+                        since_sequence=next_sequence,
+                    ),
+                )
+                consume_projection_page(page)
                 next_sequence = page.next_sequence
                 if page.has_more:
                     continue
@@ -4693,6 +4713,22 @@ class APIServerAdapter(BasePlatformAdapter):
                     receipt.execution_id,
                 )
                 if snapshot.terminal_state is not None:
+                    # Once terminal is visible no new projection event can pass
+                    # the execution fence.  Drain again to cover events committed
+                    # between the preceding page read and this snapshot read.
+                    while True:
+                        final_page = await asyncio.to_thread(
+                            self._core_query_client.read_projection_events,
+                            ProjectionEventQueryV1(
+                                execution_id=receipt.execution_id,
+                                limit=100,
+                                since_sequence=next_sequence,
+                            ),
+                        )
+                        consume_projection_page(final_page)
+                        next_sequence = final_page.next_sequence
+                        if not final_page.has_more:
+                            break
                     summary = snapshot.summary or snapshot.terminal_state.value
                     if stream_delta_callback is not None and summary and not emitted_text:
                         stream_delta_callback(summary)

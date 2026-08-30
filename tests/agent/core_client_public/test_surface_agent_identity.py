@@ -84,19 +84,24 @@ class _PagedProjectionClient(_AmbiguousAdmitClient):
                 next_sequence=100,
                 has_more=True,
             )
-        assert query.since_sequence == 100
-        return SimpleNamespace(
-            events=(
-                SimpleNamespace(
-                    sequence=101,
-                    event_id="projection-101",
-                    kind=ProjectionEventKindV1.TEXT_DELTA,
-                    public_data={"text": "101"},
+        if len(self.queries) == 2:
+            assert query.since_sequence == 100
+            return SimpleNamespace(
+                events=(
+                    SimpleNamespace(
+                        sequence=101,
+                        event_id="projection-101",
+                        kind=ProjectionEventKindV1.TEXT_DELTA,
+                        public_data={"text": "101"},
+                    ),
                 ),
-            ),
-            read_watermark=101,
-            next_sequence=101,
-            has_more=False,
+                read_watermark=101,
+                next_sequence=101,
+                has_more=False,
+            )
+        assert query.since_sequence == 101
+        return SimpleNamespace(
+            events=(), read_watermark=101, next_sequence=101, has_more=False
         )
 
     def get_execution(self, execution_id):
@@ -207,8 +212,54 @@ def test_surface_projection_pagination_does_not_skip_events_above_page_limit():
 
     assert result["completed"] is True
     assert emitted == [str(sequence) for sequence in range(1, 102)]
-    assert [query.since_sequence for query in client.queries] == [0, 100]
+    assert [query.since_sequence for query in client.queries] == [0, 100, 101]
     assert client.snapshot_reads == 1
+
+
+def test_surface_terminal_snapshot_final_drain_closes_last_delta_race():
+    class _RacingClient(_AmbiguousAdmitClient):
+        def __init__(self):
+            super().__init__()
+            self.page_reads = 0
+
+        def admit(self, request):
+            self.requests.append(request)
+            return SimpleNamespace(execution_id="execution-1", execution_revision=1)
+
+        def read_projection_events(self, _query):
+            self.page_reads += 1
+            if self.page_reads == 2:
+                return SimpleNamespace(
+                    events=(SimpleNamespace(
+                        event_id="projection-last",
+                        kind=ProjectionEventKindV1.TEXT_DELTA,
+                        public_data={"text": "last delta"},
+                    ),),
+                    read_watermark=1,
+                    next_sequence=1,
+                    has_more=False,
+                )
+            return SimpleNamespace(
+                events=(), read_watermark=0, next_sequence=0, has_more=False
+            )
+
+    client = _RacingClient()
+    emitted = []
+    agent = CoreManagedSurfaceAgent(
+        client=client,
+        registered_executor_id="cli_managed_root",
+        session_id="session-1",
+        stream_delta_callback=emitted.append,
+    )
+
+    result = agent.run_conversation(
+        "projection race",
+        logical_operation_id="pending-turn-race",
+    )
+
+    assert result["completed"] is True
+    assert emitted == ["last delta"]
+    assert client.page_reads == 2
 
 
 def test_surface_cancel_recovers_only_matching_receipt_with_stable_request():

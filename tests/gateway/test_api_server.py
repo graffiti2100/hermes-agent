@@ -39,6 +39,7 @@ from gateway.platforms.api_server import (
     APIServerAdapter,
     ResponseStore,
     _CoreExecutionHandle,
+    _CoreManagedRootWorker,
     _CoreProjectionSink,
     _IdempotencyCache,
     _derive_chat_session_id,
@@ -687,6 +688,149 @@ class TestAgentExecution:
         assert appended[0][2]["event_kind"] == "projection.text_delta"
         assert appended[0][2]["public_data"] == {"text": "one short delta"}
 
+    def test_managed_worker_flushes_short_delta_before_agent_exception_escapes(self):
+        timeline = []
+
+        class _Agent:
+            def run_conversation(self, **_kwargs):
+                self.stream_delta_callback("partial before failure")
+                timeline.append("agent-error")
+                raise RuntimeError("agent failed")
+
+        class _Adapter:
+            def _resolve_route(self, _model):
+                return None
+
+            def _create_agent(self, **kwargs):
+                agent = _Agent()
+                agent.stream_delta_callback = kwargs["stream_delta_callback"]
+                return agent
+
+            def _bind_api_server_session(self, **_kwargs):
+                return []
+
+        class _Service:
+            def append_projection_event(self, _execution_id, _fence, **_kwargs):
+                timeline.append("projection")
+                return "applied"
+
+        bound = SimpleNamespace(
+            registered_executor_id="api_session_managed_root",
+            thread_key="thread-1",
+            input={
+                "input": "fail after output",
+                "session_id": "session-1",
+                "conversation_history": [],
+            },
+        )
+        context = SimpleNamespace(
+            execution_id="execution-1",
+            fence=SimpleNamespace(execution_attempt_id="attempt-1"),
+        )
+
+        with pytest.raises(RuntimeError, match="agent failed"):
+            _CoreManagedRootWorker(_Adapter(), bound, _Service()).start(
+                context, lambda _value: timeline.append("terminal")
+            )
+
+        assert timeline == ["agent-error", "projection"]
+
+    def test_managed_worker_flushes_short_delta_before_cancel_return(self):
+        timeline = []
+        worker_ref = []
+
+        class _Agent:
+            def interrupt(self, _reason):
+                timeline.append("interrupt")
+
+            def run_conversation(self, **_kwargs):
+                self.stream_delta_callback("partial before cancel")
+                worker_ref[0]._cancelled.set()
+                self.interrupt("user stopped")
+                return {"final_response": "stopped"}
+
+        class _Adapter:
+            def _resolve_route(self, _model):
+                return None
+
+            def _create_agent(self, **kwargs):
+                agent = _Agent()
+                agent.stream_delta_callback = kwargs["stream_delta_callback"]
+                return agent
+
+            def _bind_api_server_session(self, **_kwargs):
+                return []
+
+        class _Service:
+            def append_projection_event(self, _execution_id, _fence, **_kwargs):
+                timeline.append("projection")
+                return "applied"
+
+        bound = SimpleNamespace(
+            registered_executor_id="api_session_managed_root",
+            thread_key="thread-1",
+            input={
+                "input": "cancel after output",
+                "session_id": "session-1",
+                "conversation_history": [],
+            },
+        )
+        context = SimpleNamespace(
+            execution_id="execution-1",
+            fence=SimpleNamespace(execution_attempt_id="attempt-1"),
+        )
+        worker = _CoreManagedRootWorker(_Adapter(), bound, _Service())
+        worker_ref.append(worker)
+
+        worker.start(context, lambda _value: timeline.append("terminal"))
+
+        assert timeline == ["interrupt", "projection"]
+
+    def test_managed_worker_projection_append_failure_prevents_terminal_observation(self):
+        terminal = []
+
+        class _Agent:
+            def run_conversation(self, **_kwargs):
+                self.stream_delta_callback("cannot persist")
+                return {"final_response": "must not terminalize here"}
+
+        class _Adapter:
+            def _resolve_route(self, _model):
+                return None
+
+            def _create_agent(self, **kwargs):
+                agent = _Agent()
+                agent.stream_delta_callback = kwargs["stream_delta_callback"]
+                return agent
+
+            def _bind_api_server_session(self, **_kwargs):
+                return []
+
+        class _Service:
+            def append_projection_event(self, _execution_id, _fence, **_kwargs):
+                raise OSError("projection store unavailable")
+
+        bound = SimpleNamespace(
+            registered_executor_id="api_session_managed_root",
+            thread_key="thread-1",
+            input={
+                "input": "projection failure",
+                "session_id": "session-1",
+                "conversation_history": [],
+            },
+        )
+        context = SimpleNamespace(
+            execution_id="execution-1",
+            fence=SimpleNamespace(execution_attempt_id="attempt-1"),
+        )
+
+        with pytest.raises(OSError, match="projection store unavailable"):
+            _CoreManagedRootWorker(_Adapter(), bound, _Service()).start(
+                context, terminal.append
+            )
+
+        assert terminal == []
+
     @pytest.mark.asyncio
     async def test_run_agent_rejects_missing_core_without_local_construction(self, adapter):
         with patch.object(adapter, "_create_agent") as local_constructor:
@@ -867,15 +1011,22 @@ class TestAgentExecution:
                         next_sequence=100,
                         has_more=True,
                     )
-                return SimpleNamespace(
-                    events=(
-                        SimpleNamespace(
-                            sequence=101,
-                            event_id="projection-101",
-                            kind=ProjectionEventKindV1.TEXT_DELTA,
-                            public_data={"text": "101"},
+                if len(self.queries) == 2:
+                    return SimpleNamespace(
+                        events=(
+                            SimpleNamespace(
+                                sequence=101,
+                                event_id="projection-101",
+                                kind=ProjectionEventKindV1.TEXT_DELTA,
+                                public_data={"text": "101"},
+                            ),
                         ),
-                    ),
+                        read_watermark=101,
+                        next_sequence=101,
+                        has_more=False,
+                    )
+                return SimpleNamespace(
+                    events=(),
                     read_watermark=101,
                     next_sequence=101,
                     has_more=False,
@@ -907,8 +1058,74 @@ class TestAgentExecution:
 
         assert result["completed"] is True
         assert emitted == [str(sequence) for sequence in range(1, 102)]
-        assert [query.since_sequence for query in core.queries] == [0, 100]
+        assert [query.since_sequence for query in core.queries] == [0, 100, 101]
         assert core.snapshot_reads == 1
+
+    @pytest.mark.asyncio
+    async def test_terminal_snapshot_final_drain_closes_last_delta_race(self):
+        class _RacingCoreClient:
+            def __init__(self):
+                self.page_reads = 0
+
+            def capabilities(self):
+                return SimpleNamespace(
+                    adoption_mode=AdoptionModeV1.CORE_AUTHORITY,
+                    runtime_domain_id="domain-1",
+                    contract_digest="c" * 64,
+                    adoption_generation=1,
+                    registry_digest="d" * 64,
+                )
+
+            def projection_capabilities(self):
+                return SimpleNamespace(protocol_version="projection_events_v1")
+
+            def admit(self, _request):
+                return SimpleNamespace(execution_id="execution-1", execution_revision=1)
+
+            def read_projection_events(self, _query):
+                self.page_reads += 1
+                events = ()
+                next_sequence = 0
+                if self.page_reads == 2:
+                    events = (SimpleNamespace(
+                        event_id="projection-last",
+                        kind=ProjectionEventKindV1.TEXT_DELTA,
+                        public_data={"text": "last delta"},
+                    ),)
+                    next_sequence = 1
+                return SimpleNamespace(
+                    events=events,
+                    read_watermark=next_sequence,
+                    next_sequence=next_sequence,
+                    has_more=False,
+                )
+
+            def get_execution(self, _execution_id):
+                return SimpleNamespace(
+                    terminal_state=SimpleNamespace(value="COMPLETED"),
+                    summary="done",
+                )
+
+        core = _RacingCoreClient()
+        adapter = APIServerAdapter(
+            PlatformConfig(enabled=True, extra={}),
+            core_query_client=core,
+            core_control_client=core,
+        )
+        emitted = []
+
+        result, _ = await adapter._run_agent(
+            user_message="race",
+            conversation_history=[],
+            session_id="session-1",
+            registered_executor_id="api_stateless_managed_root",
+            logical_operation_id="idem-race",
+            stream_delta_callback=emitted.append,
+        )
+
+        assert result["completed"] is True
+        assert emitted == ["last delta"]
+        assert core.page_reads == 2
 
 
 # ---------------------------------------------------------------------------

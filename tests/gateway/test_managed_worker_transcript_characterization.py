@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent.core_contracts import (
     AgentGeneration,
     ExecutionAttemptId,
@@ -84,6 +86,7 @@ def test_real_managed_worker_owns_exact_user_and_assistant_transcript(tmp_path):
         db.create_session(session_id, "api_server")
         db.append_message(session_id, "user", "Prior PWA turn")
         db.append_message(session_id, "assistant", "Prior desktop reply")
+        frozen_history = db.get_messages_as_conversation(session_id)
 
         bound = SimpleNamespace(
             registered_executor_id="api_session_managed_root",
@@ -93,8 +96,8 @@ def test_real_managed_worker_owns_exact_user_and_assistant_transcript(tmp_path):
                 "session_id": session_id,
                 "metadata": {
                     "source": "mobile-pwa",
-                    "history_source": "session_db",
                 },
+                "conversation_history": frozen_history,
             },
         )
         context = SimpleNamespace(
@@ -145,3 +148,28 @@ def test_real_managed_worker_owns_exact_user_and_assistant_transcript(tmp_path):
         )
     finally:
         db.close()
+
+
+def test_legacy_managed_admission_without_frozen_history_fails_closed():
+    bound = SimpleNamespace(
+        registered_executor_id="api_session_managed_root",
+        thread_key="desktop-thread-1",
+        input={
+            "input": "do not lose my context",
+            "session_id": "desktop-thread-1",
+            "metadata": {"source": "mobile-pwa", "history_source": "session_db"},
+        },
+    )
+    context = SimpleNamespace(
+        execution_id=ExecutionId("execution-legacy-1"),
+        fence=ExecutionFence(
+            ExecutionAttemptId("attempt-legacy-1"),
+            RuntimeEpoch(1),
+            OwnerGeneration(1),
+            AgentGeneration(1),
+        ),
+    )
+    worker = _CoreManagedRootWorker(SimpleNamespace(), bound, _ProjectionService([]))
+
+    with pytest.raises(RuntimeError, match="no frozen conversation_history"):
+        worker.start(context, lambda _value: None)
