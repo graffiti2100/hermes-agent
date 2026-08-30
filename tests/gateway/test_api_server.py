@@ -16,7 +16,7 @@ import asyncio
 import json
 import os
 import stat
-from threading import Event
+from threading import Event, Thread
 import time
 import uuid
 from types import SimpleNamespace
@@ -798,6 +798,68 @@ class TestAgentExecution:
         worker.start(context, lambda _value: timeline.append("terminal"))
 
         assert timeline == ["interrupt", "projection", "cancel_acknowledged"]
+
+    def test_cancel_before_agent_creation_prevents_agent_run(self):
+        route_entered = Event()
+        release_route = Event()
+        timeline = []
+
+        class _Agent:
+            def run_conversation(self, **_kwargs):
+                timeline.append("agent-ran")
+                return {"final_response": "must not run"}
+
+        class _Adapter:
+            def _resolve_route(self, _model):
+                route_entered.set()
+                assert release_route.wait(1)
+                return None
+
+            def _create_agent(self, **_kwargs):
+                timeline.append("create")
+                return _Agent()
+
+            def _bind_api_server_session(self, **_kwargs):
+                return []
+
+        class _Service:
+            def append_projection_event(self, *_args, **_kwargs):
+                timeline.append("projection")
+                return "applied"
+
+        bound = SimpleNamespace(
+            registered_executor_id="api_session_managed_root",
+            thread_key="thread-early-cancel",
+            input={
+                "input": "must not execute",
+                "session_id": "session-early-cancel",
+                "conversation_history": [],
+            },
+        )
+        context = SimpleNamespace(
+            execution_id=ExecutionId("execution-early-cancel"),
+            fence=ExecutionFence(
+                ExecutionAttemptId("attempt-early-cancel"),
+                RuntimeEpoch(1),
+                OwnerGeneration(1),
+                AgentGeneration(1),
+            ),
+        )
+        worker = _CoreManagedRootWorker(_Adapter(), bound, _Service())
+        start_thread = Thread(
+            target=worker.start,
+            args=(context, lambda _value: timeline.append("terminal")),
+        )
+        start_thread.start()
+        assert route_entered.wait(1)
+
+        observation = worker.request_cancel(context, "cancel before create")
+        timeline.append(observation.kind.value)
+        release_route.set()
+        start_thread.join(1)
+
+        assert not start_thread.is_alive()
+        assert timeline == ["cancel_acknowledged"]
 
     def test_managed_worker_projection_append_failure_prevents_terminal_observation(self):
         terminal = []

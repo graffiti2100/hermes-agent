@@ -1061,6 +1061,8 @@ class _CoreManagedRootWorker:
         self._approval_session_key = ""
         self._approval_serial = 0
         self._projection_sink: _CoreProjectionSink | None = None
+        self._lifecycle_lock = RLock()
+        self._run_committed = False
 
     @staticmethod
     def _user_message(raw_input: object) -> str:
@@ -1113,17 +1115,23 @@ class _CoreManagedRootWorker:
         route = self._adapter._resolve_route(payload.get("model"))
         self._approval_session_key = str(context.execution_id)
         projection_sink = _CoreProjectionSink(self._service, context)
-        self._projection_sink = projection_sink
-        self._agent = self._adapter._create_agent(
-            ephemeral_system_prompt=(None if instructions is None else str(instructions)),
-            session_id=session_id,
-            gateway_session_key=str(self._bound.thread_key),
-            route=route,
-            stream_delta_callback=projection_sink.text_delta,
-            tool_progress_callback=projection_sink.tool_progress,
-            tool_start_callback=projection_sink.tool_started,
-            tool_complete_callback=projection_sink.tool_completed,
-        )
+        with self._lifecycle_lock:
+            # Linearize start against an early cancel.  Once cancel has won,
+            # no agent construction or transcript side effect may begin.
+            if self._cancelled.is_set():
+                return
+            self._projection_sink = projection_sink
+            self._agent = self._adapter._create_agent(
+                ephemeral_system_prompt=(None if instructions is None else str(instructions)),
+                session_id=session_id,
+                gateway_session_key=str(self._bound.thread_key),
+                route=route,
+                stream_delta_callback=projection_sink.text_delta,
+                tool_progress_callback=projection_sink.tool_progress,
+                tool_start_callback=projection_sink.tool_started,
+                tool_complete_callback=projection_sink.tool_completed,
+            )
+            self._run_committed = True
         self._agent._core_execution_id = str(context.execution_id)
         self._agent._core_owner_generation = str(context.fence)
 
@@ -1207,16 +1215,18 @@ class _CoreManagedRootWorker:
             WorkerObservationKind,
         )
 
-        self._cancelled.set()
-        interrupt = getattr(self._agent, "interrupt", None)
-        if callable(interrupt):
-            interrupt(reason)
-        projection_sink = self._projection_sink
-        if projection_sink is not None:
-            # CANCEL_ACKNOWLEDGED is terminal.  Fence every callback buffered
-            # before the cancel signal before Core can commit that terminal.
-            projection_sink.flush()
-            projection_sink.raise_if_failed()
+        with self._lifecycle_lock:
+            self._cancelled.set()
+            if self._run_committed:
+                interrupt = getattr(self._agent, "interrupt", None)
+                if callable(interrupt):
+                    interrupt(reason)
+                projection_sink = self._projection_sink
+                if projection_sink is not None:
+                    # CANCEL_ACKNOWLEDGED is terminal.  Fence every callback
+                    # buffered before Core can commit that terminal.
+                    projection_sink.flush()
+                    projection_sink.raise_if_failed()
         return WorkerObservation(
             RequestId(f"cancel-{context.execution_id}"),
             context.execution_id,
