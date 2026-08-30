@@ -201,9 +201,16 @@ async def test_real_pwa_core_http_worker_owns_delayed_interleaved_transcript(tmp
 
             allow_worker_write.set()
             assert projection_emitted.wait(5)
-            async with client.get(f"{pwa_url}/api/threads/{session_id}") as response:
-                projected = await response.json()
-                assert response.status == 200
+            projection_deadline = time.monotonic() + 3
+            projected = None
+            while time.monotonic() < projection_deadline:
+                async with client.get(f"{pwa_url}/api/threads/{session_id}") as response:
+                    projected = await response.json()
+                    assert response.status == 200
+                if "live projection delta" in projected["thread"]["run"]["output"]:
+                    break
+                await asyncio.sleep(0.05)
+            assert projected is not None
             assert "live projection delta" in projected["thread"]["run"]["output"]
             mid = db.get_messages_as_conversation(session_id)
             assert [item["content"] for item in mid].count(mobile_message) == 1

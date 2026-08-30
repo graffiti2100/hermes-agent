@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import stat
+from threading import Event
 import time
 import uuid
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from gateway.platforms.api_server import (
     APIServerAdapter,
     ResponseStore,
     _CoreExecutionHandle,
+    _CoreProjectionSink,
     _IdempotencyCache,
     _derive_chat_session_id,
     _redact_api_error_text,
@@ -662,6 +664,29 @@ def auth_adapter():
 
 
 class TestAgentExecution:
+    def test_projection_sink_flushes_short_delta_before_terminal(self):
+        appended = []
+        flushed = Event()
+
+        class _Service:
+            def append_projection_event(self, execution_id, fence, **kwargs):
+                appended.append((execution_id, fence, kwargs))
+                flushed.set()
+                return "applied"
+
+        context = SimpleNamespace(
+            execution_id="execution-1",
+            fence=SimpleNamespace(execution_attempt_id="attempt-1"),
+        )
+        sink = _CoreProjectionSink(_Service(), context)
+
+        sink.text_delta("one short delta")
+
+        assert appended == []
+        assert flushed.wait(0.5)
+        assert appended[0][2]["event_kind"] == "projection.text_delta"
+        assert appended[0][2]["public_data"] == {"text": "one short delta"}
+
     @pytest.mark.asyncio
     async def test_run_agent_rejects_missing_core_without_local_construction(self, adapter):
         with patch.object(adapter, "_create_agent") as local_constructor:

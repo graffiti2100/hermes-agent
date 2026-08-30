@@ -41,7 +41,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
-from threading import Event
+from threading import Event, RLock, Timer
 from typing import Any, Callable, Dict, List, Optional
 
 try:
@@ -923,6 +923,8 @@ class _CoreProjectionSink:
         self._serial = 0
         self._failed: Exception | None = None
         self._exhausted = False
+        self._lock = RLock()
+        self._flush_timer: Timer | None = None
 
     @staticmethod
     def _utf8_prefix(value: object, limit: int) -> str:
@@ -940,69 +942,88 @@ class _CoreProjectionSink:
         return text
 
     def _append(self, kind: str, data: Dict[str, Any]) -> None:
-        if self._failed is not None or self._exhausted:
-            return
-        self._serial += 1
-        event_id = (
-            f"projection:{self._context.execution_id}:"
-            f"{self._context.fence.execution_attempt_id}:{self._serial}"
-        )
-        try:
-            status = self._service.append_projection_event(
-                self._context.execution_id,
-                self._context.fence,
-                event_id=event_id,
-                event_kind=kind,
-                public_data=data,
+        with self._lock:
+            if self._failed is not None or self._exhausted:
+                return
+            self._serial += 1
+            event_id = (
+                f"projection:{self._context.execution_id}:"
+                f"{self._context.fence.execution_attempt_id}:{self._serial}"
             )
-            if status in {"truncated", "exhausted"}:
-                self._exhausted = True
-        except Exception as exc:
-            self._failed = exc
+            try:
+                status = self._service.append_projection_event(
+                    self._context.execution_id,
+                    self._context.fence,
+                    event_id=event_id,
+                    event_kind=kind,
+                    public_data=data,
+                )
+                if status in {"truncated", "exhausted"}:
+                    self._exhausted = True
+            except Exception as exc:
+                self._failed = exc
+
+    def _schedule_flush_locked(self) -> None:
+        if self._flush_timer is not None:
+            return
+        timer = Timer(self._FLUSH_SECONDS, self.flush)
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
 
     def flush(self) -> None:
-        if not self._text:
-            return
-        text = self._text
-        self._text = ""
-        self._last_flush = time.monotonic()
-        while text:
-            chunk = self._utf8_prefix(text, self._MAX_TEXT_BYTES)
-            if not chunk:
-                break
-            self._append("projection.text_delta", {"text": chunk})
-            text = text[len(chunk):]
+        with self._lock:
+            timer = self._flush_timer
+            self._flush_timer = None
+            if timer is not None:
+                timer.cancel()
+            if not self._text:
+                return
+            text = self._text
+            self._text = ""
+            self._last_flush = time.monotonic()
+            while text:
+                chunk = self._utf8_prefix(text, self._MAX_TEXT_BYTES)
+                if not chunk:
+                    break
+                self._append("projection.text_delta", {"text": chunk})
+                text = text[len(chunk):]
 
     def text_delta(self, value: object) -> None:
-        if value is None:
-            self.flush()
-            return
-        self._text += str(value)
-        if (
-            len(self._text.encode("utf-8")) >= self._MAX_TEXT_BYTES
-            or time.monotonic() - self._last_flush >= self._FLUSH_SECONDS
-        ):
-            self.flush()
+        with self._lock:
+            if value is None:
+                self.flush()
+                return
+            self._text += str(value)
+            if (
+                len(self._text.encode("utf-8")) >= self._MAX_TEXT_BYTES
+                or time.monotonic() - self._last_flush >= self._FLUSH_SECONDS
+            ):
+                self.flush()
+            else:
+                self._schedule_flush_locked()
 
     def tool_started(self, tool_call_id: object, name: object, _args: object) -> None:
-        self.flush()
-        self._append("projection.tool_started", {
-            "tool_call_id": self._utf8_prefix(tool_call_id, 128),
-            "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
-            "preview": "",
-        })
-
-    def tool_completed(self, tool_call_id: object, name: object, _args: object, result: object) -> None:
-        self.flush()
-        failed = isinstance(result, Mapping) and bool(result.get("error"))
-        self._append(
-            "projection.tool_failed" if failed else "projection.tool_completed",
-            {
+        with self._lock:
+            self.flush()
+            self._append("projection.tool_started", {
                 "tool_call_id": self._utf8_prefix(tool_call_id, 128),
                 "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
-                "preview": "failed" if failed else "completed",
-            },
-        )
+                "preview": "",
+            })
+
+    def tool_completed(self, tool_call_id: object, name: object, _args: object, result: object) -> None:
+        with self._lock:
+            self.flush()
+            failed = isinstance(result, Mapping) and bool(result.get("error"))
+            self._append(
+                "projection.tool_failed" if failed else "projection.tool_completed",
+                {
+                    "tool_call_id": self._utf8_prefix(tool_call_id, 128),
+                    "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
+                    "preview": "failed" if failed else "completed",
+                },
+            )
 
     def tool_progress(
         self,
@@ -1012,18 +1033,20 @@ class _CoreProjectionSink:
         _args: object = None,
         **_kwargs: object,
     ) -> None:
-        if str(event_type) != "tool.failed":
-            return
-        self.flush()
-        self._append("projection.tool_failed", {
-            "tool_call_id": "",
-            "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
-            "preview": self._preview(preview),
-        })
+        with self._lock:
+            if str(event_type) != "tool.failed":
+                return
+            self.flush()
+            self._append("projection.tool_failed", {
+                "tool_call_id": "",
+                "tool_name": self._utf8_prefix(name, self._MAX_TOOL_NAME_BYTES),
+                "preview": self._preview(preview),
+            })
 
     def raise_if_failed(self) -> None:
-        if self._failed is not None:
-            raise self._failed
+        with self._lock:
+            if self._failed is not None:
+                raise self._failed
 
 
 class _CoreManagedRootWorker:
