@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 from typing import Callable
+import unicodedata
 
 from agent.core_client_public import (
     CONTRACT_VERSION,
@@ -198,6 +199,28 @@ def _timestamp(value: float) -> str:
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
+
+
+_PUBLIC_OUTCOME_TEXT_BYTES = 4096
+_PUBLIC_OUTCOME_TRUNCATION_MARKER = "…"
+
+
+def _public_outcome_preview(value: str) -> str:
+    """Return a transport-safe preview without changing the durable outcome."""
+
+    normalized = unicodedata.normalize("NFC", value).replace("\x00", "�")
+    encoded = normalized.encode("utf-8")
+    if len(encoded) <= _PUBLIC_OUTCOME_TEXT_BYTES:
+        return normalized
+    marker = _PUBLIC_OUTCOME_TRUNCATION_MARKER.encode("utf-8")
+    prefix = encoded[: _PUBLIC_OUTCOME_TEXT_BYTES - len(marker)].decode(
+        "utf-8", errors="ignore"
+    )
+    return f"{prefix}{_PUBLIC_OUTCOME_TRUNCATION_MARKER}"
+
+
+def _public_outcome_items(values: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(_public_outcome_preview(value) for value in values[:32])
 
 
 _QUERY_CURSOR_FIELDS = frozenset(
@@ -759,11 +782,15 @@ class CoreQueryBindingV1:
                 if projection.terminal_at is None
                 else _timestamp(projection.terminal_at)
             ),
-            summary=projection.summary,
-            verification=projection.verification,
-            blockers=projection.blockers,
-            limitations=projection.limitations,
-            decisions=projection.decisions,
+            summary=(
+                None
+                if projection.summary is None
+                else _public_outcome_preview(projection.summary)
+            ),
+            verification=_public_outcome_items(projection.verification),
+            blockers=_public_outcome_items(projection.blockers),
+            limitations=_public_outcome_items(projection.limitations),
+            decisions=_public_outcome_items(projection.decisions),
             artifact_handles=(),
             authority_source=AuthoritySourceV1.CORE,
         )
@@ -785,6 +812,33 @@ class CoreQueryBindingV1:
                 details={"resource": "execution"},
             )
         return self._snapshot(projection)
+
+    def get_execution_result(self, execution_id: str) -> dict[str, object]:
+        """Return the exact durable result referenced by a completed execution."""
+        try:
+            typed_execution_id = ExecutionId(execution_id)
+        except (TypeError, ValueError) as exc:
+            raise _error(
+                CoreErrorCodeV1.INVALID_REQUEST,
+                "execution_id is invalid",
+                details={"field": "execution_id", "reason": "format"},
+            ) from exc
+        try:
+            return self.__repository.execution_result(typed_execution_id)
+        except RepositoryNotFound as exc:
+            raise _error(
+                CoreErrorCodeV1.NOT_FOUND,
+                "canonical execution result was not found",
+                execution_id=execution_id,
+                details={"resource": "execution"},
+            ) from exc
+        except RepositoryConflict as exc:
+            raise _error(
+                CoreErrorCodeV1.CONFLICT,
+                "canonical execution result failed its integrity check",
+                execution_id=execution_id,
+                details={"reason": "state"},
+            ) from exc
 
     def read_events(self, query: ExecutionEventQueryV1) -> ExecutionEventPageV1:
         if type(query) is not ExecutionEventQueryV1:

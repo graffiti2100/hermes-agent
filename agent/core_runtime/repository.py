@@ -269,6 +269,9 @@ def _outcome_to_value(outcome: TerminalOutcome | None) -> dict[str, Any] | None:
         "limitations": list(outcome.limitations),
         "decisions": list(outcome.decisions),
         "artifact_handles": list(outcome.artifact_handles),
+        "result_message_id": outcome.result_message_id,
+        "result_sha256": outcome.result_sha256,
+        "result_utf8_bytes": outcome.result_utf8_bytes,
     }
 
 
@@ -284,6 +287,9 @@ def _decode_outcome(text: str | None) -> TerminalOutcome | None:
         limitations=tuple(value.get("limitations", ())),
         decisions=tuple(value.get("decisions", ())),
         artifact_handles=tuple(value.get("artifact_handles", ())),
+        result_message_id=value.get("result_message_id"),
+        result_sha256=value.get("result_sha256"),
+        result_utf8_bytes=value.get("result_utf8_bytes"),
     )
 
 
@@ -627,6 +633,58 @@ class CoreExecutionRepository:
     def query(self, execution_id: ExecutionId) -> ExecutionProjection | None:
         row = self._db.core_get_execution(str(execution_id))
         return None if row is None else self._projection_from_row(row)
+
+    def execution_result(self, execution_id: ExecutionId) -> dict[str, object]:
+        """Resolve a completed execution to its exact durable assistant row."""
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        row = self._db.core_get_execution(str(execution_id))
+        if row is None:
+            raise RepositoryNotFound(str(execution_id))
+        projection = self._projection_from_row(row)
+        outcome = projection.outcome
+        session_id = row.get("thread_key")
+        if (
+            projection.terminal_state is not TerminalState.COMPLETED
+            or outcome is None
+            or session_id is None
+            or outcome.result_message_id is None
+            or outcome.result_sha256 is None
+            or outcome.result_utf8_bytes is None
+        ):
+            raise RepositoryNotFound("execution has no canonical result reference")
+        message = self._db.get_message_by_id(
+            str(session_id),
+            outcome.result_message_id,
+            include_inactive=True,
+        )
+        if message is None or message.get("role") != "assistant":
+            raise RepositoryConflict("canonical result message is unavailable")
+        content = message.get("content")
+        if not isinstance(content, str):
+            raise RepositoryConflict("canonical result content is not text")
+        encoded = content.encode("utf-8")
+        if (
+            len(encoded) != outcome.result_utf8_bytes
+            or sha256_bytes(encoded) != outcome.result_sha256
+        ):
+            raise RepositoryConflict("canonical result integrity check failed")
+        return {
+            "execution_id": str(execution_id),
+            "session_id": str(session_id),
+            "message_id": outcome.result_message_id,
+            "sha256": outcome.result_sha256,
+            "utf8_bytes": outcome.result_utf8_bytes,
+            "content": content,
+        }
+
+    def execution_seam(self, execution_id: ExecutionId) -> str:
+        if type(execution_id) is not ExecutionId:
+            raise TypeError("execution_id must be an exact ExecutionId")
+        row = self._db.core_get_execution(str(execution_id))
+        if row is None:
+            raise RepositoryNotFound(str(execution_id))
+        return str(row.get("seam") or "unspecified")
 
     def events(
         self, execution_id: ExecutionId, *, since_sequence: int = 0, limit: int = 1000

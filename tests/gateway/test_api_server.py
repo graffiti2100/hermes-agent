@@ -13,6 +13,7 @@ Tests cover:
 """
 
 import asyncio
+import hashlib
 import inspect
 import json
 import os
@@ -657,6 +658,10 @@ def _create_app(
     app.router.add_post("/v1/responses", adapter._handle_responses)
     app.router.add_get("/v1/responses/{response_id}", adapter._handle_get_response)
     app.router.add_delete("/v1/responses/{response_id}", adapter._handle_delete_response)
+    app.router.add_get(
+        "/v1/core/executions/{execution_id}/result",
+        adapter._handle_core_execution_result,
+    )
     return app
 
 
@@ -676,6 +681,36 @@ def auth_adapter():
 
 
 class TestAgentExecution:
+    @pytest.mark.asyncio
+    async def test_core_execution_result_endpoint_returns_exact_canonical_result(self):
+        answer = ("a" * 1954) + ("界" * 1054)
+
+        class _CoreQuery:
+            def get_execution_result(self, execution_id):
+                assert execution_id == "execution-1"
+                return {
+                    "execution_id": execution_id,
+                    "session_id": "session-1",
+                    "message_id": 42,
+                    "sha256": hashlib.sha256(answer.encode("utf-8")).hexdigest(),
+                    "utf8_bytes": 5116,
+                    "content": answer,
+                }
+
+        adapter = _make_adapter(api_key="sk-secret")
+        adapter._core_query_client = _CoreQuery()
+        app = _create_app(adapter)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/v1/core/executions/execution-1/result",
+                headers={"Authorization": "Bearer sk-secret"},
+            )
+            assert response.status == 200
+            payload = await response.json()
+        assert payload["message_id"] == 42
+        assert payload["utf8_bytes"] == 5116
+        assert payload["content"] == answer
+
     def test_core_managed_root_failed_callback_is_accepted_by_real_agent_factory(self, adapter):
         callback = object()
         bound = inspect.signature(APIServerAdapter._create_agent).bind(
@@ -917,6 +952,114 @@ class TestAgentExecution:
             )
 
         assert timeline == ["agent-error", "projection"]
+
+    def test_managed_worker_terminal_outcome_references_exact_persisted_assistant_row(self):
+        answer = ("a" * 1954) + ("界" * 1054)
+        observations = []
+
+        class _Agent:
+            def run_conversation(self, **_kwargs):
+                return {
+                    "final_response": answer,
+                    "messages": [
+                        {"role": "user", "content": "question"},
+                        {
+                            "role": "assistant",
+                            "content": answer,
+                            "_db_persisted": True,
+                            "_db_persisted_row_id": 42,
+                        },
+                    ],
+                }
+
+        class _Adapter:
+            def _resolve_route(self, _model):
+                return None
+
+            def _create_agent(self, **_kwargs):
+                return _Agent()
+
+            def _bind_api_server_session(self, **_kwargs):
+                return []
+
+        class _Service:
+            def append_projection_event(self, *_args, **_kwargs):
+                return "applied"
+
+        bound = SimpleNamespace(
+            registered_executor_id="api_session_managed_root",
+            thread_key="thread-1",
+            input={
+                "input": "question",
+                "session_id": "session-1",
+                "conversation_history": [],
+            },
+        )
+        context = SimpleNamespace(
+            execution_id=ExecutionId("execution-1"),
+            fence=ExecutionFence(
+                ExecutionAttemptId("attempt-1"),
+                RuntimeEpoch(1),
+                OwnerGeneration(1),
+                AgentGeneration(1),
+            ),
+        )
+
+        _CoreManagedRootWorker(_Adapter(), bound, _Service()).start(
+            context, observations.append
+        )
+
+        assert len(observations) == 1
+        outcome = observations[0].outcome
+        assert outcome.result_message_id == 42
+        assert outcome.result_sha256 == hashlib.sha256(answer.encode("utf-8")).hexdigest()
+        assert outcome.result_utf8_bytes == 5116
+
+    def test_managed_worker_does_not_commit_success_without_exact_result_reference(self):
+        observations = []
+
+        class _Agent:
+            def run_conversation(self, **_kwargs):
+                return {"final_response": "unreferenced", "messages": []}
+
+        class _Adapter:
+            def _resolve_route(self, _model):
+                return None
+
+            def _create_agent(self, **_kwargs):
+                return _Agent()
+
+            def _bind_api_server_session(self, **_kwargs):
+                return []
+
+        class _Service:
+            def append_projection_event(self, *_args, **_kwargs):
+                return "applied"
+
+        bound = SimpleNamespace(
+            registered_executor_id="api_session_managed_root",
+            thread_key="thread-1",
+            input={
+                "input": "question",
+                "session_id": "session-1",
+                "conversation_history": [],
+            },
+        )
+        context = SimpleNamespace(
+            execution_id=ExecutionId("execution-unreferenced"),
+            fence=ExecutionFence(
+                ExecutionAttemptId("attempt-unreferenced"),
+                RuntimeEpoch(1),
+                OwnerGeneration(1),
+                AgentGeneration(1),
+            ),
+        )
+
+        with pytest.raises(RuntimeError, match="exact durable assistant result"):
+            _CoreManagedRootWorker(_Adapter(), bound, _Service()).start(
+                context, observations.append
+            )
+        assert observations == []
 
     def test_managed_worker_flushes_short_delta_before_cancel_return(self):
         timeline = []

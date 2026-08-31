@@ -124,8 +124,13 @@ def _command(envelope: ExecutionAdmissionEnvelope, kind: CommandKind) -> CoreCom
     )
 
 
-def _admit(repository: CoreExecutionRepository, envelope: ExecutionAdmissionEnvelope) -> None:
-    repository.admit(envelope, _command(envelope, CommandKind.ADMIT))
+def _admit(
+    repository: CoreExecutionRepository,
+    envelope: ExecutionAdmissionEnvelope,
+    *,
+    seam: str = "unspecified",
+) -> None:
+    repository.admit(envelope, _command(envelope, CommandKind.ADMIT), seam=seam)
     repository.apply_command(_command(envelope, CommandKind.QUEUE))
     repository.allocate_attempt(
         envelope.execution_id,
@@ -242,7 +247,6 @@ def test_publish_maps_only_structured_terminal_fields_then_marks_enqueued(comple
     }
     assert manager.get(completion.completion_event_id).envelope == completion
     assert repository.list_terminal_without_completion() == []
-
     claim = manager.claim_exact(
         completion_event_id=completion.completion_event_id,
         origin_session_id=completion.origin_session_id,
@@ -257,6 +261,28 @@ def test_publish_maps_only_structured_terminal_fields_then_marks_enqueued(comple
         disposition="inbox_only",
     )
     assert manager.ack(completion.completion_event_id, claim.claim_id)
+
+
+def test_api_managed_root_uses_reconnect_retrieval_without_session_inbox(
+    completion_stack,
+):
+    _db, repository, manager = completion_stack
+    envelope = _envelope("pwa-root", thread_key="pwa-session")
+    _admit(repository, envelope, seam="api_session_managed_root")
+    _finish(repository, envelope)
+
+    completion = CoreCompletionBridge(repository, manager).publish(
+        envelope.execution_id
+    )
+
+    assert completion is not None
+    assert completion.delivery_mode == "reconnect_retrieval"
+    assert completion.delivery_targets == ("pwa-session",)
+    assert list_session_inbox_candidates(
+        manager,
+        current_session_id="pwa-session",
+        limit=10,
+    ) == []
 
 
 def test_non_terminal_truth_is_never_enqueued(completion_stack):

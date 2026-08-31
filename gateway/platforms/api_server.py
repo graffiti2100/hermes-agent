@@ -1112,6 +1112,34 @@ class _CoreManagedRootWorker:
                 return str(last.get("content") or "")
         return ""
 
+    @staticmethod
+    def _durable_result_reference(
+        result: object,
+        final_response: str,
+    ) -> tuple[int, str, int]:
+        if not isinstance(result, Mapping):
+            raise RuntimeError("managed root completed without a durable result mapping")
+        messages = result.get("messages")
+        if not isinstance(messages, (list, tuple)):
+            raise RuntimeError("managed root completed without durable result messages")
+        for message in reversed(messages):
+            if not isinstance(message, Mapping) or message.get("role") != "assistant":
+                continue
+            if message.get("content") != final_response:
+                continue
+            message_id = message.get("_db_persisted_row_id")
+            if (
+                message.get("_db_persisted") is not True
+                or type(message_id) is not int
+                or message_id <= 0
+            ):
+                continue
+            encoded = final_response.encode("utf-8")
+            return message_id, hashlib.sha256(encoded).hexdigest(), len(encoded)
+        raise RuntimeError(
+            "managed root completed without an exact durable assistant result reference"
+        )
+
     def start(self, context: object, observation_sink: Callable[[object], object]) -> None:
         from agent.core_contracts import RequestId
         from agent.core_runtime.models import (
@@ -1254,13 +1282,28 @@ class _CoreManagedRootWorker:
             terminal_kind = (
                 WorkerObservationKind.FAILED if failed else WorkerObservationKind.COMPLETED
             )
+            result_reference: dict[str, object] = {}
+            if not failed:
+                message_id, result_sha256, result_utf8_bytes = self._durable_result_reference(
+                    result,
+                    summary,
+                )
+                result_reference = {
+                    "result_message_id": message_id,
+                    "result_sha256": result_sha256,
+                    "result_utf8_bytes": result_utf8_bytes,
+                }
             observation_sink(
                 WorkerObservation(
                     RequestId(f"terminal-{context.execution_id}"),
                     context.execution_id,
                     context.fence,
                     terminal_kind,
-                    outcome=TerminalOutcome(terminal_state, summary[:16_000] or terminal_state.value),
+                    outcome=TerminalOutcome(
+                        terminal_state,
+                        summary[:16_000] or terminal_state.value,
+                        **result_reference,
+                    ),
                 )
             )
         finally:
@@ -5022,6 +5065,24 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception as exc:
             return self._core_failure_response(exc)
 
+    async def _handle_core_execution_result(
+        self, request: "web.Request"
+    ) -> "web.Response":
+        auth_err = self._check_core_auth(request)
+        if auth_err:
+            return auth_err
+        if self._core_query_client is None:
+            return self._core_unavailable_response()
+        try:
+            self._exact_query(request, frozenset())
+            result = await asyncio.to_thread(
+                self._core_query_client.get_execution_result,
+                request.match_info["execution_id"],
+            )
+            return self._core_json_response(result)
+        except Exception as exc:
+            return self._core_failure_response(exc)
+
     async def _handle_core_list_executions(self, request: "web.Request") -> "web.Response":
         auth_err = self._check_core_auth(request)
         if auth_err:
@@ -5159,6 +5220,10 @@ class APIServerAdapter(BasePlatformAdapter):
             self._handle_core_projection_capabilities,
         )
         app.router.add_get("/v1/core/executions", self._handle_core_list_executions)
+        app.router.add_get(
+            "/v1/core/executions/{execution_id}/result",
+            self._handle_core_execution_result,
+        )
         app.router.add_get("/v1/core/executions/{execution_id}", self._handle_core_get_execution)
         app.router.add_get("/v1/core/executions/{execution_id}/events", self._handle_core_events)
         app.router.add_get(

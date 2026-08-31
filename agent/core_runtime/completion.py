@@ -131,6 +131,12 @@ class CoreCompletionBridge:
             raise CompletionBridgeError("managed child lineage does not terminate at a managed root")
         return current
 
+    def _root_delivery_mode(self, root: ExecutionProjection) -> str:
+        seam = self._repository.execution_seam(root.envelope.execution_id)
+        if seam in {"api_session_managed_root", "api_chat_completions_managed_root"}:
+            return "reconnect_retrieval"
+        return "session_inbox"
+
     def _delivery_fields(
         self, projection: ExecutionProjection
     ) -> tuple[str, str, str, str, str]:
@@ -147,9 +153,10 @@ class CoreCompletionBridge:
             thread_key = root.envelope.thread_key
             if thread_key is None:
                 raise CompletionBridgeError("managed root has no durable thread key")
+            delivery_mode = self._root_delivery_mode(root)
             return (
                 "session",
-                "session_inbox",
+                delivery_mode,
                 str(thread_key),
                 self._origin_generation(root),
                 str(projection.envelope.request_id),
@@ -159,9 +166,10 @@ class CoreCompletionBridge:
             thread_key = root.envelope.thread_key
             if thread_key is None:
                 raise CompletionBridgeError("managed root has no durable thread key")
+            delivery_mode = self._root_delivery_mode(root)
             return (
                 "session",
-                "session_inbox",
+                delivery_mode,
                 str(thread_key),
                 self._origin_generation(root),
                 str(projection.envelope.request_id),
@@ -217,6 +225,14 @@ class CoreCompletionBridge:
                 "artifact_handles": list(outcome.artifact_handles),
             },
         }
+        if outcome.result_message_id is not None:
+            outcome_reference["outcome"].update(
+                {
+                    "result_message_id": outcome.result_message_id,
+                    "result_sha256": outcome.result_sha256,
+                    "result_utf8_bytes": outcome.result_utf8_bytes,
+                }
+            )
         return CompletionEnvelope(
             completion_event_id=event_id,
             work_type="core_execution",
@@ -237,7 +253,7 @@ class CoreCompletionBridge:
             definition_id="core_execution",
             occurrence_id=event_id,
             delivery_mode=delivery_mode,
-            delivery_targets=(),
+            delivery_targets=(origin_id,) if delivery_mode == "reconnect_retrieval" else (),
         )
 
     def publish(self, execution_id: ExecutionId) -> CompletionEnvelope | None:

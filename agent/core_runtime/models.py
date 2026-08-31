@@ -152,6 +152,9 @@ class TerminalOutcome:
     limitations: tuple[str, ...] = ()
     decisions: tuple[str, ...] = ()
     artifact_handles: tuple[str, ...] = ()
+    result_message_id: int | None = None
+    result_sha256: str | None = None
+    result_utf8_bytes: int | None = None
 
     def __post_init__(self) -> None:
         _require_exact(self.terminal_state, TerminalState, "terminal_state")
@@ -161,6 +164,19 @@ class TerminalOutcome:
         _require_text_tuple(self.limitations, "limitations")
         _require_text_tuple(self.decisions, "decisions")
         _require_text_tuple(self.artifact_handles, "artifact_handles")
+        result_fields = (
+            self.result_message_id,
+            self.result_sha256,
+            self.result_utf8_bytes,
+        )
+        if any(value is not None for value in result_fields):
+            if not all(value is not None for value in result_fields):
+                raise RuntimeModelError("result reference fields must be exactly present together")
+            if type(self.result_message_id) is not int or self.result_message_id <= 0:
+                raise RuntimeModelError("result_message_id must be a positive integer")
+            _require_digest(self.result_sha256, "result_sha256")
+            if type(self.result_utf8_bytes) is not int or self.result_utf8_bytes < 0:
+                raise RuntimeModelError("result_utf8_bytes must be a non-negative integer")
 
     def canonical_value(self) -> tuple[tuple[str, object], ...]:
         return (
@@ -171,6 +187,9 @@ class TerminalOutcome:
             ("limitations", self.limitations),
             ("decisions", self.decisions),
             ("artifact_handles", self.artifact_handles),
+            ("result_message_id", self.result_message_id),
+            ("result_sha256", self.result_sha256),
+            ("result_utf8_bytes", self.result_utf8_bytes),
         )
 
     def canonical_bytes(self) -> bytes:

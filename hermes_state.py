@@ -4762,6 +4762,39 @@ class SessionDB(TerminalSettlementMixin):
             result.append(msg)
         return result
 
+    def get_message_by_id(
+        self,
+        session_id: str,
+        message_id: int,
+        *,
+        include_inactive: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Load one exact message row scoped to its durable session identity."""
+        if type(message_id) is not int or message_id <= 0:
+            raise ValueError("message_id must be a positive integer")
+        active_clause = "" if include_inactive else " AND active = 1"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? AND id = ?"
+                f"{active_clause} LIMIT 1",
+                (session_id, message_id),
+            ).fetchone()
+        if row is None:
+            return None
+        message = dict(row)
+        if "content" in message:
+            message["content"] = self._decode_content(message["content"])
+        if message.get("tool_calls"):
+            try:
+                message["tool_calls"] = json.loads(message["tool_calls"])
+            except (json.JSONDecodeError, TypeError):
+                logger.warning(
+                    "Failed to deserialize tool_calls in get_message_by_id, "
+                    "falling back to []"
+                )
+                message["tool_calls"] = []
+        return message
+
     @staticmethod
     def _display_identity(message: Dict[str, Any]) -> int:
         return int(message.get("source_message_id") or message["id"])

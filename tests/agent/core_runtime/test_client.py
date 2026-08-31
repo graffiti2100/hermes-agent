@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 from inspect import signature
 from threading import Event, current_thread
 
@@ -492,6 +493,120 @@ def test_query_binding_is_read_only_credential_free_and_returns_bounded_task2_dt
         CoreErrorCodeV1.NOT_FOUND,
         CoreErrorCodeV1.UNAVAILABLE,
     }
+
+
+def test_query_binding_returns_exact_canonical_result_and_never_guesses(client_stack):
+    db, repository, service, registry, control, _captured, adapters, authority = client_stack
+    db.create_session("thread-1", "api_server")
+    answer = ("a" * 1954) + ("界" * 1054)
+    message_id = db.append_message("thread-1", "assistant", answer)
+    receipt = control.admit(_admit(registry.digest, "admit-result-reference"))
+    assert adapters[0].started.wait(1)
+    adapters[0].observation_sink(
+        WorkerObservation(
+            observation_id=RequestId("complete-result-reference"),
+            execution_id=adapters[0].context.execution_id,
+            fence=adapters[0].context.fence,
+            kind=WorkerObservationKind.COMPLETED,
+            outcome=TerminalOutcome(
+                TerminalState.COMPLETED,
+                answer,
+                result_message_id=message_id,
+                result_sha256=hashlib.sha256(answer.encode("utf-8")).hexdigest(),
+                result_utf8_bytes=5116,
+            ),
+        )
+    )
+    adapters[0].release.set()
+    service.wait_terminal(ExecutionId(receipt.execution_id), timeout=2)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+
+    result = query.get_execution_result(receipt.execution_id)
+    assert result["message_id"] == message_id
+    assert result["utf8_bytes"] == 5116
+    assert result["content"] == answer
+
+    legacy = control.admit(_admit(registry.digest, "admit-legacy-result"))
+    assert adapters[1].started.wait(1)
+    adapters[1].observation_sink(
+        WorkerObservation(
+            observation_id=RequestId("complete-legacy-result"),
+            execution_id=adapters[1].context.execution_id,
+            fence=adapters[1].context.fence,
+            kind=WorkerObservationKind.COMPLETED,
+            outcome=TerminalOutcome(TerminalState.COMPLETED, "legacy summary"),
+        )
+    )
+    adapters[1].release.set()
+    service.wait_terminal(ExecutionId(legacy.execution_id), timeout=2)
+    with pytest.raises(CoreClientErrorV1) as missing:
+        query.get_execution_result(legacy.execution_id)
+    assert missing.value.code is CoreErrorCodeV1.NOT_FOUND
+
+
+@pytest.mark.parametrize(
+    "summary",
+    (
+        "a" * 4095,
+        "a" * 4096,
+        "a" * 4097,
+        "界" * 1366,
+        "🙂" * 1025,
+        ("a" * 1954) + ("界" * 1054),
+        "z" * 16001,
+    ),
+    ids=(
+        "4095-bytes",
+        "4096-bytes",
+        "4097-bytes",
+        "cjk-over-bound",
+        "emoji-over-bound",
+        "incident-3008-chars-5116-bytes",
+        "over-producer-16000-chars",
+    ),
+)
+def test_terminal_snapshot_uses_utf8_bounded_preview_without_mutating_durable_outcome(
+    client_stack,
+    summary,
+):
+    _db, repository, service, registry, control, _captured, adapters, authority = client_stack
+    receipt = control.admit(_admit(registry.digest, "admit-summary-boundary"))
+    assert adapters[0].started.wait(1)
+    adapters[0].observation_sink(
+        WorkerObservation(
+            observation_id=RequestId("complete-summary-boundary"),
+            execution_id=adapters[0].context.execution_id,
+            fence=adapters[0].context.fence,
+            kind=WorkerObservationKind.COMPLETED,
+            outcome=TerminalOutcome(TerminalState.COMPLETED, summary),
+        )
+    )
+    adapters[0].release.set()
+    service.wait_terminal(ExecutionId(receipt.execution_id), timeout=2)
+    query = CoreQueryBindingV1(
+        repository=repository,
+        reader=_projection_reader(repository),
+        capabilities_provider=lambda: authority.capabilities(registry.digest),
+    )
+
+    snapshot = query.get_execution(receipt.execution_id)
+    page = query.list_thread(ThreadExecutionQueryV1("thread-1", None, 10))
+    durable = repository.query(ExecutionId(receipt.execution_id))
+
+    assert durable is not None
+    assert durable.outcome is not None
+    assert durable.outcome.summary == summary
+    assert snapshot.summary == page.executions[0].summary
+    assert len(snapshot.summary.encode("utf-8")) <= 4096
+    if len(summary.encode("utf-8")) <= 4096:
+        assert snapshot.summary == summary
+    else:
+        assert snapshot.summary.endswith("…")
+        assert summary.startswith(snapshot.summary[:-1])
 
 
 def test_red_thread_page_and_command_receipt_are_durable_and_read_only(client_stack):

@@ -37,6 +37,7 @@ from agent.core_runtime.repository import (
     CoreExecutionRepository,
     RepositoryConflict,
     RepositoryInjectedFailure,
+    RepositoryNotFound,
     StaleAttemptFence,
     TerminalImmutable,
 )
@@ -527,6 +528,68 @@ def test_terminal_outcome_is_immutable_and_completion_marker_is_idempotent(repos
         repository.mark_completion_enqueued(
             ExecutionId("execution-1"), terminal_revision=1, completion_event_id="event-2"
         )
+
+
+def test_execution_result_resolves_exact_message_and_verifies_integrity(repository):
+    answer = ("a" * 1954) + ("界" * 1054)
+    repository._db.create_session("thread-1", "api_server")
+    repository._db.append_message("thread-1", "assistant", "older answer")
+    message_id = repository._db.append_message("thread-1", "assistant", answer)
+    repository._db.append_message("thread-1", "assistant", "newer answer")
+
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    repository.apply_command(_command(CommandKind.QUEUE))
+    repository.allocate_attempt(
+        ExecutionId("execution-1"), _fence(), lane="agent_io", worker_id="worker-1"
+    )
+    repository.apply_observation(
+        _observation(WorkerObservationKind.STARTING, observation_id="starting")
+    )
+    repository.apply_observation(
+        WorkerObservation(
+            observation_id=RequestId("completed-with-result"),
+            execution_id=ExecutionId("execution-1"),
+            fence=_fence(),
+            kind=WorkerObservationKind.COMPLETED,
+            outcome=TerminalOutcome(
+                TerminalState.COMPLETED,
+                answer,
+                result_message_id=message_id,
+                result_sha256=sha256_bytes(answer.encode("utf-8")),
+                result_utf8_bytes=len(answer.encode("utf-8")),
+            ),
+        )
+    )
+
+    assert repository.execution_result(ExecutionId("execution-1")) == {
+        "execution_id": "execution-1",
+        "session_id": "thread-1",
+        "message_id": message_id,
+        "sha256": sha256_bytes(answer.encode("utf-8")),
+        "utf8_bytes": 5116,
+        "content": answer,
+    }
+
+    repository._db.update_message_content("thread-1", message_id, "tampered")
+    with pytest.raises(RepositoryConflict, match="integrity"):
+        repository.execution_result(ExecutionId("execution-1"))
+
+
+def test_execution_result_does_not_guess_for_legacy_terminal(repository):
+    repository.admit(_envelope(), _command(CommandKind.ADMIT))
+    repository.apply_command(_command(CommandKind.QUEUE))
+    repository.allocate_attempt(
+        ExecutionId("execution-1"), _fence(), lane="agent_io", worker_id="worker-1"
+    )
+    repository.apply_observation(
+        _observation(WorkerObservationKind.STARTING, observation_id="starting")
+    )
+    repository.apply_observation(
+        _observation(WorkerObservationKind.COMPLETED, observation_id="completed")
+    )
+
+    with pytest.raises(RepositoryNotFound, match="no canonical result reference"):
+        repository.execution_result(ExecutionId("execution-1"))
 
 
 def test_late_observation_identity_uses_indexed_durable_truth(repository):

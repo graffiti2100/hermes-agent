@@ -146,6 +146,24 @@ def test_terminal_outcome_is_immutable_and_structured():
         replace(outcome, summary="")
 
 
+def test_terminal_outcome_result_reference_is_exact_and_all_or_none():
+    outcome = TerminalOutcome(
+        terminal_state=TerminalState.COMPLETED,
+        summary="bounded preview",
+        result_message_id=42,
+        result_sha256="a" * 64,
+        result_utf8_bytes=5116,
+    )
+
+    assert outcome.result_message_id == 42
+    assert outcome.result_sha256 == "a" * 64
+    assert outcome.result_utf8_bytes == 5116
+    with pytest.raises(RuntimeModelError):
+        replace(outcome, result_sha256=None)
+    with pytest.raises(RuntimeModelError):
+        replace(outcome, result_message_id=0)
+
+
 def test_worker_terminal_observation_requires_matching_outcome():
     outcome = TerminalOutcome(TerminalState.COMPLETED, "done")
     observation = WorkerObservation(
